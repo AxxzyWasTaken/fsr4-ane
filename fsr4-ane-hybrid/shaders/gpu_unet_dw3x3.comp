@@ -1,0 +1,131 @@
+#version 460
+// SPDX-License-Identifier: MIT
+//
+// Borealis Apple G17P FP16 U-Net Depthwise 3x3 Convolution (stride=1, pad=same):
+//   - Planar 64B-row-aligned FP16 tensors: [1, C, H, W] -> [1, C, H, W]
+//   - 4-channel f16vec4 vectorization per workgroup Z slice
+//   - Shared-memory 18x10 spatial input tile with 1-px zero-padded halo (1,440 bytes)
+//   - Fused bias + activation + optional residual add (flags bit 0)
+//
+// Weights layout: [C, 9] contiguous FP16 (row-major 3x3)
+// Bias layout:    [C] FP16
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_fp16.glsl"
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    float16_t data[];
+} src_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer WeightBuf {
+    float16_t data[];
+} w_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer BiasBuf {
+    float16_t data[];
+} b_buf;
+
+layout(std430, set = 0, binding = 3) writeonly buffer DstBuf {
+    float16_t data[];
+} dst_buf;
+
+layout(push_constant) uniform Dw3x3PC {
+    uint width;
+    uint height;
+    uint channels;
+    uint src_row_stride_f16;
+    uint dst_row_stride_f16;
+    uint act_type;
+    uint flags;
+    uint _pad;
+} pc;
+
+const uint TILE_W = 18u;
+const uint TILE_H = 10u;
+const uint TILE_CELLS = TILE_W * TILE_H; // 180
+
+shared f16vec4 sh_in[TILE_H][TILE_W];
+shared f16vec4 sh_w[9];
+shared f16vec4 sh_b;
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+    int wg_x = int(gl_WorkGroupID.x * 16u);
+    int wg_y = int(gl_WorkGroupID.y * 8u);
+    uint c0 = gl_WorkGroupID.z * 4u;
+
+    // Load 9x f16vec4 depthwise kernel taps and bias into shared memory.
+    if (tid < 9u) {
+        sh_w[tid] = f16vec4(
+            (c0 + 0u < pc.channels) ? w_buf.data[(c0 + 0u) * 9u + tid] : float16_t(0.0),
+            (c0 + 1u < pc.channels) ? w_buf.data[(c0 + 1u) * 9u + tid] : float16_t(0.0),
+            (c0 + 2u < pc.channels) ? w_buf.data[(c0 + 2u) * 9u + tid] : float16_t(0.0),
+            (c0 + 3u < pc.channels) ? w_buf.data[(c0 + 3u) * 9u + tid] : float16_t(0.0)
+        );
+    }
+    if (tid == 0u) {
+        sh_b = f16vec4(
+            (c0 + 0u < pc.channels) ? b_buf.data[c0 + 0u] : float16_t(0.0),
+            (c0 + 1u < pc.channels) ? b_buf.data[c0 + 1u] : float16_t(0.0),
+            (c0 + 2u < pc.channels) ? b_buf.data[c0 + 2u] : float16_t(0.0),
+            (c0 + 3u < pc.channels) ? b_buf.data[c0 + 3u] : float16_t(0.0)
+        );
+    }
+
+    // Cooperatively load 18x10 spatial input tile (zero-padded outside image bounds).
+    for (uint slot = tid; slot < TILE_CELLS; slot += 128u) {
+        uint ty = slot / TILE_W;
+        uint tx = slot % TILE_W;
+        int sy = wg_y + int(ty) - 1;
+        int sx = wg_x + int(tx) - 1;
+        if (sy >= 0 && sx >= 0 && sy < int(pc.height) && sx < int(pc.width)) {
+            uint usy = uint(sy);
+            uint usx = uint(sx);
+            sh_in[ty][tx] = f16vec4(
+                (c0 + 0u < pc.channels) ? src_buf.data[planar_f16_idx(c0 + 0u, usy, usx, pc.height, pc.src_row_stride_f16)] : float16_t(0.0),
+                (c0 + 1u < pc.channels) ? src_buf.data[planar_f16_idx(c0 + 1u, usy, usx, pc.height, pc.src_row_stride_f16)] : float16_t(0.0),
+                (c0 + 2u < pc.channels) ? src_buf.data[planar_f16_idx(c0 + 2u, usy, usx, pc.height, pc.src_row_stride_f16)] : float16_t(0.0),
+                (c0 + 3u < pc.channels) ? src_buf.data[planar_f16_idx(c0 + 3u, usy, usx, pc.height, pc.src_row_stride_f16)] : float16_t(0.0)
+            );
+        } else {
+            sh_in[ty][tx] = f16vec4(0.0);
+        }
+    }
+    barrier();
+
+    uint x = uint(wg_x) + lx;
+    uint y = uint(wg_y) + ly;
+    if (x >= pc.width || y >= pc.height) {
+        return;
+    }
+
+    f16vec4 acc = sh_b;
+    acc = fma(sh_in[ly + 0u][lx + 0u], sh_w[0], acc);
+    acc = fma(sh_in[ly + 0u][lx + 1u], sh_w[1], acc);
+    acc = fma(sh_in[ly + 0u][lx + 2u], sh_w[2], acc);
+    acc = fma(sh_in[ly + 1u][lx + 0u], sh_w[3], acc);
+    acc = fma(sh_in[ly + 1u][lx + 1u], sh_w[4], acc);
+    acc = fma(sh_in[ly + 1u][lx + 2u], sh_w[5], acc);
+    acc = fma(sh_in[ly + 2u][lx + 0u], sh_w[6], acc);
+    acc = fma(sh_in[ly + 2u][lx + 1u], sh_w[7], acc);
+    acc = fma(sh_in[ly + 2u][lx + 2u], sh_w[8], acc);
+
+    acc = apply_act_f16vec4(acc, pc.act_type);
+    if ((pc.flags & 1u) != 0u) {
+        acc += sh_in[ly + 1u][lx + 1u];
+    }
+
+    for (uint k = 0u; k < 4u; ++k) {
+        uint c = c0 + k;
+        if (c < pc.channels) {
+            dst_buf.data[planar_f16_idx(c, y, x, pc.height, pc.dst_row_stride_f16)] = acc[k];
+        }
+    }
+}

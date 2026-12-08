@@ -1,0 +1,294 @@
+#version 460
+// SPDX-License-Identifier: MIT
+//
+// Borealis Apple G17P FP16 Fused Scale-3 Grouped PConv Bottleneck Block (Round 2: 4-Warp 2x2):
+//   (C=64, cp=32, groups=2, expand=128)
+//   Round-2 optimizations over Round-1:
+//     - local_size = (8, 4, 4) = 128 threads (4 warps: lz=0..3 each owns 16 output ch)
+//     - 2x2 (4 pixels/thread) -> 16x8 spatial tile: cuts total L2 weight traffic in HALF
+//       and doubles ALU/weight-load ratio to 32 FP16 FMAs per 128-bit load!
+//     - Per-warp weight footprint drops 21.2 KB -> 10.3 KB (fits cleanly in G17P L1 cache!)
+//     - 4 tiles of 32 expanded channels (8 ch/warp): HALVES Phase-2 barriers (16 -> 8)
+//       and HALVES input re-reads of sh_mid + src_buf (8 -> 4 passes)!
+//     - Peak live state ~144 half-regs -> zero spills on G17P 192-half file!
+//
+// Packed weight buffer layout (2,652 uvec4 = 42,432 bytes):
+//   [0..3]       b_gp  : [32] FP16 (lz=0..3 -> 8 FP16 each)
+//   [4..19]      b_exp : [128] FP16 ([eg_tile=0..3][lz=0..3] -> 8 FP16 each)
+//   [20..27]     b_con : [64] FP16 ([lz=0..3][0..1] -> 16 FP16 each)
+//   [28..603]    w_gp  : [lz=0..3][sub=0..1][kx=0..2][ky=0..2][ig_sub=0..1][og_sub=0..1][pair=0..1] (576 uvec4)
+//   [604..1627]  w_exp : [eg_tile=0..3][lz=0..3][ig=0..15][eg_sub=0..1][pair=0..1] (1,024 uvec4)
+//   [1628..2651] w_con : [eg_tile=0..3][lz=0..3][ec_g=0..7][og=0..3][pair=0..1] (1,024 uvec4)
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_fp16.glsl"
+
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 4) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcPacked {
+    uvec4 data[];
+} src_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer BlockWeights {
+    uvec4 w[];
+} w_buf;
+
+layout(std430, set = 0, binding = 2) writeonly buffer DstPacked {
+    uvec4 data[];
+} dst_buf;
+
+layout(push_constant) uniform S3BlockPC {
+    uint width;
+    uint height;
+    uint act_type;
+    uint flags; // bit 0: add residual
+} pc;
+
+const uint IN_W     = 18u;
+const uint IN_H     = 10u;
+const uint IN_CELLS = IN_W * IN_H; // 180 per group, 360 total
+
+// 8,192 B shared pool: Phase 1 holds sh_in[2][10][18] (360 uvec4);
+// Phase 2 holds sh_mid[4][8][16] (512 uvec4, 32 gpconv channels for 16x8 tile).
+shared uvec4 sh_a[512];
+
+// 8,192 B shared staging for 32 expanded channels (8 ch/warp as uvec4, 16x8 tile).
+shared uvec4 sh_exp[4][8][16];
+
+void main() {
+    uint lx  = gl_LocalInvocationID.x; // 0..7
+    uint ly  = gl_LocalInvocationID.y; // 0..3
+    uint lz  = gl_LocalInvocationID.z; // 0..3
+    uint tid = lz * 32u + ly * 8u + lx;
+
+    int wg_x = int(gl_WorkGroupID.x * 16u);
+    int wg_y = int(gl_WorkGroupID.y * 8u);
+
+    uint x0 = uint(wg_x) + lx * 2u;
+    uint x1 = x0 + 1u;
+    uint y0 = uint(wg_y) + ly * 2u;
+    uint y1 = y0 + 1u;
+
+    bool v00 = (x0 < pc.width && y0 < pc.height);
+    bool v01 = (x1 < pc.width && y0 < pc.height);
+    bool v10 = (x0 < pc.width && y1 < pc.height);
+    bool v11 = (x1 < pc.width && y1 < pc.height);
+
+    // ---- Phase 1: 4-Warp Parallel Grouped PConv 3x3 (lz=0,1 -> grp0; lz=2,3 -> grp1) ----
+    f16vec4 bg0, bg1;
+    unpack_uvec4_2f16vec4(w_buf.w[lz], bg0, bg1);
+
+    f16vec4 m00_0 = bg0, m00_1 = bg1;
+    f16vec4 m01_0 = bg0, m01_1 = bg1;
+    f16vec4 m10_0 = bg0, m10_1 = bg1;
+    f16vec4 m11_0 = bg0, m11_1 = bg1;
+
+    uint grp_id   = lz >> 1u;
+    uint g_base   = grp_id * IN_CELLS;
+    uint w_gp_ptr = 28u + lz * 144u;
+    uint sx0 = lx * 2u;
+    uint sy0 = ly * 2u;
+
+    for (uint sub = 0u; sub < 2u; ++sub) {
+        for (uint slot = tid; slot < 360u; slot += 128u) {
+            uint grp = (slot >= IN_CELLS) ? 1u : 0u;
+            uint rem = slot - grp * IN_CELLS;
+            uint ty  = rem / IN_W;
+            uint tx  = rem % IN_W;
+            int sy   = wg_y + int(ty) - 1;
+            int sx   = wg_x + int(tx) - 1;
+            if (sy >= 0 && sx >= 0 && sy < int(pc.height) && sx < int(pc.width)) {
+                uint src_u = grp * 2u + sub;
+                sh_a[slot] = src_buf.data[gpu_packed_uvec4_idx(uint(sy), uint(sx), src_u, pc.width, 8u)];
+            } else {
+                sh_a[slot] = uvec4(0u);
+            }
+        }
+        barrier();
+
+        for (uint kx = 0u; kx < 3u; ++kx) {
+            uint c0 = sx0 + kx;
+            uint c1 = c0 + 1u;
+            uvec4 l_cur = sh_a[g_base + (sy0 + 0u) * IN_W + c0];
+            uvec4 r_cur = sh_a[g_base + (sy0 + 0u) * IN_W + c1];
+            uvec4 l_nxt = sh_a[g_base + (sy0 + 1u) * IN_W + c0];
+            uvec4 r_nxt = sh_a[g_base + (sy0 + 1u) * IN_W + c1];
+
+            for (uint ky = 0u; ky < 3u; ++ky) {
+                f16vec4 t00_lo, t00_hi, t01_lo, t01_hi;
+                f16vec4 t10_lo, t10_hi, t11_lo, t11_hi;
+                unpack_uvec4_2f16vec4(l_cur, t00_lo, t00_hi);
+                unpack_uvec4_2f16vec4(r_cur, t01_lo, t01_hi);
+                unpack_uvec4_2f16vec4(l_nxt, t10_lo, t10_hi);
+                unpack_uvec4_2f16vec4(r_nxt, t11_lo, t11_hi);
+
+                mac4x4_4px(w_buf.w[w_gp_ptr + 0u], w_buf.w[w_gp_ptr + 1u], t00_lo, t01_lo, t10_lo, t11_lo, m00_0, m01_0, m10_0, m11_0);
+                mac4x4_4px(w_buf.w[w_gp_ptr + 2u], w_buf.w[w_gp_ptr + 3u], t00_lo, t01_lo, t10_lo, t11_lo, m00_1, m01_1, m10_1, m11_1);
+                mac4x4_4px(w_buf.w[w_gp_ptr + 4u], w_buf.w[w_gp_ptr + 5u], t00_hi, t01_hi, t10_hi, t11_hi, m00_0, m01_0, m10_0, m11_0);
+                mac4x4_4px(w_buf.w[w_gp_ptr + 6u], w_buf.w[w_gp_ptr + 7u], t00_hi, t01_hi, t10_hi, t11_hi, m00_1, m01_1, m10_1, m11_1);
+                w_gp_ptr += 8u;
+
+                if (ky < 2u) {
+                    l_cur = l_nxt;
+                    r_cur = r_nxt;
+                    l_nxt = sh_a[g_base + (sy0 + ky + 2u) * IN_W + c0];
+                    r_nxt = sh_a[g_base + (sy0 + ky + 2u) * IN_W + c1];
+                }
+            }
+        }
+        barrier();
+    }
+
+    // Store gpconv output [0..31] into sh_a as sh_mid[u=0..3][y=0..7][x=0..15].
+    uint p00_off = (sy0 + 0u) * 16u + sx0 + 0u;
+    uint p01_off = p00_off + 1u;
+    uint p10_off = (sy0 + 1u) * 16u + sx0 + 0u;
+    uint p11_off = p10_off + 1u;
+    sh_a[lz * 128u + p00_off] = pack_2f16vec4_uvec4(m00_0, m00_1);
+    sh_a[lz * 128u + p01_off] = pack_2f16vec4_uvec4(m01_0, m01_1);
+    sh_a[lz * 128u + p10_off] = pack_2f16vec4_uvec4(m10_0, m10_1);
+    sh_a[lz * 128u + p11_off] = pack_2f16vec4_uvec4(m11_0, m11_1);
+    barrier();
+
+    // ---- Phase 2: 4-Warp pw_expand(64->128, act) + pw_contract(128->64) + residual ----
+    // Each warp owns 16 output channels (lz*16 .. lz*16+15) across 4 pixels (64 halves).
+    f16vec4 bc0, bc1, bc2, bc3;
+    unpack_uvec4_2f16vec4(w_buf.w[20u + lz * 2u + 0u], bc0, bc1);
+    unpack_uvec4_2f16vec4(w_buf.w[20u + lz * 2u + 1u], bc2, bc3);
+
+    f16vec4 o00_0 = bc0, o00_1 = bc1, o00_2 = bc2, o00_3 = bc3;
+    f16vec4 o01_0 = bc0, o01_1 = bc1, o01_2 = bc2, o01_3 = bc3;
+    f16vec4 o10_0 = bc0, o10_1 = bc1, o10_2 = bc2, o10_3 = bc3;
+    f16vec4 o11_0 = bc0, o11_1 = bc1, o11_2 = bc2, o11_3 = bc3;
+
+    uint s00 = v00 ? gpu_packed_uvec4_idx(y0, x0, 0u, pc.width, 8u) : 0u;
+    uint s01 = v01 ? gpu_packed_uvec4_idx(y0, x1, 0u, pc.width, 8u) : 0u;
+    uint s10 = v10 ? gpu_packed_uvec4_idx(y1, x0, 0u, pc.width, 8u) : 0u;
+    uint s11 = v11 ? gpu_packed_uvec4_idx(y1, x1, 0u, pc.width, 8u) : 0u;
+
+    if ((pc.flags & 1u) != 0u) {
+        uint ru = lz * 2u;
+        f16vec4 r0, r1, r2, r3;
+        if (v00) {
+            unpack_uvec4_2f16vec4(src_buf.data[s00 + ru + 0u], r0, r1);
+            unpack_uvec4_2f16vec4(src_buf.data[s00 + ru + 1u], r2, r3);
+            o00_0 += r0; o00_1 += r1; o00_2 += r2; o00_3 += r3;
+        }
+        if (v01) {
+            unpack_uvec4_2f16vec4(src_buf.data[s01 + ru + 0u], r0, r1);
+            unpack_uvec4_2f16vec4(src_buf.data[s01 + ru + 1u], r2, r3);
+            o01_0 += r0; o01_1 += r1; o01_2 += r2; o01_3 += r3;
+        }
+        if (v10) {
+            unpack_uvec4_2f16vec4(src_buf.data[s10 + ru + 0u], r0, r1);
+            unpack_uvec4_2f16vec4(src_buf.data[s10 + ru + 1u], r2, r3);
+            o10_0 += r0; o10_1 += r1; o10_2 += r2; o10_3 += r3;
+        }
+        if (v11) {
+            unpack_uvec4_2f16vec4(src_buf.data[s11 + ru + 0u], r0, r1);
+            unpack_uvec4_2f16vec4(src_buf.data[s11 + ru + 1u], r2, r3);
+            o11_0 += r0; o11_1 += r1; o11_2 += r2; o11_3 += r3;
+        }
+    }
+
+    // 4 tiles of 32 expanded channels = 128 total (each warp computes 8 ch per tile).
+    for (uint eg_tile = 0u; eg_tile < 4u; ++eg_tile) {
+        f16vec4 be_a, be_b;
+        unpack_uvec4_2f16vec4(w_buf.w[4u + eg_tile * 4u + lz], be_a, be_b);
+
+        f16vec4 e00_a = be_a, e00_b = be_b;
+        f16vec4 e01_a = be_a, e01_b = be_b;
+        f16vec4 e10_a = be_a, e10_b = be_b;
+        f16vec4 e11_a = be_a, e11_b = be_b;
+
+        uint exp_ptr = 604u + (eg_tile * 4u + lz) * 64u;
+        for (uint ig_u = 0u; ig_u < 8u; ++ig_u) {
+            uvec4 x00_u, x01_u, x10_u, x11_u;
+            if (ig_u < 4u) {
+                uint base_sh = ig_u * 128u;
+                x00_u = sh_a[base_sh + p00_off];
+                x01_u = sh_a[base_sh + p01_off];
+                x10_u = sh_a[base_sh + p10_off];
+                x11_u = sh_a[base_sh + p11_off];
+            } else {
+                x00_u = v00 ? src_buf.data[s00 + ig_u] : uvec4(0u);
+                x01_u = v01 ? src_buf.data[s01 + ig_u] : uvec4(0u);
+                x10_u = v10 ? src_buf.data[s10 + ig_u] : uvec4(0u);
+                x11_u = v11 ? src_buf.data[s11 + ig_u] : uvec4(0u);
+            }
+            f16vec4 x00_lo, x00_hi, x01_lo, x01_hi, x10_lo, x10_hi, x11_lo, x11_hi;
+            unpack_uvec4_2f16vec4(x00_u, x00_lo, x00_hi);
+            unpack_uvec4_2f16vec4(x01_u, x01_lo, x01_hi);
+            unpack_uvec4_2f16vec4(x10_u, x10_lo, x10_hi);
+            unpack_uvec4_2f16vec4(x11_u, x11_lo, x11_hi);
+
+            mac4x4_4px(w_buf.w[exp_ptr + 0u], w_buf.w[exp_ptr + 1u], x00_lo, x01_lo, x10_lo, x11_lo, e00_a, e01_a, e10_a, e11_a);
+            mac4x4_4px(w_buf.w[exp_ptr + 2u], w_buf.w[exp_ptr + 3u], x00_lo, x01_lo, x10_lo, x11_lo, e00_b, e01_b, e10_b, e11_b);
+            mac4x4_4px(w_buf.w[exp_ptr + 4u], w_buf.w[exp_ptr + 5u], x00_hi, x01_hi, x10_hi, x11_hi, e00_a, e01_a, e10_a, e11_a);
+            mac4x4_4px(w_buf.w[exp_ptr + 6u], w_buf.w[exp_ptr + 7u], x00_hi, x01_hi, x10_hi, x11_hi, e00_b, e01_b, e10_b, e11_b);
+            exp_ptr += 8u;
+        }
+
+        if (pc.act_type == FSR4_ACT_RELU) {
+            e00_a = max(e00_a, f16vec4(0.0)); e00_b = max(e00_b, f16vec4(0.0));
+            e01_a = max(e01_a, f16vec4(0.0)); e01_b = max(e01_b, f16vec4(0.0));
+            e10_a = max(e10_a, f16vec4(0.0)); e10_b = max(e10_b, f16vec4(0.0));
+            e11_a = max(e11_a, f16vec4(0.0)); e11_b = max(e11_b, f16vec4(0.0));
+        } else {
+            e00_a = apply_act_f16vec4(e00_a, pc.act_type); e00_b = apply_act_f16vec4(e00_b, pc.act_type);
+            e01_a = apply_act_f16vec4(e01_a, pc.act_type); e01_b = apply_act_f16vec4(e01_b, pc.act_type);
+            e10_a = apply_act_f16vec4(e10_a, pc.act_type); e10_b = apply_act_f16vec4(e10_b, pc.act_type);
+            e11_a = apply_act_f16vec4(e11_a, pc.act_type); e11_b = apply_act_f16vec4(e11_b, pc.act_type);
+        }
+
+        sh_exp[lz][sy0 + 0u][sx0 + 0u] = pack_2f16vec4_uvec4(e00_a, e00_b);
+        sh_exp[lz][sy0 + 0u][sx0 + 1u] = pack_2f16vec4_uvec4(e01_a, e01_b);
+        sh_exp[lz][sy0 + 1u][sx0 + 0u] = pack_2f16vec4_uvec4(e10_a, e10_b);
+        sh_exp[lz][sy0 + 1u][sx0 + 1u] = pack_2f16vec4_uvec4(e11_a, e11_b);
+        barrier();
+
+        uint con_ptr = 1628u + (eg_tile * 4u + lz) * 64u;
+        for (uint src_w = 0u; src_w < 4u; ++src_w) {
+            f16vec4 c00_lo, c00_hi, c01_lo, c01_hi, c10_lo, c10_hi, c11_lo, c11_hi;
+            unpack_uvec4_2f16vec4(sh_exp[src_w][sy0 + 0u][sx0 + 0u], c00_lo, c00_hi);
+            unpack_uvec4_2f16vec4(sh_exp[src_w][sy0 + 0u][sx0 + 1u], c01_lo, c01_hi);
+            unpack_uvec4_2f16vec4(sh_exp[src_w][sy0 + 1u][sx0 + 0u], c10_lo, c10_hi);
+            unpack_uvec4_2f16vec4(sh_exp[src_w][sy0 + 1u][sx0 + 1u], c11_lo, c11_hi);
+
+            mac4x4_4px(w_buf.w[con_ptr + 0u],  w_buf.w[con_ptr + 1u],  c00_lo, c01_lo, c10_lo, c11_lo, o00_0, o01_0, o10_0, o11_0);
+            mac4x4_4px(w_buf.w[con_ptr + 2u],  w_buf.w[con_ptr + 3u],  c00_lo, c01_lo, c10_lo, c11_lo, o00_1, o01_1, o10_1, o11_1);
+            mac4x4_4px(w_buf.w[con_ptr + 4u],  w_buf.w[con_ptr + 5u],  c00_lo, c01_lo, c10_lo, c11_lo, o00_2, o01_2, o10_2, o11_2);
+            mac4x4_4px(w_buf.w[con_ptr + 6u],  w_buf.w[con_ptr + 7u],  c00_lo, c01_lo, c10_lo, c11_lo, o00_3, o01_3, o10_3, o11_3);
+
+            mac4x4_4px(w_buf.w[con_ptr + 8u],  w_buf.w[con_ptr + 9u],  c00_hi, c01_hi, c10_hi, c11_hi, o00_0, o01_0, o10_0, o11_0);
+            mac4x4_4px(w_buf.w[con_ptr + 10u], w_buf.w[con_ptr + 11u], c00_hi, c01_hi, c10_hi, c11_hi, o00_1, o01_1, o10_1, o11_1);
+            mac4x4_4px(w_buf.w[con_ptr + 12u], w_buf.w[con_ptr + 13u], c00_hi, c01_hi, c10_hi, c11_hi, o00_2, o01_2, o10_2, o11_2);
+            mac4x4_4px(w_buf.w[con_ptr + 14u], w_buf.w[con_ptr + 15u], c00_hi, c01_hi, c10_hi, c11_hi, o00_3, o01_3, o10_3, o11_3);
+            con_ptr += 16u;
+        }
+        if (eg_tile < 3u) {
+            barrier();
+        }
+    }
+
+    uint du = lz * 2u;
+    if (v00) {
+        dst_buf.data[s00 + du + 0u] = pack_2f16vec4_uvec4(o00_0, o00_1);
+        dst_buf.data[s00 + du + 1u] = pack_2f16vec4_uvec4(o00_2, o00_3);
+    }
+    if (v01) {
+        dst_buf.data[s01 + du + 0u] = pack_2f16vec4_uvec4(o01_0, o01_1);
+        dst_buf.data[s01 + du + 1u] = pack_2f16vec4_uvec4(o01_2, o01_3);
+    }
+    if (v10) {
+        dst_buf.data[s10 + du + 0u] = pack_2f16vec4_uvec4(o10_0, o10_1);
+        dst_buf.data[s10 + du + 1u] = pack_2f16vec4_uvec4(o10_2, o10_3);
+    }
+    if (v11) {
+        dst_buf.data[s11 + du + 0u] = pack_2f16vec4_uvec4(o11_0, o11_1);
+        dst_buf.data[s11 + du + 1u] = pack_2f16vec4_uvec4(o11_2, o11_3);
+    }
+}

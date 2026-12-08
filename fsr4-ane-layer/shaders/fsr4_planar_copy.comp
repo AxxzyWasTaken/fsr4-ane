@@ -1,0 +1,118 @@
+#version 450
+// Generic planar copy/pack/unpack compute shader for Hybrid Scale-2+3 mode:
+//   direction == 0: Pack tightly-packed [1, C, Hg, Wg] (FP16 or FP32)
+//                   -> 64-byte-row-aligned FP16 ANE input surface.
+//   direction == 1: Unpack 64-byte-row-aligned FP16 ANE output surface
+//                   -> tightly-packed [1, C, Hg, Wg] (FP16 or FP32).
+//
+// Dispatch geometry (1D flat workgroups of 256 threads):
+//   - direction == 0: total_items = channels * grid_h * ((grid_w + 1) / 2)
+//   - direction == 1, tight_is_fp32 != 0: total_items = channels * grid_h * grid_w
+//   - direction == 1, tight_is_fp32 == 0: total_items = (channels * grid_h * tight_row + 1) / 2
+//
+// Uses uint32 SSBO accesses exclusively so zero 16-bit storage device features
+// are required from the host VkDevice, and avoids any read-modify-write races
+// even when grid_w or grid_h is odd.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    uint data[];
+} src;
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    uint data[];
+} dst;
+
+layout(push_constant) uniform PlanarCopyParams {
+    uint grid_w;          // Wg
+    uint grid_h;          // Hg
+    uint channels;        // Cin (pack) or Cout (unpack)
+    uint row_stride_u32;   // HWX row_stride_bytes / 4
+    uint direction;        // 0 = pack (tight -> ANE), 1 = unpack (ANE -> tight)
+    uint tight_is_fp32;    // 0 = FP16 tight buffer, 1 = FP32 tight buffer
+    uint tight_row_elems;  // tight row stride in elements (0 -> grid_w)
+    uint plane_stride_u32; // HWX plane_stride_bytes / 4 (0 -> grid_h * row_stride_u32)
+} pc;
+
+float read_tight_elem(uint linear_idx) {
+    if (pc.tight_is_fp32 != 0u) {
+        return uintBitsToFloat(src.data[linear_idx]);
+    }
+    uint w = src.data[linear_idx >> 1u];
+    vec2 pair = unpackHalf2x16(w);
+    return ((linear_idx & 1u) == 0u) ? pair.x : pair.y;
+}
+
+float read_ane_elem(uint c, uint y, uint x) {
+    uint plane_u32 = (pc.plane_stride_u32 != 0u) ? pc.plane_stride_u32 : (pc.grid_h * pc.row_stride_u32);
+    uint w = src.data[c * plane_u32 + y * pc.row_stride_u32 + (x >> 1u)];
+    vec2 pair = unpackHalf2x16(w);
+    return ((x & 1u) == 0u) ? pair.x : pair.y;
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint tight_row = (pc.tight_row_elems != 0u) ? pc.tight_row_elems : pc.grid_w;
+    uint plane_u32 = (pc.plane_stride_u32 != 0u) ? pc.plane_stride_u32 : (pc.grid_h * pc.row_stride_u32);
+
+    if (pc.direction == 0u) {
+        // Pack: tight [C, Hg, Wg] -> 64B-aligned FP16 ANE surface
+        uint pairs_per_row = (pc.grid_w + 1u) >> 1u;
+        uint pairs_per_plane = pc.grid_h * pairs_per_row;
+        uint total_pairs = pc.channels * pairs_per_plane;
+        if (gid >= total_pairs) {
+            return;
+        }
+        uint c = gid / pairs_per_plane;
+        uint rem = gid - c * pairs_per_plane;
+        uint y = rem / pairs_per_row;
+        uint gx = rem - y * pairs_per_row;
+        uint x0 = gx * 2u;
+        uint x1 = x0 + 1u;
+
+        uint base_tight = (c * pc.grid_h + y) * tight_row;
+        float v0 = read_tight_elem(base_tight + x0);
+        float v1 = (x1 < pc.grid_w) ? read_tight_elem(base_tight + x1) : 0.0;
+
+        uint dst_idx = c * plane_u32 + y * pc.row_stride_u32 + gx;
+        dst.data[dst_idx] = packHalf2x16(vec2(v0, v1));
+    } else if (pc.tight_is_fp32 != 0u) {
+        // Unpack: ANE FP16 surface -> tight FP32 [C, Hg, Wg]
+        uint plane_elems = pc.grid_h * tight_row;
+        uint total_elems = pc.channels * plane_elems;
+        if (gid >= total_elems) {
+            return;
+        }
+        uint c = gid / plane_elems;
+        uint rem = gid - c * plane_elems;
+        uint y = rem / tight_row;
+        uint x = rem - y * tight_row;
+        float val = (x < pc.grid_w) ? read_ane_elem(c, y, x) : 0.0;
+        dst.data[gid] = floatBitsToUint(val);
+    } else {
+        // Unpack: ANE FP16 surface -> tight FP16 [C, Hg, Wg] (race-free uint32 pair writes)
+        uint plane_elems = pc.grid_h * tight_row;
+        uint total_elems = pc.channels * plane_elems;
+        uint e0 = gid * 2u;
+        if (e0 >= total_elems) {
+            return;
+        }
+        uint c0 = e0 / plane_elems;
+        uint r0 = e0 - c0 * plane_elems;
+        uint y0 = r0 / tight_row;
+        uint x0 = r0 - y0 * tight_row;
+        float v0 = (x0 < pc.grid_w) ? read_ane_elem(c0, y0, x0) : 0.0;
+
+        float v1 = 0.0;
+        uint e1 = e0 + 1u;
+        if (e1 < total_elems) {
+            uint c1 = e1 / plane_elems;
+            uint r1 = e1 - c1 * plane_elems;
+            uint y1 = r1 / tight_row;
+            uint x1 = r1 - y1 * tight_row;
+            v1 = (x1 < pc.grid_w) ? read_ane_elem(c1, y1, x1) : 0.0;
+        }
+        dst.data[gid] = packHalf2x16(vec2(v0, v1));
+    }
+}

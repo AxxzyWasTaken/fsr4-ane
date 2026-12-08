@@ -1,0 +1,178 @@
+#version 460
+// SPDX-License-Identifier: MIT
+//
+// Borealis Apple G17P (AGX3B) Native f16matmad8x8 Cooperative-Matrix Packed ConvTranspose2x2 + Skip Add:
+//   - Up32 (64->32, 64->128 matmul) and Up21 (32->16, 32->64 matmul) are exact multiples of 8x8.
+//   - local_size = (32, 4, 1) = 128 threads (4 warps), 8x8 input tile -> 16x16 output tile,
+//     groups_z = ceil(cout / 16) (2 for up32, 1 for up21).
+//   - Single-pass src_buf read: each warp computes 2 input strips x all 4 subpixel phases x 16 ch
+//     (16 CMAT8_ACC = 32 half-regs/lane -> 1,024 threads/core occupancy tier).
+//   - Coalesced epilogue interleaves dx=0 and dx=1 in per-warp 64-uvec4 shared scratchpad (4 KB total)
+//     so skip_buf reads and dst_buf writes are 100% contiguous across the 16-lane half-warp.
+//
+// Packed cmat weight buffer layout (pack_up_cmat_weights):
+//   [0 .. og_tiles*64 - 1] : bias [ot=0..og_tiles-1][ph=0..3][oc8=0..1][row=0..7]
+//   [og_tiles*64 ..]       : weights [ot][ic8=0..cin_u-1][ph=0..3][oc8=0..1][k=0..7]
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#ifndef FSR4_EMULATE_CMAT8
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#endif
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_fp16.glsl"
+#include "cmat8_fp16.glsl"
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcPacked {
+    uvec4 data[];
+} src_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer SkipPacked {
+    uvec4 data[];
+} skip_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer UpWeights {
+    uvec4 w[];
+} w_buf;
+
+layout(std430, set = 0, binding = 3) writeonly buffer DstPacked {
+    uvec4 data[];
+} dst_buf;
+
+layout(push_constant) uniform Up2x2PackedPC {
+    uint in_w;
+    uint in_h;
+    uint out_w;
+    uint out_h;
+    uint cin;
+    uint cout;
+    uint skip_mode;
+    uint act_type;
+} pc;
+
+// Per-warp 64-uvec4 scratchpad (4 * 64 = 256 uvec4 = 4,096 B).
+shared uvec4 sh_wbuf[256];
+
+void main() {
+    uint lane    = gl_LocalInvocationID.x; // 0..31
+    uint wid     = gl_LocalInvocationID.y; // 0..3
+    uint wg_x    = gl_WorkGroupID.x * 8u;
+    uint wg_y    = gl_WorkGroupID.y * 8u;
+    uint og_tile = gl_WorkGroupID.z;
+    uint wy      = wid * 2u;
+    uint sh_w    = wid * 64u;
+
+    uint cin_u    = pc.cin >> 3u;
+    uint cout_u   = pc.cout >> 3u;
+    uint og_tiles = pc.cout >> 4u;
+    uint dst_u    = og_tile * 2u;
+    bool interior_in = (wg_x + 8u <= pc.in_w) && (wg_y + 8u <= pc.in_h);
+
+    CMAT8_ACC acc[2][4][2];
+    uint b_base = og_tile * 64u;
+    for (uint ph = 0u; ph < 4u; ++ph) {
+        CMAT8_ACC b0, b1;
+        CMAT8_LOAD_ACC(b0, w_buf.w, b_base + (ph * 2u + 0u) * 8u, 1u);
+        CMAT8_LOAD_ACC(b1, w_buf.w, b_base + (ph * 2u + 1u) * 8u, 1u);
+        acc[0][ph][0] = b0;
+        acc[0][ph][1] = b1;
+        acc[1][ph][0] = b0;
+        acc[1][ph][1] = b1;
+    }
+
+    uint w_ptr = og_tiles * 64u + og_tile * (cin_u * 64u);
+    uint s0 = interior_in ? gpu_packed_uvec4_idx(wg_y + wy + 0u, wg_x, 0u, pc.in_w, cin_u) : 0u;
+    uint s1 = interior_in ? gpu_packed_uvec4_idx(wg_y + wy + 1u, wg_x, 0u, pc.in_w, cin_u) : 0u;
+
+    for (uint ic8 = 0u; ic8 < cin_u; ++ic8) {
+        CMAT8_A a0, a1;
+        if (interior_in) {
+            CMAT8_LOAD_A(a0, src_buf.data, s0 + ic8, cin_u);
+            CMAT8_LOAD_A(a1, src_buf.data, s1 + ic8, cin_u);
+        } else {
+            CMAT8_SUBGROUP_SHARED_BARRIER();
+            if (lane < 16u) {
+                uint m_in = lane >> 3u;
+                uint r_in = lane & 7u;
+                uint iy   = wg_y + wy + m_in;
+                uint ix   = wg_x + r_in;
+                if (ix < pc.in_w && iy < pc.in_h) {
+                    sh_wbuf[sh_w + lane] = src_buf.data[gpu_packed_uvec4_idx(iy, ix, ic8, pc.in_w, cin_u)];
+                } else {
+                    sh_wbuf[sh_w + lane] = uvec4(0u);
+                }
+            }
+            CMAT8_SUBGROUP_SHARED_BARRIER();
+            CMAT8_LOAD_A(a0, sh_wbuf, sh_w + 0u, 1u);
+            CMAT8_LOAD_A(a1, sh_wbuf, sh_w + 8u, 1u);
+        }
+
+        for (uint ph = 0u; ph < 4u; ++ph) {
+            CMAT8_B w0, w1;
+            CMAT8_LOAD_B(w0, w_buf.w, w_ptr + 0u, 1u);
+            CMAT8_LOAD_B(w1, w_buf.w, w_ptr + 8u, 1u);
+            w_ptr += 16u;
+
+            acc[0][ph][0] = CMAT8_MAD(a0, w0, acc[0][ph][0]);
+            acc[1][ph][0] = CMAT8_MAD(a1, w0, acc[1][ph][0]);
+            acc[0][ph][1] = CMAT8_MAD(a0, w1, acc[0][ph][1]);
+            acc[1][ph][1] = CMAT8_MAD(a1, w1, acc[1][ph][1]);
+        }
+    }
+
+    uint m_px  = lane >> 4u; // 0..1
+    uint dx_px = lane & 15u; // 0..15
+    uint ox    = wg_x * 2u + dx_px;
+    uint act   = CMAT8_RESOLVE_ACT(pc.act_type);
+
+    for (uint dy = 0u; dy < 2u; ++dy) {
+        uint ph0 = dy * 2u;
+        uint ph1 = ph0 + 1u;
+
+        CMAT8_SUBGROUP_SHARED_BARRIER();
+        CMAT8_STORE_ACC(acc[0][ph0][0], sh_wbuf, sh_w + 0u,  4u);
+        CMAT8_STORE_ACC(acc[0][ph0][1], sh_wbuf, sh_w + 1u,  4u);
+        CMAT8_STORE_ACC(acc[0][ph1][0], sh_wbuf, sh_w + 2u,  4u);
+        CMAT8_STORE_ACC(acc[0][ph1][1], sh_wbuf, sh_w + 3u,  4u);
+        CMAT8_STORE_ACC(acc[1][ph0][0], sh_wbuf, sh_w + 32u, 4u);
+        CMAT8_STORE_ACC(acc[1][ph0][1], sh_wbuf, sh_w + 33u, 4u);
+        CMAT8_STORE_ACC(acc[1][ph1][0], sh_wbuf, sh_w + 34u, 4u);
+        CMAT8_STORE_ACC(acc[1][ph1][1], sh_wbuf, sh_w + 35u, 4u);
+        CMAT8_SUBGROUP_SHARED_BARRIER();
+
+        uint oy = (wg_y + wy + m_px) * 2u + dy;
+        if (ox < pc.out_w && oy < pc.out_h) {
+            uint d = gpu_packed_uvec4_idx(oy, ox, dst_u, pc.out_w, cout_u);
+            uvec4 u0 = sh_wbuf[sh_w + lane * 2u + 0u];
+            uvec4 u1 = sh_wbuf[sh_w + lane * 2u + 1u];
+            if (pc.skip_mode == FSR4_UP_SKIP_ADD || act != FSR4_ACT_NONE) {
+                f16vec4 v0, v1, v2, v3;
+                unpack_uvec4_2f16vec4(u0, v0, v1);
+                unpack_uvec4_2f16vec4(u1, v2, v3);
+                if (pc.skip_mode == FSR4_UP_SKIP_ADD) {
+                    f16vec4 s0_lo, s0_hi, s1_lo, s1_hi;
+                    unpack_uvec4_2f16vec4(skip_buf.data[d + 0u], s0_lo, s0_hi);
+                    unpack_uvec4_2f16vec4(skip_buf.data[d + 1u], s1_lo, s1_hi);
+                    v0 += s0_lo;
+                    v1 += s0_hi;
+                    v2 += s1_lo;
+                    v3 += s1_hi;
+                }
+                if (act != FSR4_ACT_NONE) {
+                    v0 = apply_act_f16vec4(v0, act);
+                    v1 = apply_act_f16vec4(v1, act);
+                    v2 = apply_act_f16vec4(v2, act);
+                    v3 = apply_act_f16vec4(v3, act);
+                }
+                u0 = pack_2f16vec4_uvec4(v0, v1);
+                u1 = pack_2f16vec4_uvec4(v2, v3);
+            }
+            dst_buf.data[d + 0u] = u0;
+            dst_buf.data[d + 1u] = u1;
+        }
+    }
+}

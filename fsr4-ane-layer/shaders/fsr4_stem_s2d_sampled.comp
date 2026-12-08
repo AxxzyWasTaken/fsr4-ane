@@ -1,0 +1,173 @@
+#version 460
+// SPDX-License-Identifier: MIT
+//
+// Sampled-image variant of Borealis Apple G17P FP16 Fused S2D(7->28) + Stem 1x1(28->16):
+//   - Identical math, workgroup tiling, push constants, and weight layout to
+//     wt/fsr4-ane-hybrid/shaders/gpu_unet_stem_s2d.comp
+//   - Reads inputs via VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE (texelFetch) so game SRVs
+//     and E2E inputs work in both SHADER_READ_ONLY_OPTIMAL and GENERAL layouts
+//     without requiring VK_IMAGE_USAGE_STORAGE_BIT.
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_fp16.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D inTex0;
+layout(set = 0, binding = 1) uniform texture2D inTex1;
+
+layout(std430, set = 0, binding = 2) readonly buffer StemWeights {
+    uvec4 w[];
+} w_buf;
+
+layout(std430, set = 0, binding = 3) writeonly buffer DstPacked {
+    uvec4 data[];
+} dst_buf;
+
+layout(push_constant) uniform StemS2DPC {
+    uint out_w;
+    uint out_h;
+    uint strip_in_y;
+    uint dst_w;
+    uint dst_h;
+    uint act_type;
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+void load_tex0_s2d(uint gx, uint gy, int max_x, int max_y,
+                   out f16vec4 c0, out f16vec4 c1, out f16vec4 c2, out f16vec4 c3) {
+    int px0 = min(int(gx * 2u),      max_x);
+    int px1 = min(int(gx * 2u + 1u), max_x);
+    int py0 = min(int(pc.strip_in_y + gy * 2u),      max_y);
+    int py1 = min(int(pc.strip_in_y + gy * 2u + 1u), max_y);
+
+    f16vec4 a00 = f16vec4(texelFetch(inTex0, ivec2(px0, py0), 0));
+    f16vec4 a01 = f16vec4(texelFetch(inTex0, ivec2(px1, py0), 0));
+    f16vec4 a10 = f16vec4(texelFetch(inTex0, ivec2(px0, py1), 0));
+    f16vec4 a11 = f16vec4(texelFetch(inTex0, ivec2(px1, py1), 0));
+
+    c0 = f16vec4(a00.x, a01.x, a10.x, a11.x);
+    c1 = f16vec4(a00.y, a01.y, a10.y, a11.y);
+    c2 = f16vec4(a00.z, a01.z, a10.z, a11.z);
+    c3 = f16vec4(a00.w, a01.w, a10.w, a11.w);
+}
+
+void load_tex1_s2d(uint gx, uint gy, int max_x, int max_y,
+                   out f16vec4 c4, out f16vec4 c5, out f16vec4 c6) {
+    int px0 = min(int(gx * 2u),      max_x);
+    int px1 = min(int(gx * 2u + 1u), max_x);
+    int py0 = min(int(pc.strip_in_y + gy * 2u),      max_y);
+    int py1 = min(int(pc.strip_in_y + gy * 2u + 1u), max_y);
+
+    f16vec4 b00 = f16vec4(texelFetch(inTex1, ivec2(px0, py0), 0));
+    f16vec4 b01 = f16vec4(texelFetch(inTex1, ivec2(px1, py0), 0));
+    f16vec4 b10 = f16vec4(texelFetch(inTex1, ivec2(px0, py1), 0));
+    f16vec4 b11 = f16vec4(texelFetch(inTex1, ivec2(px1, py1), 0));
+
+    c4 = f16vec4(b00.x, b01.x, b10.x, b11.x);
+    c5 = f16vec4(b00.y, b01.y, b10.y, b11.y);
+    c6 = f16vec4(b00.z, b01.z, b10.z, b11.z);
+}
+
+void mac_stem_ig(uint w_off, f16vec4 x00, f16vec4 x01, f16vec4 x10, f16vec4 x11,
+                 inout f16vec4 a00_0, inout f16vec4 a00_1, inout f16vec4 a00_2, inout f16vec4 a00_3,
+                 inout f16vec4 a01_0, inout f16vec4 a01_1, inout f16vec4 a01_2, inout f16vec4 a01_3,
+                 inout f16vec4 a10_0, inout f16vec4 a10_1, inout f16vec4 a10_2, inout f16vec4 a10_3,
+                 inout f16vec4 a11_0, inout f16vec4 a11_1, inout f16vec4 a11_2, inout f16vec4 a11_3) {
+    mac4x4_4px(w_buf.w[w_off + 0u], w_buf.w[w_off + 1u], x00, x01, x10, x11, a00_0, a01_0, a10_0, a11_0);
+    mac4x4_4px(w_buf.w[w_off + 2u], w_buf.w[w_off + 3u], x00, x01, x10, x11, a00_1, a01_1, a10_1, a11_1);
+    mac4x4_4px(w_buf.w[w_off + 4u], w_buf.w[w_off + 5u], x00, x01, x10, x11, a00_2, a01_2, a10_2, a11_2);
+    mac4x4_4px(w_buf.w[w_off + 6u], w_buf.w[w_off + 7u], x00, x01, x10, x11, a00_3, a01_3, a10_3, a11_3);
+}
+
+void main() {
+    uint gx0 = gl_WorkGroupID.x * 16u + gl_LocalInvocationID.x * 2u;
+    uint gy0 = gl_WorkGroupID.y * 16u + gl_LocalInvocationID.y * 2u;
+    uint gx1 = gx0 + 1u;
+    uint gy1 = gy0 + 1u;
+
+    if (gx0 >= pc.dst_w || gy0 >= pc.dst_h) {
+        return;
+    }
+
+    int max_x = int(pc.out_w) - 1;
+    int max_y = int(pc.out_h) - 1;
+    bool vx1 = (gx1 < pc.dst_w);
+    bool vy1 = (gy1 < pc.dst_h);
+    uint cx1 = vx1 ? gx1 : gx0;
+    uint cy1 = vy1 ? gy1 : gy0;
+
+    f16vec4 b0, b1, b2, b3;
+    unpack_uvec4_2f16vec4(w_buf.w[0u], b0, b1);
+    unpack_uvec4_2f16vec4(w_buf.w[1u], b2, b3);
+
+    f16vec4 a00_0 = b0, a00_1 = b1, a00_2 = b2, a00_3 = b3;
+    f16vec4 a01_0 = b0, a01_1 = b1, a01_2 = b2, a01_3 = b3;
+    f16vec4 a10_0 = b0, a10_1 = b1, a10_2 = b2, a10_3 = b3;
+    f16vec4 a11_0 = b0, a11_1 = b1, a11_2 = b2, a11_3 = b3;
+
+    {
+        f16vec4 p00_0, p00_1, p00_2, p00_3;
+        f16vec4 p01_0, p01_1, p01_2, p01_3;
+        f16vec4 p10_0, p10_1, p10_2, p10_3;
+        f16vec4 p11_0, p11_1, p11_2, p11_3;
+        load_tex0_s2d(gx0, gy0, max_x, max_y, p00_0, p00_1, p00_2, p00_3);
+        load_tex0_s2d(cx1, gy0, max_x, max_y, p01_0, p01_1, p01_2, p01_3);
+        load_tex0_s2d(gx0, cy1, max_x, max_y, p10_0, p10_1, p10_2, p10_3);
+        load_tex0_s2d(cx1, cy1, max_x, max_y, p11_0, p11_1, p11_2, p11_3);
+
+        mac_stem_ig(2u,  p00_0, p01_0, p10_0, p11_0, a00_0, a00_1, a00_2, a00_3, a01_0, a01_1, a01_2, a01_3, a10_0, a10_1, a10_2, a10_3, a11_0, a11_1, a11_2, a11_3);
+        mac_stem_ig(10u, p00_1, p01_1, p10_1, p11_1, a00_0, a00_1, a00_2, a00_3, a01_0, a01_1, a01_2, a01_3, a10_0, a10_1, a10_2, a10_3, a11_0, a11_1, a11_2, a11_3);
+        mac_stem_ig(18u, p00_2, p01_2, p10_2, p11_2, a00_0, a00_1, a00_2, a00_3, a01_0, a01_1, a01_2, a01_3, a10_0, a10_1, a10_2, a10_3, a11_0, a11_1, a11_2, a11_3);
+        mac_stem_ig(26u, p00_3, p01_3, p10_3, p11_3, a00_0, a00_1, a00_2, a00_3, a01_0, a01_1, a01_2, a01_3, a10_0, a10_1, a10_2, a10_3, a11_0, a11_1, a11_2, a11_3);
+    }
+
+    {
+        f16vec4 p00_4, p00_5, p00_6;
+        f16vec4 p01_4, p01_5, p01_6;
+        f16vec4 p10_4, p10_5, p10_6;
+        f16vec4 p11_4, p11_5, p11_6;
+        load_tex1_s2d(gx0, gy0, max_x, max_y, p00_4, p00_5, p00_6);
+        load_tex1_s2d(cx1, gy0, max_x, max_y, p01_4, p01_5, p01_6);
+        load_tex1_s2d(gx0, cy1, max_x, max_y, p10_4, p10_5, p10_6);
+        load_tex1_s2d(cx1, cy1, max_x, max_y, p11_4, p11_5, p11_6);
+
+        mac_stem_ig(34u, p00_4, p01_4, p10_4, p11_4, a00_0, a00_1, a00_2, a00_3, a01_0, a01_1, a01_2, a01_3, a10_0, a10_1, a10_2, a10_3, a11_0, a11_1, a11_2, a11_3);
+        mac_stem_ig(42u, p00_5, p01_5, p10_5, p11_5, a00_0, a00_1, a00_2, a00_3, a01_0, a01_1, a01_2, a01_3, a10_0, a10_1, a10_2, a10_3, a11_0, a11_1, a11_2, a11_3);
+        mac_stem_ig(50u, p00_6, p01_6, p10_6, p11_6, a00_0, a00_1, a00_2, a00_3, a01_0, a01_1, a01_2, a01_3, a10_0, a10_1, a10_2, a10_3, a11_0, a11_1, a11_2, a11_3);
+    }
+
+    if (pc.act_type != FSR4_ACT_NONE) {
+        a00_0 = apply_act_f16vec4(a00_0, pc.act_type); a00_1 = apply_act_f16vec4(a00_1, pc.act_type);
+        a00_2 = apply_act_f16vec4(a00_2, pc.act_type); a00_3 = apply_act_f16vec4(a00_3, pc.act_type);
+        a01_0 = apply_act_f16vec4(a01_0, pc.act_type); a01_1 = apply_act_f16vec4(a01_1, pc.act_type);
+        a01_2 = apply_act_f16vec4(a01_2, pc.act_type); a01_3 = apply_act_f16vec4(a01_3, pc.act_type);
+        a10_0 = apply_act_f16vec4(a10_0, pc.act_type); a10_1 = apply_act_f16vec4(a10_1, pc.act_type);
+        a10_2 = apply_act_f16vec4(a10_2, pc.act_type); a10_3 = apply_act_f16vec4(a10_3, pc.act_type);
+        a11_0 = apply_act_f16vec4(a11_0, pc.act_type); a11_1 = apply_act_f16vec4(a11_1, pc.act_type);
+        a11_2 = apply_act_f16vec4(a11_2, pc.act_type); a11_3 = apply_act_f16vec4(a11_3, pc.act_type);
+    }
+
+    uint dst00 = gpu_packed_uvec4_idx(gy0, gx0, 0u, pc.dst_w, 2u);
+    dst_buf.data[dst00 + 0u] = pack_2f16vec4_uvec4(a00_0, a00_1);
+    dst_buf.data[dst00 + 1u] = pack_2f16vec4_uvec4(a00_2, a00_3);
+
+    if (vx1) {
+        dst_buf.data[dst00 + 2u] = pack_2f16vec4_uvec4(a01_0, a01_1);
+        dst_buf.data[dst00 + 3u] = pack_2f16vec4_uvec4(a01_2, a01_3);
+    }
+    if (vy1) {
+        uint dst10 = gpu_packed_uvec4_idx(gy1, gx0, 0u, pc.dst_w, 2u);
+        dst_buf.data[dst10 + 0u] = pack_2f16vec4_uvec4(a10_0, a10_1);
+        dst_buf.data[dst10 + 1u] = pack_2f16vec4_uvec4(a10_2, a10_3);
+        if (vx1) {
+            dst_buf.data[dst10 + 2u] = pack_2f16vec4_uvec4(a11_0, a11_1);
+            dst_buf.data[dst10 + 3u] = pack_2f16vec4_uvec4(a11_2, a11_3);
+        }
+    }
+}

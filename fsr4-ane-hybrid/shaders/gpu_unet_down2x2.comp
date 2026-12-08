@@ -1,0 +1,136 @@
+#version 460
+// SPDX-License-Identifier: MIT
+//
+// Borealis Apple G17P FP16 U-Net Strided 2x2 Downscale Convolution (k=2, s=2, pad=0):
+//   - Planar 64B-row-aligned FP16 tensors: [1, Cin, H, W] -> [1, Cout, H/2, W/2]
+//   - Packs each input channel's 2x2 spatial patch [p00, p01, p10, p11] into f16vec4
+//     for single-instruction f16vec4 dot products against shared-memory weights
+//   - Fused bias + activation
+//
+// Weights layout: [Cout, Cin, 4] contiguous FP16 (4 taps = dy*2 + dx)
+// Bias layout:    [Cout] FP16
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_fp16.glsl"
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    float16_t data[];
+} src_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer WeightBuf {
+    float16_t data[];
+} w_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer BiasBuf {
+    float16_t data[];
+} b_buf;
+
+layout(std430, set = 0, binding = 3) writeonly buffer DstBuf {
+    float16_t data[];
+} dst_buf;
+
+layout(push_constant) uniform Down2x2PC {
+    uint in_w;
+    uint in_h;
+    uint out_w;
+    uint out_h;
+    uint cin;
+    uint cout;
+    uint src_row_stride_f16;
+    uint dst_row_stride_f16;
+    uint act_type;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+} pc;
+
+// 4 output channels x 4 input channels per tile, each holding 4 spatial taps as f16vec4.
+shared f16vec4 sh_w[4][4];
+shared f16vec4 sh_b;
+
+void main() {
+    uint ox = gl_GlobalInvocationID.x;
+    uint oy = gl_GlobalInvocationID.y;
+    uint oc_base = gl_WorkGroupID.z * 4u;
+    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+
+    bool in_bounds = (ox < pc.out_w && oy < pc.out_h);
+
+    if (tid == 0u) {
+        sh_b = f16vec4(
+            (oc_base + 0u < pc.cout) ? b_buf.data[oc_base + 0u] : float16_t(0.0),
+            (oc_base + 1u < pc.cout) ? b_buf.data[oc_base + 1u] : float16_t(0.0),
+            (oc_base + 2u < pc.cout) ? b_buf.data[oc_base + 2u] : float16_t(0.0),
+            (oc_base + 3u < pc.cout) ? b_buf.data[oc_base + 3u] : float16_t(0.0)
+        );
+    }
+    barrier();
+
+    f16vec4 acc = sh_b;
+    uint ix0 = ox * 2u;
+    uint iy0 = oy * 2u;
+    uint ix1 = min(ix0 + 1u, pc.in_w - 1u);
+    uint iy1 = min(iy0 + 1u, pc.in_h - 1u);
+
+    for (uint ic_tile = 0u; ic_tile < pc.cin; ic_tile += 4u) {
+        if (tid < 16u) {
+            uint k = tid >> 2u;
+            uint j = tid & 3u;
+            uint oc = oc_base + k;
+            uint ic = ic_tile + j;
+            if (oc < pc.cout && ic < pc.cin) {
+                uint wb = (oc * pc.cin + ic) * 4u;
+                sh_w[k][j] = f16vec4(
+                    w_buf.data[wb + 0u],
+                    w_buf.data[wb + 1u],
+                    w_buf.data[wb + 2u],
+                    w_buf.data[wb + 3u]
+                );
+            } else {
+                sh_w[k][j] = f16vec4(0.0);
+            }
+        }
+        barrier();
+
+        if (in_bounds) {
+            for (uint j = 0u; j < 4u; ++j) {
+                uint ic = ic_tile + j;
+                if (ic >= pc.cin) {
+                    break;
+                }
+                uint p_base = ic * pc.in_h * pc.src_row_stride_f16;
+                uint r0 = p_base + iy0 * pc.src_row_stride_f16;
+                uint r1 = p_base + iy1 * pc.src_row_stride_f16;
+                f16vec4 patch_v = f16vec4(
+                    src_buf.data[r0 + ix0],
+                    src_buf.data[r0 + ix1],
+                    src_buf.data[r1 + ix0],
+                    src_buf.data[r1 + ix1]
+                );
+                acc.x += dot(patch_v, sh_w[0][j]);
+                acc.y += dot(patch_v, sh_w[1][j]);
+                acc.z += dot(patch_v, sh_w[2][j]);
+                acc.w += dot(patch_v, sh_w[3][j]);
+            }
+        }
+        barrier();
+    }
+
+    if (!in_bounds) {
+        return;
+    }
+
+    acc = apply_act_f16vec4(acc, pc.act_type);
+
+    for (uint k = 0u; k < 4u; ++k) {
+        uint oc = oc_base + k;
+        if (oc < pc.cout) {
+            dst_buf.data[planar_f16_idx(oc, oy, ox, pc.out_h, pc.dst_row_stride_f16)] = acc[k];
+        }
+    }
+}

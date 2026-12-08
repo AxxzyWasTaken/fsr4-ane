@@ -1,0 +1,109 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// Pack up to 8-channel textures (typically 7-ch FSR 4 input SRVs) using
+// 2x2 Space-to-Depth into a planar FP16 ANE input surface
+// [1, 4 * in_channels, H/2, W/2] honoring exact HWX row & plane strides.
+//
+// Reads inputs as VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE via texelFetch so game
+// SRVs do NOT require VK_IMAGE_USAGE_STORAGE_BIT or VK_IMAGE_LAYOUT_GENERAL.
+// Uses uint32 SSBO stores with packHalf2x16 so zero 16-bit storage device
+// features are required from the host application's VkDevice.
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D inTex0;
+layout(set = 0, binding = 1) uniform texture2D inTex1;
+
+layout(std430, set = 0, binding = 2) writeonly buffer AneInputBuf {
+    uint data[];
+} ane_in;
+
+layout(push_constant) uniform PackParams {
+    uint grid_w;          // W_active / 2
+    uint grid_h;          // H_active / 2
+    uint in_channels;     // 1..8 (7 -> 28 ANE channels)
+    uint row_stride_u32;  // HWX row_stride_bytes / 4
+    uint origin_x;        // even pixel origin X (0 for full frame)
+    uint origin_y;        // even pixel origin Y (0 for full frame)
+    uint layout_dcr;      // 0 = CRD (c*4 + dy*2 + dx), 1 = DCR ((dy*2 + dx)*C + c)
+    uint plane_stride_u32;// HWX plane_stride_bytes / 4 (0 -> grid_h * row_stride_u32)
+} pc;
+
+void store_pair(uint ane_ch, uint gy, uint gx, float v0, float v1) {
+    uint plane_u32 = (pc.plane_stride_u32 != 0u) ? pc.plane_stride_u32 : (pc.grid_h * pc.row_stride_u32);
+    uint idx = ane_ch * plane_u32 + gy * pc.row_stride_u32 + gx;
+    ane_in.data[idx] = packHalf2x16(vec2(v0, v1));
+}
+
+uint map_ane_ch(uint c, uint phase) {
+    return (pc.layout_dcr != 0u) ? (phase * pc.in_channels + c) : (c * 4u + phase);
+}
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    uint x0 = gx * 2u;
+    if (x0 >= pc.grid_w || gy >= pc.grid_h) {
+        return;
+    }
+    uint x1 = x0 + 1u;
+    bool has_x1 = (x1 < pc.grid_w);
+
+    int px0 = int(pc.origin_x + x0 * 2u);
+    int py0 = int(pc.origin_y + gy * 2u);
+
+    // Load 2x2 block for grid column x0 from inTex0 via samplerless texelFetch
+    vec4 a00 = texelFetch(inTex0, ivec2(px0,     py0),     0);
+    vec4 a01 = texelFetch(inTex0, ivec2(px0 + 1, py0),     0);
+    vec4 a10 = texelFetch(inTex0, ivec2(px0,     py0 + 1), 0);
+    vec4 a11 = texelFetch(inTex0, ivec2(px0 + 1, py0 + 1), 0);
+
+    // Load 2x2 block for grid column x1 from inTex0 (zero-padded if odd grid_w)
+    vec4 b00 = vec4(0.0);
+    vec4 b01 = vec4(0.0);
+    vec4 b10 = vec4(0.0);
+    vec4 b11 = vec4(0.0);
+    if (has_x1) {
+        int px1 = int(pc.origin_x + x1 * 2u);
+        b00 = texelFetch(inTex0, ivec2(px1,     py0),     0);
+        b01 = texelFetch(inTex0, ivec2(px1 + 1, py0),     0);
+        b10 = texelFetch(inTex0, ivec2(px1,     py0 + 1), 0);
+        b11 = texelFetch(inTex0, ivec2(px1 + 1, py0 + 1), 0);
+    }
+
+    uint c0_max = min(pc.in_channels, 4u);
+    for (uint c = 0u; c < c0_max; ++c) {
+        store_pair(map_ane_ch(c, 0u), gy, gx, a00[c], b00[c]);
+        store_pair(map_ane_ch(c, 1u), gy, gx, a01[c], b01[c]);
+        store_pair(map_ane_ch(c, 2u), gy, gx, a10[c], b10[c]);
+        store_pair(map_ane_ch(c, 3u), gy, gx, a11[c], b11[c]);
+    }
+
+    if (pc.in_channels > 4u) {
+        vec4 c00 = texelFetch(inTex1, ivec2(px0,     py0),     0);
+        vec4 c01 = texelFetch(inTex1, ivec2(px0 + 1, py0),     0);
+        vec4 c10 = texelFetch(inTex1, ivec2(px0,     py0 + 1), 0);
+        vec4 c11 = texelFetch(inTex1, ivec2(px0 + 1, py0 + 1), 0);
+
+        vec4 d00 = vec4(0.0);
+        vec4 d01 = vec4(0.0);
+        vec4 d10 = vec4(0.0);
+        vec4 d11 = vec4(0.0);
+        if (has_x1) {
+            int px1 = int(pc.origin_x + x1 * 2u);
+            d00 = texelFetch(inTex1, ivec2(px1,     py0),     0);
+            d01 = texelFetch(inTex1, ivec2(px1 + 1, py0),     0);
+            d10 = texelFetch(inTex1, ivec2(px1,     py0 + 1), 0);
+            d11 = texelFetch(inTex1, ivec2(px1 + 1, py0 + 1), 0);
+        }
+
+        uint c1_max = min(pc.in_channels, 8u);
+        for (uint c = 4u; c < c1_max; ++c) {
+            uint lc = c - 4u;
+            store_pair(map_ane_ch(c, 0u), gy, gx, c00[lc], d00[lc]);
+            store_pair(map_ane_ch(c, 1u), gy, gx, c01[lc], d01[lc]);
+            store_pair(map_ane_ch(c, 2u), gy, gx, c10[lc], d10[lc]);
+            store_pair(map_ane_ch(c, 3u), gy, gx, c11[lc], d11[lc]);
+        }
+    }
+}

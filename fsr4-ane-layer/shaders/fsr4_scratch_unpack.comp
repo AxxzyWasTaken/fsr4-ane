@@ -1,0 +1,184 @@
+#version 460
+// SPDX-License-Identifier: MIT
+//
+// Real-game ScratchBuffer post-stem unpack shader (FSR4_ANE_FLAG_SCRATCH_POST_STEM):
+//   - Reads AMD prepass post-stem output [1, 16, s1_h, s1_w] from ScratchBuffer at
+//     in_byte_offset + (y + pad_y) * row_stride_bytes + (x + pad_x) * px_bytes.
+//   - Supports elem_fmt:
+//       0 = OCP FP8 E4M3FN (1 byte/elem, 16 bytes/pixel = 4 uint32; exact normal + subnormal, zero-safe)
+//       1 = IEEE FP16      (2 bytes/elem, 32 bytes/pixel = 8 uint32)
+//       2 = Signed INT8    (1 byte/elem, 16 bytes/pixel = 4 uint32)
+//   - Writes either:
+//       out_mode == 0: GPU channel-packed FP16 [dst_h, dst_w, 2 uvec4] (C=16)
+//       out_mode == 1: ANE 64B-row-aligned planar FP16 [1, 16, dst_h, dst_w]
+//   - Zero-pads out-of-frame pixels (gx >= s1_w || sy >= s1_h).
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_fp16.glsl"
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ScratchIn {
+    uvec4 data[];
+} src_buf;
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstPacked {
+    uvec4 data[];
+} dst_packed;
+
+layout(std430, set = 0, binding = 2) writeonly buffer DstPlanar {
+    uvec4 data[];
+} dst_planar;
+
+layout(push_constant) uniform ScratchUnpackPC {
+    uint s1_w;
+    uint s1_h;
+    uint dst_w;
+    uint dst_h;
+    uint strip_y0;
+    uint pad_x;
+    uint pad_y;
+    uint src_row_stride_u32;
+    uint src_base_u32;
+    uint elem_fmt;
+    uint out_mode;
+    uint dst_row_stride_f16;
+    uint dst_plane_stride_f16;
+    uint strip_x0;
+    uint _pad1;
+    uint _pad2;
+} pc;
+
+// Exact 256/256 bit-identical OCP FP8 E4M3FN -> IEEE FP16 bit pattern (NaN -> +0.0).
+uint fp8_to_f16_bits(uint b) {
+    uint mag  = b & 0x7Fu;
+    uint sign = (b & 0x80u) << 8u;
+    uint lut  = (mag < 4u) ? 0x1E1C1800u : 0x23222120u;
+    uint sub  = ((lut >> ((mag & 3u) << 3u)) & 0xFFu) << 8u;
+    uint norm = (mag << 7u) + 0x2000u;
+    uint body = (mag >= 8u) ? norm : sub;
+    return (mag == 0x7Fu) ? 0u : (sign | body);
+}
+
+shared float16_t sh_tile[16][8][16];
+
+f16vec4 decode_fp8x4_alu(uint word) {
+    uint h0 = fp8_to_f16_bits(word & 0xFFu);
+    uint h1 = fp8_to_f16_bits((word >> 8u) & 0xFFu);
+    uint h2 = fp8_to_f16_bits((word >> 16u) & 0xFFu);
+    uint h3 = fp8_to_f16_bits((word >> 24u) & 0xFFu);
+    return f16vec4(unpackFloat2x16(h0 | (h1 << 16u)), unpackFloat2x16(h2 | (h3 << 16u)));
+}
+
+// AMD FSR 4.1 INT8 prepass quantizes stem output as clamp(roundEven(x * 64.0), -128, 127)
+// (a_in_exp = b_exp(13) - w_exp(7) = 6 -> scale = 2^-6 = 0.015625).
+f16vec4 decode_i8x4(uint word) {
+    int iw = int(word);
+    return f16vec4(
+        float16_t(float(bitfieldExtract(iw, 0, 8)) * 0.015625),
+        float16_t(float(bitfieldExtract(iw, 8, 8)) * 0.015625),
+        float16_t(float(bitfieldExtract(iw, 16, 8)) * 0.015625),
+        float16_t(float(bitfieldExtract(iw, 24, 8)) * 0.015625)
+    );
+}
+
+void main() {
+    uint lx  = gl_LocalInvocationID.x; // 0..15
+    uint ly  = gl_LocalInvocationID.y; // 0..7
+    uint tid = ly * 16u + lx;          // 0..127
+
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    bool in_dst = (gx < pc.dst_w) && (gy < pc.dst_h);
+    if (pc.out_mode == 0u && !in_dst) {
+        return;
+    }
+
+    uint sx = pc.strip_x0 + gx;
+    uint sy = pc.strip_y0 + gy;
+    f16vec4 v0 = f16vec4(float16_t(0.0));
+    f16vec4 v1 = f16vec4(float16_t(0.0));
+    f16vec4 v2 = f16vec4(float16_t(0.0));
+    f16vec4 v3 = f16vec4(float16_t(0.0));
+
+    if (in_dst && sx < pc.s1_w && sy < pc.s1_h) {
+        uint row_base_v4 = (pc.src_base_u32 >> 2u) + (sy + pc.pad_y) * (pc.src_row_stride_u32 >> 2u);
+        if (pc.elem_fmt == 0u) {
+            uvec4 raw = src_buf.data[row_base_v4 + (sx + pc.pad_x)];
+            v0 = decode_fp8x4_alu(raw.x);
+            v1 = decode_fp8x4_alu(raw.y);
+            v2 = decode_fp8x4_alu(raw.z);
+            v3 = decode_fp8x4_alu(raw.w);
+        } else if (pc.elem_fmt == 1u) {
+            uint base_v4 = row_base_v4 + (sx + pc.pad_x) * 2u;
+            uvec4 lo = src_buf.data[base_v4 + 0u];
+            uvec4 hi = src_buf.data[base_v4 + 1u];
+            unpack_uvec4_2f16vec4(lo, v0, v1);
+            unpack_uvec4_2f16vec4(hi, v2, v3);
+        } else {
+            uvec4 raw = src_buf.data[row_base_v4 + (sx + pc.pad_x)];
+            v0 = decode_i8x4(raw.x);
+            v1 = decode_i8x4(raw.y);
+            v2 = decode_i8x4(raw.z);
+            v3 = decode_i8x4(raw.w);
+        }
+    }
+
+    if (pc.out_mode == 0u) {
+        uint d = gpu_packed_uvec4_idx(gy, gx, 0u, pc.dst_w, 2u);
+        dst_packed.data[d + 0u] = pack_2f16vec4_uvec4(v0, v1);
+        dst_packed.data[d + 1u] = pack_2f16vec4_uvec4(v2, v3);
+    } else {
+        // Transpose 16x8x16 tile in threadgroup memory and emit 2 coalesced uvec4 (128-bit)
+        // stores per thread along X (8x fewer store instructions than scalar float16_t writes).
+        sh_tile[0][ly][lx]  = v0.x;
+        sh_tile[1][ly][lx]  = v0.y;
+        sh_tile[2][ly][lx]  = v0.z;
+        sh_tile[3][ly][lx]  = v0.w;
+        sh_tile[4][ly][lx]  = v1.x;
+        sh_tile[5][ly][lx]  = v1.y;
+        sh_tile[6][ly][lx]  = v1.z;
+        sh_tile[7][ly][lx]  = v1.w;
+        sh_tile[8][ly][lx]  = v2.x;
+        sh_tile[9][ly][lx]  = v2.y;
+        sh_tile[10][ly][lx] = v2.z;
+        sh_tile[11][ly][lx] = v2.w;
+        sh_tile[12][ly][lx] = v3.x;
+        sh_tile[13][ly][lx] = v3.y;
+        sh_tile[14][ly][lx] = v3.z;
+        sh_tile[15][ly][lx] = v3.w;
+        barrier();
+
+        uint plane_f16 = (pc.dst_plane_stride_f16 != 0u)
+                             ? pc.dst_plane_stride_f16
+                             : (pc.dst_h * pc.dst_row_stride_f16);
+        uint row_v4   = pc.dst_row_stride_f16 >> 3u;
+        uint plane_v4 = plane_f16 >> 3u;
+        uint wg_x0    = gl_WorkGroupID.x * 16u;
+        uint wg_y0    = gl_WorkGroupID.y * 8u;
+
+        // 256 uvec4 stores total (16 ch * 8 rows * 2 halves of 8 pixels) across 128 threads.
+        for (uint k = 0u; k < 2u; ++k) {
+            uint idx    = tid + k * 128u;
+            uint x_half = idx & 1u;
+            uint ry     = (idx >> 1u) & 7u;
+            uint c      = idx >> 4u;
+            uint out_y  = wg_y0 + ry;
+            uint out_x0 = wg_x0 + x_half * 8u;
+            if (out_y < pc.dst_h && out_x0 < pc.dst_w) {
+                uint lx0 = x_half * 8u;
+                f16vec4 lo = f16vec4(
+                    sh_tile[c][ry][lx0 + 0u], sh_tile[c][ry][lx0 + 1u],
+                    sh_tile[c][ry][lx0 + 2u], sh_tile[c][ry][lx0 + 3u]);
+                f16vec4 hi = f16vec4(
+                    sh_tile[c][ry][lx0 + 4u], sh_tile[c][ry][lx0 + 5u],
+                    sh_tile[c][ry][lx0 + 6u], sh_tile[c][ry][lx0 + 7u]);
+                dst_planar.data[c * plane_v4 + out_y * row_v4 + (out_x0 >> 3u)] =
+                    pack_2f16vec4_uvec4(lo, hi);
+            }
+        }
+    }
+}

@@ -1,0 +1,134 @@
+#version 460
+// SPDX-License-Identifier: MIT
+//
+// HYBRID_TILE Seam-Free Strip Stitch + Fused 2x2 Depth-to-Space (Borealis Apple G17P FP16):
+//   Strictly partitions full-resolution output rows [0 .. out_h):
+//     - Rows [0 .. split_y)     read exclusively from GPU strip interior (bottom halo dropped)
+//     - Rows [split_y .. out_h) read exclusively from ANE strip interior (top halo dropped)
+//   Writes final 8-channel RGBA16F game output textures (outTex0 ch 0..3, outTex1 ch 4..7)
+//   with zero overlap, zero gap, and bit-identical seam continuity.
+//
+// Modes:
+//   mode == 0: Dual-strip fused 2x2 D2S from 32-ch planar FP16 [1, 32, strip_h/2, out_w/2] (CRD)
+//   mode == 1: Dual-strip direct 8-ch full-res planar FP16 [1, 8, strip_h, out_w]
+//   mode == 2: ANE-only zero-copy direct-out 2x2 D2S for [split_y .. out_h) (dispatched over out_h - split_y)
+//   mode == 3: ANE-only zero-copy direct-out 8-ch planar for [split_y .. out_h) (dispatched over out_h - split_y)
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_fp16.glsl"
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer GpuStripBuf {
+    float16_t data[];
+} gpu_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer AneStripBuf {
+    float16_t data[];
+} ane_buf;
+
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D outTex0;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D outTex1;
+
+layout(push_constant) uniform TileStitchPC {
+    uint out_w;
+    uint out_h;
+    uint split_y;
+    uint gpu_strip_h_half;
+    uint gpu_row_stride_f16;
+    uint ane_strip_h_half;
+    uint ane_row_stride_f16;
+    uint ane_crop_top_px;
+    uint mode;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+} pc;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    bool ane_only = (pc.mode == FSR4_STITCH_ANE_ONLY_D2S_32CH || pc.mode == FSR4_STITCH_ANE_ONLY_8CH);
+    uint y = ane_only ? (pc.split_y + gl_GlobalInvocationID.y) : gl_GlobalInvocationID.y;
+    if (x >= pc.out_w || y >= pc.out_h) {
+        return;
+    }
+
+    bool use_gpu = (!ane_only) && (y < pc.split_y);
+    uint local_y = use_gpu ? y : ((y - pc.split_y) + pc.ane_crop_top_px);
+    bool is_d2s = (pc.mode == FSR4_STITCH_BOTH_D2S_32CH || pc.mode == FSR4_STITCH_ANE_ONLY_D2S_32CH);
+
+    vec4 out0;
+    vec4 out1;
+
+    if (is_d2s) {
+        // Fused 2x2 Depth-to-Space from 32-ch planar FP16 (CRD: c*4 + dy*2 + dx)
+        uint gx = x >> 1u;
+        uint gy = local_y >> 1u;
+        uint phase = ((local_y & 1u) << 1u) | (x & 1u);
+
+        if (use_gpu) {
+            out0 = vec4(
+                float(gpu_buf.data[planar_f16_idx(0u * 4u + phase, gy, gx, pc.gpu_strip_h_half, pc.gpu_row_stride_f16)]),
+                float(gpu_buf.data[planar_f16_idx(1u * 4u + phase, gy, gx, pc.gpu_strip_h_half, pc.gpu_row_stride_f16)]),
+                float(gpu_buf.data[planar_f16_idx(2u * 4u + phase, gy, gx, pc.gpu_strip_h_half, pc.gpu_row_stride_f16)]),
+                float(gpu_buf.data[planar_f16_idx(3u * 4u + phase, gy, gx, pc.gpu_strip_h_half, pc.gpu_row_stride_f16)])
+            );
+            out1 = vec4(
+                float(gpu_buf.data[planar_f16_idx(4u * 4u + phase, gy, gx, pc.gpu_strip_h_half, pc.gpu_row_stride_f16)]),
+                float(gpu_buf.data[planar_f16_idx(5u * 4u + phase, gy, gx, pc.gpu_strip_h_half, pc.gpu_row_stride_f16)]),
+                float(gpu_buf.data[planar_f16_idx(6u * 4u + phase, gy, gx, pc.gpu_strip_h_half, pc.gpu_row_stride_f16)]),
+                float(gpu_buf.data[planar_f16_idx(7u * 4u + phase, gy, gx, pc.gpu_strip_h_half, pc.gpu_row_stride_f16)])
+            );
+        } else {
+            out0 = vec4(
+                float(ane_buf.data[planar_f16_idx(0u * 4u + phase, gy, gx, pc.ane_strip_h_half, pc.ane_row_stride_f16)]),
+                float(ane_buf.data[planar_f16_idx(1u * 4u + phase, gy, gx, pc.ane_strip_h_half, pc.ane_row_stride_f16)]),
+                float(ane_buf.data[planar_f16_idx(2u * 4u + phase, gy, gx, pc.ane_strip_h_half, pc.ane_row_stride_f16)]),
+                float(ane_buf.data[planar_f16_idx(3u * 4u + phase, gy, gx, pc.ane_strip_h_half, pc.ane_row_stride_f16)])
+            );
+            out1 = vec4(
+                float(ane_buf.data[planar_f16_idx(4u * 4u + phase, gy, gx, pc.ane_strip_h_half, pc.ane_row_stride_f16)]),
+                float(ane_buf.data[planar_f16_idx(5u * 4u + phase, gy, gx, pc.ane_strip_h_half, pc.ane_row_stride_f16)]),
+                float(ane_buf.data[planar_f16_idx(6u * 4u + phase, gy, gx, pc.ane_strip_h_half, pc.ane_row_stride_f16)]),
+                float(ane_buf.data[planar_f16_idx(7u * 4u + phase, gy, gx, pc.ane_strip_h_half, pc.ane_row_stride_f16)])
+            );
+        }
+    } else {
+        // Direct 8-ch full-res planar FP16 [1, 8, strip_h, out_w]
+        uint gpu_h_full = pc.gpu_strip_h_half * 2u;
+        uint ane_h_full = pc.ane_strip_h_half * 2u;
+        if (use_gpu) {
+            out0 = vec4(
+                float(gpu_buf.data[planar_f16_idx(0u, local_y, x, gpu_h_full, pc.gpu_row_stride_f16)]),
+                float(gpu_buf.data[planar_f16_idx(1u, local_y, x, gpu_h_full, pc.gpu_row_stride_f16)]),
+                float(gpu_buf.data[planar_f16_idx(2u, local_y, x, gpu_h_full, pc.gpu_row_stride_f16)]),
+                float(gpu_buf.data[planar_f16_idx(3u, local_y, x, gpu_h_full, pc.gpu_row_stride_f16)])
+            );
+            out1 = vec4(
+                float(gpu_buf.data[planar_f16_idx(4u, local_y, x, gpu_h_full, pc.gpu_row_stride_f16)]),
+                float(gpu_buf.data[planar_f16_idx(5u, local_y, x, gpu_h_full, pc.gpu_row_stride_f16)]),
+                float(gpu_buf.data[planar_f16_idx(6u, local_y, x, gpu_h_full, pc.gpu_row_stride_f16)]),
+                float(gpu_buf.data[planar_f16_idx(7u, local_y, x, gpu_h_full, pc.gpu_row_stride_f16)])
+            );
+        } else {
+            out0 = vec4(
+                float(ane_buf.data[planar_f16_idx(0u, local_y, x, ane_h_full, pc.ane_row_stride_f16)]),
+                float(ane_buf.data[planar_f16_idx(1u, local_y, x, ane_h_full, pc.ane_row_stride_f16)]),
+                float(ane_buf.data[planar_f16_idx(2u, local_y, x, ane_h_full, pc.ane_row_stride_f16)]),
+                float(ane_buf.data[planar_f16_idx(3u, local_y, x, ane_h_full, pc.ane_row_stride_f16)])
+            );
+            out1 = vec4(
+                float(ane_buf.data[planar_f16_idx(4u, local_y, x, ane_h_full, pc.ane_row_stride_f16)]),
+                float(ane_buf.data[planar_f16_idx(5u, local_y, x, ane_h_full, pc.ane_row_stride_f16)]),
+                float(ane_buf.data[planar_f16_idx(6u, local_y, x, ane_h_full, pc.ane_row_stride_f16)]),
+                float(ane_buf.data[planar_f16_idx(7u, local_y, x, ane_h_full, pc.ane_row_stride_f16)])
+            );
+        }
+    }
+
+    imageStore(outTex0, ivec2(int(x), int(y)), out0);
+    imageStore(outTex1, ivec2(int(x), int(y)), out1);
+}

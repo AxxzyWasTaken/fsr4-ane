@@ -1,0 +1,36 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// Dummy sentinel fallback shader for fsr4-layer-e2e.
+//
+// When VK_LAYER_AURORA_fsr4_ane intercepts the preceding 64-byte
+// Fsr4AneSentinelHeader push constant + vkCmdDispatch(1, 1, 1), this shader
+// is NEVER executed by the GPU, so status_buf.words[0] remains untouched
+// (not 0xDEAD0001).
+//
+// If the layer did NOT load or fell back to passthrough, this shader runs
+// and writes 0xDEAD0001 into status_buf.words[0], giving a 100% unambiguous
+// proof of interception vs fallthrough.
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D inTex0;
+layout(set = 0, binding = 1) uniform texture2D inTex1;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D outTex0;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D outTex1;
+layout(std430, set = 0, binding = 6) buffer StatusBuf {
+    uint words[4];
+} status_buf;
+
+layout(push_constant) uniform SentinelPC {
+    uint words[16];
+} pc;
+
+void main() {
+    // Reference bindings lightly so layouts are preserved identically
+    vec4 s0 = texelFetch(inTex0, ivec2(0, 0), 0);
+    vec4 s1 = texelFetch(inTex1, ivec2(0, 0), 0);
+    status_buf.words[0] = 0xDEAD0001u;
+    status_buf.words[1] = pc.words[0];
+    status_buf.words[2] = floatBitsToUint(s0.x + s1.x);
+    status_buf.words[3] = pc.words[12];
+}

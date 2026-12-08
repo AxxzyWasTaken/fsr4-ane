@@ -1,0 +1,92 @@
+#version 460
+// SPDX-License-Identifier: MIT
+//
+// Sampled-image variant of HYBRID_TILE Strip Pre-Pack + 2x2 Space-to-Depth:
+//   - Packs full-res 7-ch input strip [strip_in_y .. strip_in_y + strip_padded_h)
+//     into 64B-row-aligned planar FP16 [1, 28, dst_h, dst_w] in CRD order,
+//     zero-padding out-of-frame bottom padding rows (sy >= out_h).
+//   - Reads inputs via VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE (texelFetch) so game SRVs
+//     and E2E inputs work without VK_IMAGE_USAGE_STORAGE_BIT.
+//   - Optional plane_stride_f16 in slot 7 honors exact HWX plane strides (M5).
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_fp16.glsl"
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D inTex0;
+layout(set = 0, binding = 1) uniform texture2D inTex1;
+
+layout(std430, set = 0, binding = 2) writeonly buffer StripS2DBuf {
+    float16_t data[];
+} dst_buf;
+
+layout(push_constant) uniform TilePackS2DPC {
+    uint out_w;
+    uint out_h;
+    uint strip_in_y;
+    uint strip_padded_h;
+    uint dst_w;
+    uint dst_h;
+    uint dst_row_stride_f16;
+    uint dst_plane_stride_f16;
+} pc;
+
+uint dst_idx(uint ch, uint gy, uint gx) {
+    uint plane = (pc.dst_plane_stride_f16 != 0u)
+                     ? pc.dst_plane_stride_f16
+                     : (pc.dst_h * pc.dst_row_stride_f16);
+    return ch * plane + gy * pc.dst_row_stride_f16 + gx;
+}
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    if (gx >= pc.dst_w || gy >= pc.dst_h) {
+        return;
+    }
+
+    int max_x = int(pc.out_w) - 1;
+    int out_h_i = int(pc.out_h);
+    int px = int(gx * 2u);
+    int py = int(pc.strip_in_y + gy * 2u);
+
+    int x0 = min(px,     max_x);
+    int x1 = min(px + 1, max_x);
+    int y0 = py;
+    int y1 = py + 1;
+
+    bool y0_in = (y0 >= 0 && y0 < out_h_i);
+    bool y1_in = (y1 >= 0 && y1 < out_h_i);
+
+    f16vec4 zero4 = f16vec4(float16_t(0.0));
+    f16vec4 a00 = y0_in ? f16vec4(texelFetch(inTex0, ivec2(x0, y0), 0)) : zero4;
+    f16vec4 a01 = y0_in ? f16vec4(texelFetch(inTex0, ivec2(x1, y0), 0)) : zero4;
+    f16vec4 a10 = y1_in ? f16vec4(texelFetch(inTex0, ivec2(x0, y1), 0)) : zero4;
+    f16vec4 a11 = y1_in ? f16vec4(texelFetch(inTex0, ivec2(x1, y1), 0)) : zero4;
+
+    f16vec4 b00 = y0_in ? f16vec4(texelFetch(inTex1, ivec2(x0, y0), 0)) : zero4;
+    f16vec4 b01 = y0_in ? f16vec4(texelFetch(inTex1, ivec2(x1, y0), 0)) : zero4;
+    f16vec4 b10 = y1_in ? f16vec4(texelFetch(inTex1, ivec2(x0, y1), 0)) : zero4;
+    f16vec4 b11 = y1_in ? f16vec4(texelFetch(inTex1, ivec2(x1, y1), 0)) : zero4;
+
+    for (uint c = 0u; c < 4u; ++c) {
+        uint base_c = c * 4u;
+        dst_buf.data[dst_idx(base_c + 0u, gy, gx)] = a00[c];
+        dst_buf.data[dst_idx(base_c + 1u, gy, gx)] = a01[c];
+        dst_buf.data[dst_idx(base_c + 2u, gy, gx)] = a10[c];
+        dst_buf.data[dst_idx(base_c + 3u, gy, gx)] = a11[c];
+    }
+
+    for (uint c = 0u; c < 3u; ++c) {
+        uint base_c = (4u + c) * 4u;
+        dst_buf.data[dst_idx(base_c + 0u, gy, gx)] = b00[c];
+        dst_buf.data[dst_idx(base_c + 1u, gy, gx)] = b01[c];
+        dst_buf.data[dst_idx(base_c + 2u, gy, gx)] = b10[c];
+        dst_buf.data[dst_idx(base_c + 3u, gy, gx)] = b11[c];
+    }
+}

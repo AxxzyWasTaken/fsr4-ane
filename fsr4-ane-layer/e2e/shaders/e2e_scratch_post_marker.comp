@@ -1,0 +1,50 @@
+#version 450
+// Post-sentinel compute marker pass for fsr4-layer-e2e --scratch-mode mid-cmdbuf split test.
+// Recorded in the SAME primary VkCommandBuffer immediately after the FSR4_ANE_FLAG_SCRATCH_POST_STEM
+// sentinel. Reads freshly packed FP8 output pixels from ScratchBuffer at out_offset and writes
+// a non-zero verification summary into post_marker_buf, proving:
+//   cmd_pre (pre_marker + sentinel) -> layer pass1..pass12 -> cmd_post (post_marker).
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ScratchBuf {
+    uint data[];
+} scratch_buf;
+
+layout(std430, set = 0, binding = 1) buffer PostMarkerBuf {
+    uint words[4];
+} post_marker;
+
+layout(push_constant) uniform ScratchPostMarkerPC {
+    uint tag;
+    uint seq;
+    uint out_base_u32;
+    uint row_stride_u32;
+    uint s1_w;
+    uint s1_h;
+    uint pad_x;
+    uint pad_y;
+} pc;
+
+void main() {
+    uint nonzero = 0u;
+    uint acc = 0u;
+    for (uint y = 0u; y < 8u && y < pc.s1_h; ++y) {
+        uint row_base = pc.out_base_u32 + (y + pc.pad_y) * pc.row_stride_u32;
+        for (uint x = 0u; x < 8u && x < pc.s1_w; ++x) {
+            uint base = row_base + (x + pc.pad_x) * 4u;
+            uint w0 = scratch_buf.data[base + 0u];
+            uint w1 = scratch_buf.data[base + 1u];
+            uint w2 = scratch_buf.data[base + 2u];
+            uint w3 = scratch_buf.data[base + 3u];
+            if ((w0 | w1 | w2 | w3) != 0u) {
+                nonzero++;
+            }
+            acc ^= w0 ^ w1 ^ w2 ^ w3;
+        }
+    }
+    post_marker.words[0] = pc.tag;
+    post_marker.words[1] = nonzero;
+    post_marker.words[2] = acc;
+    post_marker.words[3] = 0x504F5354u; // "POST"
+}

@@ -1,0 +1,360 @@
+#version 460
+// SPDX-License-Identifier: MIT
+//
+// Borealis Apple G17P FP16 Fused Scale-1 Decoder Block + Head + 2x2 D2S (Scalar 2x2):
+//   Fuses s1_dec.b1 (dense3x3 16->16 + pw_exp 16->32 ReLU + pw_con 32->16 + residual)
+//   directly with Head 1x1(16->32) + 2x2 Depth-to-Space in ONE dispatch!
+//   Eliminates writing & reading the full Scale-1 buffer + compute barrier + Head launch.
+//     - local_size = (8, 8, 1) = 64 threads, 2x2 Scale-1 pixels/thread -> 16x16 S1 tile
+//     - out_mode == 0: Direct 2x2 D2S to RGBA16F outTex0/outTex1
+//     - out_mode == 1: 64B-aligned 32-ch planar FP16 to dst_planar (hybrid-tile)
+//
+// Packed weight buffer layout (492 uvec4 = 7,872 bytes):
+//   [0..423]   S1 block weights (identical to gpu_unet_s1_block.comp)
+//   [424..491] Head weights     (identical to gpu_unet_head_d2s.comp)
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_fp16.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcPacked {
+    uvec4 data[];
+} src_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer BlockHeadWeights {
+    uvec4 w[];
+} w_buf;
+
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D outTex0;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D outTex1;
+
+layout(std430, set = 0, binding = 4) writeonly buffer DstPlanar {
+    float16_t data[];
+} dst_planar;
+
+layout(push_constant) uniform S1BlockHeadPC {
+    uint out_w;
+    uint out_h;
+    uint s1_w;
+    uint s1_h;
+    uint planar_row_stride_f16;
+    uint out_mode;    // 0 = direct D2S outTex0/1, 1 = 32-ch planar FP16 to dst_planar
+    uint act_type;    // block activation (ReLU)
+    uint flags;       // bit 0: residual, bits 8..15: head_act
+    uint out_y_limit; // 0 = out_h; >0 = clamp out_mode==0 direct D2S writes to [0..min(out_h, out_y_limit))
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+} pc;
+
+const uint TILE_W     = 18u;
+const uint TILE_H     = 18u;
+const uint TILE_CELLS = TILE_W * TILE_H; // 324
+
+shared uvec4 sh_in[TILE_H][TILE_W];
+
+int direct_out_y_limit() {
+    uint lim = (pc.out_y_limit > 0u && pc.out_y_limit < pc.out_h) ? pc.out_y_limit : pc.out_h;
+    return int(lim);
+}
+
+void store_d2s_quad_tex0(uint gx, uint gy, f16vec4 c0, f16vec4 c1, f16vec4 c2, f16vec4 c3) {
+    int px = int(gx * 2u);
+    int py = int(gy * 2u);
+    int y_lim = direct_out_y_limit();
+    if (py < y_lim) {
+        if (px < int(pc.out_w)) {
+            imageStore(outTex0, ivec2(px, py), vec4(float(c0.x), float(c1.x), float(c2.x), float(c3.x)));
+        }
+        if (px + 1 < int(pc.out_w)) {
+            imageStore(outTex0, ivec2(px + 1, py), vec4(float(c0.y), float(c1.y), float(c2.y), float(c3.y)));
+        }
+    }
+    if (py + 1 < y_lim) {
+        if (px < int(pc.out_w)) {
+            imageStore(outTex0, ivec2(px, py + 1), vec4(float(c0.z), float(c1.z), float(c2.z), float(c3.z)));
+        }
+        if (px + 1 < int(pc.out_w)) {
+            imageStore(outTex0, ivec2(px + 1, py + 1), vec4(float(c0.w), float(c1.w), float(c2.w), float(c3.w)));
+        }
+    }
+}
+
+void store_d2s_quad_tex1(uint gx, uint gy, f16vec4 c4, f16vec4 c5, f16vec4 c6, f16vec4 c7) {
+    int px = int(gx * 2u);
+    int py = int(gy * 2u);
+    int y_lim = direct_out_y_limit();
+    if (py < y_lim) {
+        if (px < int(pc.out_w)) {
+            imageStore(outTex1, ivec2(px, py), vec4(float(c4.x), float(c5.x), float(c6.x), float(c7.x)));
+        }
+        if (px + 1 < int(pc.out_w)) {
+            imageStore(outTex1, ivec2(px + 1, py), vec4(float(c4.y), float(c5.y), float(c6.y), float(c7.y)));
+        }
+    }
+    if (py + 1 < y_lim) {
+        if (px < int(pc.out_w)) {
+            imageStore(outTex1, ivec2(px, py + 1), vec4(float(c4.z), float(c5.z), float(c6.z), float(c7.z)));
+        }
+        if (px + 1 < int(pc.out_w)) {
+            imageStore(outTex1, ivec2(px + 1, py + 1), vec4(float(c4.w), float(c5.w), float(c6.w), float(c7.w)));
+        }
+    }
+}
+
+void store_planar_4ch(uint oc_base, uint gy, uint gx, f16vec4 v) {
+    uint plane = pc.s1_h * pc.planar_row_stride_f16;
+    uint row_x = gy * pc.planar_row_stride_f16 + gx;
+    dst_planar.data[(oc_base + 0u) * plane + row_x] = v.x;
+    dst_planar.data[(oc_base + 1u) * plane + row_x] = v.y;
+    dst_planar.data[(oc_base + 2u) * plane + row_x] = v.z;
+    dst_planar.data[(oc_base + 3u) * plane + row_x] = v.w;
+}
+
+void main() {
+    uint lx  = gl_LocalInvocationID.x;
+    uint ly  = gl_LocalInvocationID.y;
+    uint tid = ly * 8u + lx;
+    int wg_x = int(gl_WorkGroupID.x * 16u);
+    int wg_y = int(gl_WorkGroupID.y * 16u);
+
+    uint x0 = uint(wg_x) + lx * 2u;
+    uint x1 = x0 + 1u;
+    uint y0 = uint(wg_y) + ly * 2u;
+    uint y1 = y0 + 1u;
+    uint head_act = (pc.flags >> 8u) & 0xffu;
+
+    f16vec4 b0, b1, b2, b3;
+    unpack_uvec4_2f16vec4(w_buf.w[0u], b0, b1);
+    unpack_uvec4_2f16vec4(w_buf.w[1u], b2, b3);
+
+    f16vec4 a00_0 = b0, a00_1 = b1, a00_2 = b2, a00_3 = b3;
+    f16vec4 a01_0 = b0, a01_1 = b1, a01_2 = b2, a01_3 = b3;
+    f16vec4 a10_0 = b0, a10_1 = b1, a10_2 = b2, a10_3 = b3;
+    f16vec4 a11_0 = b0, a11_1 = b1, a11_2 = b2, a11_3 = b3;
+
+    uint w_ptr = 8u;
+    uint sx0 = lx * 2u;
+    uint sy0 = ly * 2u;
+
+    for (uint u = 0u; u < 2u; ++u) {
+        for (uint slot = tid; slot < TILE_CELLS; slot += 64u) {
+            uint ty = slot / TILE_W;
+            uint tx = slot % TILE_W;
+            int sy = wg_y + int(ty) - 1;
+            int sx = wg_x + int(tx) - 1;
+            if (sy >= 0 && sx >= 0 && sy < int(pc.s1_h) && sx < int(pc.s1_w)) {
+                sh_in[ty][tx] = src_buf.data[gpu_packed_uvec4_idx(uint(sy), uint(sx), u, pc.s1_w, 2u)];
+            } else {
+                sh_in[ty][tx] = uvec4(0u);
+            }
+        }
+        barrier();
+
+        for (uint kx = 0u; kx < 3u; ++kx) {
+            uint c0 = sx0 + kx;
+            uint c1 = c0 + 1u;
+            uvec4 l_cur = sh_in[sy0 + 0u][c0];
+            uvec4 r_cur = sh_in[sy0 + 0u][c1];
+            uvec4 l_nxt = sh_in[sy0 + 1u][c0];
+            uvec4 r_nxt = sh_in[sy0 + 1u][c1];
+
+            for (uint ky = 0u; ky < 3u; ++ky) {
+                f16vec4 t00_lo, t00_hi, t01_lo, t01_hi;
+                f16vec4 t10_lo, t10_hi, t11_lo, t11_hi;
+                unpack_uvec4_2f16vec4(l_cur, t00_lo, t00_hi);
+                unpack_uvec4_2f16vec4(r_cur, t01_lo, t01_hi);
+                unpack_uvec4_2f16vec4(l_nxt, t10_lo, t10_hi);
+                unpack_uvec4_2f16vec4(r_nxt, t11_lo, t11_hi);
+
+                mac4x4_4px(w_buf.w[w_ptr + 0u],  w_buf.w[w_ptr + 1u],  t00_lo, t01_lo, t10_lo, t11_lo, a00_0, a01_0, a10_0, a11_0);
+                mac4x4_4px(w_buf.w[w_ptr + 2u],  w_buf.w[w_ptr + 3u],  t00_lo, t01_lo, t10_lo, t11_lo, a00_1, a01_1, a10_1, a11_1);
+                mac4x4_4px(w_buf.w[w_ptr + 4u],  w_buf.w[w_ptr + 5u],  t00_lo, t01_lo, t10_lo, t11_lo, a00_2, a01_2, a10_2, a11_2);
+                mac4x4_4px(w_buf.w[w_ptr + 6u],  w_buf.w[w_ptr + 7u],  t00_lo, t01_lo, t10_lo, t11_lo, a00_3, a01_3, a10_3, a11_3);
+
+                mac4x4_4px(w_buf.w[w_ptr + 8u],  w_buf.w[w_ptr + 9u],  t00_hi, t01_hi, t10_hi, t11_hi, a00_0, a01_0, a10_0, a11_0);
+                mac4x4_4px(w_buf.w[w_ptr + 10u], w_buf.w[w_ptr + 11u], t00_hi, t01_hi, t10_hi, t11_hi, a00_1, a01_1, a10_1, a11_1);
+                mac4x4_4px(w_buf.w[w_ptr + 12u], w_buf.w[w_ptr + 13u], t00_hi, t01_hi, t10_hi, t11_hi, a00_2, a01_2, a10_2, a11_2);
+                mac4x4_4px(w_buf.w[w_ptr + 14u], w_buf.w[w_ptr + 15u], t00_hi, t01_hi, t10_hi, t11_hi, a00_3, a01_3, a10_3, a11_3);
+                w_ptr += 16u;
+
+                if (ky < 2u) {
+                    l_cur = l_nxt;
+                    r_cur = r_nxt;
+                    l_nxt = sh_in[sy0 + ky + 2u][c0];
+                    r_nxt = sh_in[sy0 + ky + 2u][c1];
+                }
+            }
+        }
+        if (u == 0u) {
+            barrier();
+        }
+    }
+
+    if (x0 >= pc.s1_w || y0 >= pc.s1_h) {
+        return;
+    }
+
+    bool vx1 = (x1 < pc.s1_w);
+    bool vy1 = (y1 < pc.s1_h);
+
+    f16vec4 bc0, bc1, bc2, bc3;
+    unpack_uvec4_2f16vec4(w_buf.w[6u], bc0, bc1);
+    unpack_uvec4_2f16vec4(w_buf.w[7u], bc2, bc3);
+
+    f16vec4 o00_0 = bc0, o00_1 = bc1, o00_2 = bc2, o00_3 = bc3;
+    f16vec4 o01_0 = bc0, o01_1 = bc1, o01_2 = bc2, o01_3 = bc3;
+    f16vec4 o10_0 = bc0, o10_1 = bc1, o10_2 = bc2, o10_3 = bc3;
+    f16vec4 o11_0 = bc0, o11_1 = bc1, o11_2 = bc2, o11_3 = bc3;
+
+    uint base0 = gpu_packed_uvec4_idx(y0, x0, 0u, pc.s1_w, 2u);
+    uint base1 = vy1 ? gpu_packed_uvec4_idx(y1, x0, 0u, pc.s1_w, 2u) : 0u;
+
+    if ((pc.flags & 1u) != 0u) {
+        f16vec4 r0, r1, r2, r3;
+        unpack_uvec4_2f16vec4(src_buf.data[base0 + 0u], r0, r1);
+        unpack_uvec4_2f16vec4(src_buf.data[base0 + 1u], r2, r3);
+        o00_0 += r0; o00_1 += r1; o00_2 += r2; o00_3 += r3;
+
+        if (vx1) {
+            unpack_uvec4_2f16vec4(src_buf.data[base0 + 2u], r0, r1);
+            unpack_uvec4_2f16vec4(src_buf.data[base0 + 3u], r2, r3);
+            o01_0 += r0; o01_1 += r1; o01_2 += r2; o01_3 += r3;
+        }
+        if (vy1) {
+            unpack_uvec4_2f16vec4(src_buf.data[base1 + 0u], r0, r1);
+            unpack_uvec4_2f16vec4(src_buf.data[base1 + 1u], r2, r3);
+            o10_0 += r0; o10_1 += r1; o10_2 += r2; o10_3 += r3;
+            if (vx1) {
+                unpack_uvec4_2f16vec4(src_buf.data[base1 + 2u], r0, r1);
+                unpack_uvec4_2f16vec4(src_buf.data[base1 + 3u], r2, r3);
+                o11_0 += r0; o11_1 += r1; o11_2 += r2; o11_3 += r3;
+            }
+        }
+    }
+
+    uint exp_ptr = 296u;
+    uint con_ptr = 360u;
+    for (uint eg = 0u; eg < 8u; ++eg) {
+        uvec4 be_raw = w_buf.w[2u + (eg >> 1u)];
+        f16vec4 be = ((eg & 1u) == 0u)
+            ? f16vec4(unpackFloat2x16(be_raw.x), unpackFloat2x16(be_raw.y))
+            : f16vec4(unpackFloat2x16(be_raw.z), unpackFloat2x16(be_raw.w));
+
+        f16vec4 e00 = be, e01 = be, e10 = be, e11 = be;
+        mac4x4_4px(w_buf.w[exp_ptr + 0u], w_buf.w[exp_ptr + 1u], a00_0, a01_0, a10_0, a11_0, e00, e01, e10, e11);
+        mac4x4_4px(w_buf.w[exp_ptr + 2u], w_buf.w[exp_ptr + 3u], a00_1, a01_1, a10_1, a11_1, e00, e01, e10, e11);
+        mac4x4_4px(w_buf.w[exp_ptr + 4u], w_buf.w[exp_ptr + 5u], a00_2, a01_2, a10_2, a11_2, e00, e01, e10, e11);
+        mac4x4_4px(w_buf.w[exp_ptr + 6u], w_buf.w[exp_ptr + 7u], a00_3, a01_3, a10_3, a11_3, e00, e01, e10, e11);
+        exp_ptr += 8u;
+
+        if (pc.act_type == FSR4_ACT_RELU) {
+            e00 = max(e00, f16vec4(0.0));
+            e01 = max(e01, f16vec4(0.0));
+            e10 = max(e10, f16vec4(0.0));
+            e11 = max(e11, f16vec4(0.0));
+        } else {
+            e00 = apply_act_f16vec4(e00, pc.act_type);
+            e01 = apply_act_f16vec4(e01, pc.act_type);
+            e10 = apply_act_f16vec4(e10, pc.act_type);
+            e11 = apply_act_f16vec4(e11, pc.act_type);
+        }
+
+        mac4x4_4px(w_buf.w[con_ptr + 0u], w_buf.w[con_ptr + 1u], e00, e01, e10, e11, o00_0, o01_0, o10_0, o11_0);
+        mac4x4_4px(w_buf.w[con_ptr + 2u], w_buf.w[con_ptr + 3u], e00, e01, e10, e11, o00_1, o01_1, o10_1, o11_1);
+        mac4x4_4px(w_buf.w[con_ptr + 4u], w_buf.w[con_ptr + 5u], e00, e01, e10, e11, o00_2, o01_2, o10_2, o11_2);
+        mac4x4_4px(w_buf.w[con_ptr + 6u], w_buf.w[con_ptr + 7u], e00, e01, e10, e11, o00_3, o01_3, o10_3, o11_3);
+        con_ptr += 8u;
+    }
+
+    // Fused Head 1x1 (16 -> 32) in two 16-ch passes (reusing a00..a11 registers!).
+    const uint H_OFF = 424u;
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        f16vec4 hb0, hb1, hb2, hb3;
+        unpack_uvec4_2f16vec4(w_buf.w[H_OFF + pass * 2u + 0u], hb0, hb1);
+        unpack_uvec4_2f16vec4(w_buf.w[H_OFF + pass * 2u + 1u], hb2, hb3);
+
+        a00_0 = hb0; a00_1 = hb1; a00_2 = hb2; a00_3 = hb3;
+        a01_0 = hb0; a01_1 = hb1; a01_2 = hb2; a01_3 = hb3;
+        a10_0 = hb0; a10_1 = hb1; a10_2 = hb2; a10_3 = hb3;
+        a11_0 = hb0; a11_1 = hb1; a11_2 = hb2; a11_3 = hb3;
+
+        uint wp = H_OFF + 4u + pass * 32u;
+        mac4x4_4px(w_buf.w[wp + 0u],  w_buf.w[wp + 1u],  o00_0, o01_0, o10_0, o11_0, a00_0, a01_0, a10_0, a11_0);
+        mac4x4_4px(w_buf.w[wp + 2u],  w_buf.w[wp + 3u],  o00_0, o01_0, o10_0, o11_0, a00_1, a01_1, a10_1, a11_1);
+        mac4x4_4px(w_buf.w[wp + 4u],  w_buf.w[wp + 5u],  o00_0, o01_0, o10_0, o11_0, a00_2, a01_2, a10_2, a11_2);
+        mac4x4_4px(w_buf.w[wp + 6u],  w_buf.w[wp + 7u],  o00_0, o01_0, o10_0, o11_0, a00_3, a01_3, a10_3, a11_3);
+
+        mac4x4_4px(w_buf.w[wp + 8u],  w_buf.w[wp + 9u],  o00_1, o01_1, o10_1, o11_1, a00_0, a01_0, a10_0, a11_0);
+        mac4x4_4px(w_buf.w[wp + 10u], w_buf.w[wp + 11u], o00_1, o01_1, o10_1, o11_1, a00_1, a01_1, a10_1, a11_1);
+        mac4x4_4px(w_buf.w[wp + 12u], w_buf.w[wp + 13u], o00_1, o01_1, o10_1, o11_1, a00_2, a01_2, a10_2, a11_2);
+        mac4x4_4px(w_buf.w[wp + 14u], w_buf.w[wp + 15u], o00_1, o01_1, o10_1, o11_1, a00_3, a01_3, a10_3, a11_3);
+
+        mac4x4_4px(w_buf.w[wp + 16u], w_buf.w[wp + 17u], o00_2, o01_2, o10_2, o11_2, a00_0, a01_0, a10_0, a11_0);
+        mac4x4_4px(w_buf.w[wp + 18u], w_buf.w[wp + 19u], o00_2, o01_2, o10_2, o11_2, a00_1, a01_1, a10_1, a11_1);
+        mac4x4_4px(w_buf.w[wp + 20u], w_buf.w[wp + 21u], o00_2, o01_2, o10_2, o11_2, a00_2, a01_2, a10_2, a11_2);
+        mac4x4_4px(w_buf.w[wp + 22u], w_buf.w[wp + 23u], o00_2, o01_2, o10_2, o11_2, a00_3, a01_3, a10_3, a11_3);
+
+        mac4x4_4px(w_buf.w[wp + 24u], w_buf.w[wp + 25u], o00_3, o01_3, o10_3, o11_3, a00_0, a01_0, a10_0, a11_0);
+        mac4x4_4px(w_buf.w[wp + 26u], w_buf.w[wp + 27u], o00_3, o01_3, o10_3, o11_3, a00_1, a01_1, a10_1, a11_1);
+        mac4x4_4px(w_buf.w[wp + 28u], w_buf.w[wp + 29u], o00_3, o01_3, o10_3, o11_3, a00_2, a01_2, a10_2, a11_2);
+        mac4x4_4px(w_buf.w[wp + 30u], w_buf.w[wp + 31u], o00_3, o01_3, o10_3, o11_3, a00_3, a01_3, a10_3, a11_3);
+
+        if (head_act != FSR4_ACT_NONE) {
+            a00_0 = apply_act_f16vec4(a00_0, head_act); a00_1 = apply_act_f16vec4(a00_1, head_act);
+            a00_2 = apply_act_f16vec4(a00_2, head_act); a00_3 = apply_act_f16vec4(a00_3, head_act);
+            a01_0 = apply_act_f16vec4(a01_0, head_act); a01_1 = apply_act_f16vec4(a01_1, head_act);
+            a01_2 = apply_act_f16vec4(a01_2, head_act); a01_3 = apply_act_f16vec4(a01_3, head_act);
+            a10_0 = apply_act_f16vec4(a10_0, head_act); a10_1 = apply_act_f16vec4(a10_1, head_act);
+            a10_2 = apply_act_f16vec4(a10_2, head_act); a10_3 = apply_act_f16vec4(a10_3, head_act);
+            a11_0 = apply_act_f16vec4(a11_0, head_act); a11_1 = apply_act_f16vec4(a11_1, head_act);
+            a11_2 = apply_act_f16vec4(a11_2, head_act); a11_3 = apply_act_f16vec4(a11_3, head_act);
+        }
+
+        if (pc.out_mode == 0u) {
+            if (pass == 0u) {
+                store_d2s_quad_tex0(x0, y0, a00_0, a00_1, a00_2, a00_3);
+                if (vx1) store_d2s_quad_tex0(x1, y0, a01_0, a01_1, a01_2, a01_3);
+                if (vy1) {
+                    store_d2s_quad_tex0(x0, y1, a10_0, a10_1, a10_2, a10_3);
+                    if (vx1) store_d2s_quad_tex0(x1, y1, a11_0, a11_1, a11_2, a11_3);
+                }
+            } else {
+                store_d2s_quad_tex1(x0, y0, a00_0, a00_1, a00_2, a00_3);
+                if (vx1) store_d2s_quad_tex1(x1, y0, a01_0, a01_1, a01_2, a01_3);
+                if (vy1) {
+                    store_d2s_quad_tex1(x0, y1, a10_0, a10_1, a10_2, a10_3);
+                    if (vx1) store_d2s_quad_tex1(x1, y1, a11_0, a11_1, a11_2, a11_3);
+                }
+            }
+        } else {
+            uint oc_b = pass * 16u;
+            store_planar_4ch(oc_b + 0u,  y0, x0, a00_0);
+            store_planar_4ch(oc_b + 4u,  y0, x0, a00_1);
+            store_planar_4ch(oc_b + 8u,  y0, x0, a00_2);
+            store_planar_4ch(oc_b + 12u, y0, x0, a00_3);
+            if (vx1) {
+                store_planar_4ch(oc_b + 0u,  y0, x1, a01_0);
+                store_planar_4ch(oc_b + 4u,  y0, x1, a01_1);
+                store_planar_4ch(oc_b + 8u,  y0, x1, a01_2);
+                store_planar_4ch(oc_b + 12u, y0, x1, a01_3);
+            }
+            if (vy1) {
+                store_planar_4ch(oc_b + 0u,  y1, x0, a10_0);
+                store_planar_4ch(oc_b + 4u,  y1, x0, a10_1);
+                store_planar_4ch(oc_b + 8u,  y1, x0, a10_2);
+                store_planar_4ch(oc_b + 12u, y1, x0, a10_3);
+                if (vx1) {
+                    store_planar_4ch(oc_b + 0u,  y1, x1, a11_0);
+                    store_planar_4ch(oc_b + 4u,  y1, x1, a11_1);
+                    store_planar_4ch(oc_b + 8u,  y1, x1, a11_2);
+                    store_planar_4ch(oc_b + 12u, y1, x1, a11_3);
+                }
+            }
+        }
+    }
+}

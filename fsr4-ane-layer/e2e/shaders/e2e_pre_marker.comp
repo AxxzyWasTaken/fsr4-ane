@@ -1,0 +1,22 @@
+#version 450
+// Pre-sentinel compute marker pass for fsr4-layer-e2e.
+// Proves that caller commands recorded before the FSR4-ANE sentinel in the
+// same primary command buffer execute normally and are never dropped (C2).
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer MarkerBuf {
+    uint words[4];
+} marker;
+
+layout(push_constant) uniform MarkerPC {
+    uint tag;
+    uint seq;
+} pc;
+
+void main() {
+    marker.words[0] = pc.tag;
+    marker.words[1] = pc.seq;
+    marker.words[2] = pc.tag ^ pc.seq;
+    marker.words[3] = 0x50524531u; // "PRE1"
+}

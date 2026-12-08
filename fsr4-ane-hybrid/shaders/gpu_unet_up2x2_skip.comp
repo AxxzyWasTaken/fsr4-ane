@@ -1,0 +1,198 @@
+#version 460
+// SPDX-License-Identifier: MIT
+//
+// Borealis Apple G17P FP16 U-Net 2x2 Transposed Convolution + Fused Skip Merge:
+//   - Algebraically exact non-overlapping ConvTranspose2d(k=2, s=2, pad=0)
+//     matching ANE P=2 ConvTranspose2x2 output bit-for-bit
+//   - Planar 64B-row-aligned FP16 tensors: [1, Cin, H, W] -> [1, Cout, 2*H, 2*W]
+//   - Each thread computes a 2x2 output subpixel quad as one f16vec4 per output channel
+//   - Supports skip_mode:
+//       0 = FSR4_UP_ONLY        (Cout = c_up)
+//       1 = FSR4_UP_SKIP_ADD    (Cout = c_up, adds skip tensor before activation)
+//       2 = FSR4_UP_SKIP_CONCAT (Cout = c_up + c_skip, appends skip channels in planes c_up..)
+//
+// Weights layout: [c_up, Cin, 4] contiguous FP16 (4 subpixels = dy*2 + dx)
+// Bias layout:    [c_up, 4] FP16 (per-channel per-subpixel bias, or replicated channel bias)
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_fp16.glsl"
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    float16_t data[];
+} src_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer SkipBuf {
+    float16_t data[];
+} skip_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer WeightBuf {
+    float16_t data[];
+} w_buf;
+
+layout(std430, set = 0, binding = 3) readonly buffer BiasBuf {
+    float16_t data[];
+} b_buf;
+
+layout(std430, set = 0, binding = 4) writeonly buffer DstBuf {
+    float16_t data[];
+} dst_buf;
+
+layout(push_constant) uniform Up2x2SkipPC {
+    uint in_w;
+    uint in_h;
+    uint out_w;
+    uint out_h;
+    uint cin;
+    uint c_up;
+    uint c_skip;
+    uint src_row_stride_f16;
+    uint skip_row_stride_f16;
+    uint dst_row_stride_f16;
+    uint skip_mode;
+    uint act_type;
+} pc;
+
+shared f16vec4 sh_w[4][4];
+shared f16vec4 sh_b[4];
+
+void store_quad(uint oc, uint oy0, uint ox0, f16vec4 q) {
+    uint oy1 = oy0 + 1u;
+    uint ox1 = ox0 + 1u;
+    uint p_base = oc * pc.out_h * pc.dst_row_stride_f16;
+    uint r0 = p_base + oy0 * pc.dst_row_stride_f16;
+    dst_buf.data[r0 + ox0] = q.x;
+    if (ox1 < pc.out_w) {
+        dst_buf.data[r0 + ox1] = q.y;
+    }
+    if (oy1 < pc.out_h) {
+        uint r1 = p_base + oy1 * pc.dst_row_stride_f16;
+        dst_buf.data[r1 + ox0] = q.z;
+        if (ox1 < pc.out_w) {
+            dst_buf.data[r1 + ox1] = q.w;
+        }
+    }
+}
+
+f16vec4 load_skip_quad(uint sc, uint oy0, uint ox0) {
+    uint oy1 = min(oy0 + 1u, pc.out_h - 1u);
+    uint ox1 = min(ox0 + 1u, pc.out_w - 1u);
+    uint p_base = sc * pc.out_h * pc.skip_row_stride_f16;
+    uint r0 = p_base + oy0 * pc.skip_row_stride_f16;
+    uint r1 = p_base + oy1 * pc.skip_row_stride_f16;
+    return f16vec4(
+        skip_buf.data[r0 + ox0],
+        skip_buf.data[r0 + ox1],
+        skip_buf.data[r1 + ox0],
+        skip_buf.data[r1 + ox1]
+    );
+}
+
+void main() {
+    uint ix = gl_GlobalInvocationID.x;
+    uint iy = gl_GlobalInvocationID.y;
+    uint oc_base = gl_WorkGroupID.z * 4u;
+    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+
+    uint ox0 = ix * 2u;
+    uint oy0 = iy * 2u;
+    bool in_bounds = (ix < pc.in_w && iy < pc.in_h && ox0 < pc.out_w && oy0 < pc.out_h);
+
+    // Concatenated skip tail channels [c_up .. c_up + c_skip)
+    if (pc.skip_mode == FSR4_UP_SKIP_CONCAT && oc_base >= pc.c_up) {
+        if (!in_bounds) {
+            return;
+        }
+        uint total_out = pc.c_up + pc.c_skip;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint oc = oc_base + k;
+            if (oc < total_out) {
+                uint sc = oc - pc.c_up;
+                store_quad(oc, oy0, ox0, load_skip_quad(sc, oy0, ox0));
+            }
+        }
+        return;
+    }
+
+    if (tid < 4u) {
+        uint oc = oc_base + tid;
+        if (oc < pc.c_up) {
+            uint bb = oc * 4u;
+            sh_b[tid] = f16vec4(
+                b_buf.data[bb + 0u],
+                b_buf.data[bb + 1u],
+                b_buf.data[bb + 2u],
+                b_buf.data[bb + 3u]
+            );
+        } else {
+            sh_b[tid] = f16vec4(0.0);
+        }
+    }
+    barrier();
+
+    f16vec4 subpix[4];
+    subpix[0] = sh_b[0];
+    subpix[1] = sh_b[1];
+    subpix[2] = sh_b[2];
+    subpix[3] = sh_b[3];
+
+    for (uint ic_tile = 0u; ic_tile < pc.cin; ic_tile += 4u) {
+        if (tid < 16u) {
+            uint k = tid >> 2u;
+            uint j = tid & 3u;
+            uint oc = oc_base + k;
+            uint ic = ic_tile + j;
+            if (oc < pc.c_up && ic < pc.cin) {
+                uint wb = (oc * pc.cin + ic) * 4u;
+                sh_w[k][j] = f16vec4(
+                    w_buf.data[wb + 0u],
+                    w_buf.data[wb + 1u],
+                    w_buf.data[wb + 2u],
+                    w_buf.data[wb + 3u]
+                );
+            } else {
+                sh_w[k][j] = f16vec4(0.0);
+            }
+        }
+        barrier();
+
+        if (in_bounds) {
+            for (uint j = 0u; j < 4u; ++j) {
+                uint ic = ic_tile + j;
+                if (ic >= pc.cin) {
+                    break;
+                }
+                f16vec4 xv = f16vec4(src_buf.data[planar_f16_idx(ic, iy, ix, pc.in_h, pc.src_row_stride_f16)]);
+                subpix[0] = fma(xv, sh_w[0][j], subpix[0]);
+                subpix[1] = fma(xv, sh_w[1][j], subpix[1]);
+                subpix[2] = fma(xv, sh_w[2][j], subpix[2]);
+                subpix[3] = fma(xv, sh_w[3][j], subpix[3]);
+            }
+        }
+        barrier();
+    }
+
+    if (!in_bounds) {
+        return;
+    }
+
+    uint total_out = (pc.skip_mode == FSR4_UP_SKIP_CONCAT) ? (pc.c_up + pc.c_skip) : pc.c_up;
+    for (uint k = 0u; k < 4u; ++k) {
+        uint oc = oc_base + k;
+        if (oc < pc.c_up) {
+            f16vec4 q = subpix[k];
+            if (pc.skip_mode == FSR4_UP_SKIP_ADD && oc < pc.c_skip) {
+                q += load_skip_quad(oc, oy0, ox0);
+            }
+            q = apply_act_f16vec4(q, pc.act_type);
+            store_quad(oc, oy0, ox0, q);
+        } else if (pc.skip_mode == FSR4_UP_SKIP_CONCAT && oc < total_out) {
+            uint sc = oc - pc.c_up;
+            store_quad(oc, oy0, ox0, load_skip_quad(sc, oy0, ox0));
+        }
+    }
+}

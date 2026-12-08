@@ -1,0 +1,511 @@
+#version 460
+// SPDX-License-Identifier: MIT
+//
+// HYBRID_SCALE1 Decoder + Output Head Shader (Borealis Apple G17P FP16 — Optimized):
+//   Reads ANE output dma-buf (quarter-res [1, 16/32, H/4, W/4] with fused ConvTranspose2x2
+//   or P=2 half-res [1, 16, H/2, W/2]), merges GPU VRAM Scale-1 skip tensor,
+//   runs 1 or 2 Scale-1 ConvNeXt / FasterNet / Dense3x3 decoder residual blocks,
+//   and runs final Head 1x1(16 -> 32) + fused 2x2 Depth-to-Space into RGBA16F outputs.
+//
+// Key Borealis G17P optimizations (preserving 100% ABI & weight layout compatibility):
+//   - Planar shared uvec4 sh_feat[2][12][20] (zero bank conflicts, 128-bit LDTG/STTG)
+//   - Contiguous 9-tap dense3x3 kernel loads + 32x fewer shared-memory reads
+//   - Register-streamed pw_expand + pw_contract (eliminates exp_f[8] spill pressure)
+//   - Vectorized Head 1x1 with split outTex0/outTex1 passes (low register footprint)
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_fp16.glsl"
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer AneOutputBuf {
+    float16_t data[];
+} ane_out;
+
+layout(std430, set = 0, binding = 1) readonly buffer GpuSkipBuf {
+    f16vec4 data[];
+} gpu_skip;
+
+layout(std430, set = 0, binding = 2) readonly buffer Scale1DecWeights {
+    float16_t w[];
+} weights;
+
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D outTex0;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D outTex1;
+
+layout(push_constant) uniform Scale1DecHeadPC {
+    uint out_w;
+    uint out_h;
+    uint s1_w;
+    uint s1_h;
+    uint ane_w;
+    uint ane_h;
+    uint ane_row_stride_f16;
+    uint ane_in_mode;
+    uint skip_merge_mode;
+    uint num_blocks;
+    uint block_kind;
+    uint pconv_channels;
+    uint fuse_act;
+    uint block_act;
+    uint head_act;
+    uint ane_channels;
+} pc;
+
+const uint OFF_UP_W       = 0u;
+const uint OFF_UP_B       = 1024u;
+const uint OFF_FUSE_W     = 1088u;
+const uint OFF_FUSE_B     = 1600u;
+const uint OFF_BLK0       = 1616u;
+const uint BLK_STRIDE     = 1816u;
+const uint BLK_DW_W       = 0u;
+const uint BLK_DW_B       = 144u;
+const uint BLK_PCONV_W    = 160u;
+const uint BLK_PCONV_B    = 736u;
+const uint BLK_PW_EXP_W   = 744u;
+const uint BLK_PW_EXP_B   = 1256u;
+const uint BLK_PW_CON_W   = 1288u;
+const uint BLK_PW_CON_B   = 1800u;
+const uint OFF_HEAD_W     = 5248u;
+const uint OFF_HEAD_B     = 5760u;
+const uint OFF_DENSE_BLK0 = 5792u;
+const uint DENSE_STRIDE   = 2320u;
+const uint DENSE_B_OFF    = 2304u;
+const uint OFF_UP32_W     = 10432u;
+
+const uint TILE_W     = 20u;
+const uint TILE_H     = 12u;
+const uint TILE_CELLS = TILE_W * TILE_H; // 240
+
+shared uvec4 sh_feat[2][TILE_H][TILE_W];
+
+f16vec4 load_w4(uint idx) {
+    return f16vec4(weights.w[idx + 0u], weights.w[idx + 1u],
+                   weights.w[idx + 2u], weights.w[idx + 3u]);
+}
+
+f16vec4 load_ane4(uint c_base, uint y, uint x) {
+    uint plane = pc.ane_h * pc.ane_row_stride_f16;
+    uint row_x = y * pc.ane_row_stride_f16 + x;
+    return f16vec4(
+        ane_out.data[(c_base + 0u) * plane + row_x],
+        ane_out.data[(c_base + 1u) * plane + row_x],
+        ane_out.data[(c_base + 2u) * plane + row_x],
+        ane_out.data[(c_base + 3u) * plane + row_x]
+    );
+}
+
+void load_ane_and_merge_skip(int sy, int sx, out uvec4 out_u0, out uvec4 out_u1) {
+    if (sy < 0 || sx < 0 || sy >= int(pc.s1_h) || sx >= int(pc.s1_w)) {
+        out_u0 = uvec4(0u);
+        out_u1 = uvec4(0u);
+        return;
+    }
+
+    uint usy = uint(sy);
+    uint usx = uint(sx);
+    f16vec4 up[4];
+
+    if (pc.ane_in_mode == FSR4_SCALE1_ANE_IN_QUARTER_RES) {
+        uint ay = min(usy >> 1u, pc.ane_h - 1u);
+        uint ax = min(usx >> 1u, pc.ane_w - 1u);
+        uint phase = ((usy & 1u) << 1u) | (usx & 1u);
+
+        if (pc.ane_channels == 32u) {
+            f16vec4 coarse32[8];
+            for (uint cg = 0u; cg < 8u; ++cg) {
+                coarse32[cg] = load_ane4(cg * 4u, ay, ax);
+            }
+            uint phase_w = OFF_UP32_W + phase * 512u;
+            uint phase_b = OFF_UP_B + phase * 16u;
+            for (uint og = 0u; og < 4u; ++og) {
+                f16vec4 acc = load_w4(phase_b + og * 4u);
+                uint wb0 = phase_w + (og * 4u + 0u) * 32u;
+                uint wb1 = phase_w + (og * 4u + 1u) * 32u;
+                uint wb2 = phase_w + (og * 4u + 2u) * 32u;
+                uint wb3 = phase_w + (og * 4u + 3u) * 32u;
+                for (uint ig = 0u; ig < 8u; ++ig) {
+                    f16vec4 cv = coarse32[ig];
+                    acc.x += dot(cv, load_w4(wb0 + ig * 4u));
+                    acc.y += dot(cv, load_w4(wb1 + ig * 4u));
+                    acc.z += dot(cv, load_w4(wb2 + ig * 4u));
+                    acc.w += dot(cv, load_w4(wb3 + ig * 4u));
+                }
+                up[og] = acc;
+            }
+        } else {
+            f16vec4 coarse[4];
+            for (uint cg = 0u; cg < 4u; ++cg) {
+                coarse[cg] = load_ane4(cg * 4u, ay, ax);
+            }
+            uint phase_w = OFF_UP_W + phase * 256u;
+            uint phase_b = OFF_UP_B + phase * 16u;
+            for (uint og = 0u; og < 4u; ++og) {
+                f16vec4 acc = load_w4(phase_b + og * 4u);
+                uint wb0 = phase_w + (og * 4u + 0u) * 16u;
+                uint wb1 = phase_w + (og * 4u + 1u) * 16u;
+                uint wb2 = phase_w + (og * 4u + 2u) * 16u;
+                uint wb3 = phase_w + (og * 4u + 3u) * 16u;
+                for (uint ig = 0u; ig < 4u; ++ig) {
+                    f16vec4 cv = coarse[ig];
+                    acc.x += dot(cv, load_w4(wb0 + ig * 4u));
+                    acc.y += dot(cv, load_w4(wb1 + ig * 4u));
+                    acc.z += dot(cv, load_w4(wb2 + ig * 4u));
+                    acc.w += dot(cv, load_w4(wb3 + ig * 4u));
+                }
+                up[og] = acc;
+            }
+        }
+    } else {
+        uint ay = min(usy, pc.ane_h - 1u);
+        uint ax = min(usx, pc.ane_w - 1u);
+        up[0] = load_ane4(0u,  ay, ax);
+        up[1] = load_ane4(4u,  ay, ax);
+        up[2] = load_ane4(8u,  ay, ax);
+        up[3] = load_ane4(12u, ay, ax);
+    }
+
+    uint skip_base = gpu_skip_vec4_idx(usy, usx, 0u, pc.s1_w, 4u);
+    f16vec4 sk[4];
+    sk[0] = gpu_skip.data[skip_base + 0u];
+    sk[1] = gpu_skip.data[skip_base + 1u];
+    sk[2] = gpu_skip.data[skip_base + 2u];
+    sk[3] = gpu_skip.data[skip_base + 3u];
+
+    f16vec4 out_f[4];
+    if (pc.skip_merge_mode == 1u) {
+        out_f[0] = apply_act_f16vec4(up[0] + sk[0], pc.fuse_act);
+        out_f[1] = apply_act_f16vec4(up[1] + sk[1], pc.fuse_act);
+        out_f[2] = apply_act_f16vec4(up[2] + sk[2], pc.fuse_act);
+        out_f[3] = apply_act_f16vec4(up[3] + sk[3], pc.fuse_act);
+    } else {
+        for (uint og = 0u; og < 4u; ++og) {
+            f16vec4 acc = load_w4(OFF_FUSE_B + og * 4u);
+            uint wb0 = OFF_FUSE_W + (og * 4u + 0u) * 32u;
+            uint wb1 = OFF_FUSE_W + (og * 4u + 1u) * 32u;
+            uint wb2 = OFF_FUSE_W + (og * 4u + 2u) * 32u;
+            uint wb3 = OFF_FUSE_W + (og * 4u + 3u) * 32u;
+            for (uint ig = 0u; ig < 4u; ++ig) {
+                f16vec4 uv = up[ig];
+                f16vec4 sv = sk[ig];
+                acc.x += dot(uv, load_w4(wb0 + ig * 4u)) + dot(sv, load_w4(wb0 + 16u + ig * 4u));
+                acc.y += dot(uv, load_w4(wb1 + ig * 4u)) + dot(sv, load_w4(wb1 + 16u + ig * 4u));
+                acc.z += dot(uv, load_w4(wb2 + ig * 4u)) + dot(sv, load_w4(wb2 + 16u + ig * 4u));
+                acc.w += dot(uv, load_w4(wb3 + ig * 4u)) + dot(sv, load_w4(wb3 + 16u + ig * 4u));
+            }
+            out_f[og] = apply_act_f16vec4(acc, pc.fuse_act);
+        }
+    }
+    out_u0 = pack_2f16vec4_uvec4(out_f[0], out_f[1]);
+    out_u1 = pack_2f16vec4_uvec4(out_f[2], out_f[3]);
+}
+
+void run_scale1_block_cell(uint blk_idx, uint blk_base, uint ty, uint tx, out uvec4 res_u0, out uvec4 res_u1) {
+    f16vec4 orig[4];
+    unpack_uvec4_2f16vec4(sh_feat[0][ty][tx], orig[0], orig[1]);
+    unpack_uvec4_2f16vec4(sh_feat[1][ty][tx], orig[2], orig[3]);
+
+    f16vec4 mixed[4];
+    if (pc.block_kind == FSR4_BLOCK_CONVNEXT_DW3X3) {
+        for (uint u = 0u; u < 2u; ++u) {
+            uint c0 = u * 8u;
+            f16vec4 acc0 = load_w4(blk_base + BLK_DW_B + c0);
+            f16vec4 acc1 = load_w4(blk_base + BLK_DW_B + c0 + 4u);
+            for (int ky = -1; ky <= 1; ++ky) {
+                for (int kx = -1; kx <= 1; ++kx) {
+                    uint ki = uint((ky + 1) * 3 + (kx + 1));
+                    f16vec4 t0, t1;
+                    unpack_uvec4_2f16vec4(sh_feat[u][int(ty) + ky][int(tx) + kx], t0, t1);
+                    f16vec4 w0 = f16vec4(
+                        weights.w[blk_base + BLK_DW_W + (c0 + 0u) * 9u + ki],
+                        weights.w[blk_base + BLK_DW_W + (c0 + 1u) * 9u + ki],
+                        weights.w[blk_base + BLK_DW_W + (c0 + 2u) * 9u + ki],
+                        weights.w[blk_base + BLK_DW_W + (c0 + 3u) * 9u + ki]
+                    );
+                    f16vec4 w1 = f16vec4(
+                        weights.w[blk_base + BLK_DW_W + (c0 + 4u) * 9u + ki],
+                        weights.w[blk_base + BLK_DW_W + (c0 + 5u) * 9u + ki],
+                        weights.w[blk_base + BLK_DW_W + (c0 + 6u) * 9u + ki],
+                        weights.w[blk_base + BLK_DW_W + (c0 + 7u) * 9u + ki]
+                    );
+                    acc0 = fma(t0, w0, acc0);
+                    acc1 = fma(t1, w1, acc1);
+                }
+            }
+            mixed[u * 2u + 0u] = acc0;
+            mixed[u * 2u + 1u] = acc1;
+        }
+    } else if (pc.block_kind == FSR4_BLOCK_DENSE3X3) {
+        uint dense_base = OFF_DENSE_BLK0 + blk_idx * DENSE_STRIDE;
+        mixed[0] = load_w4(dense_base + DENSE_B_OFF + 0u);
+        mixed[1] = load_w4(dense_base + DENSE_B_OFF + 4u);
+        mixed[2] = load_w4(dense_base + DENSE_B_OFF + 8u);
+        mixed[3] = load_w4(dense_base + DENSE_B_OFF + 12u);
+
+        for (uint u = 0u; u < 2u; ++u) {
+            f16vec4 t_lo[9];
+            f16vec4 t_hi[9];
+            uint ki = 0u;
+            for (int ky = -1; ky <= 1; ++ky) {
+                for (int kx = -1; kx <= 1; ++kx) {
+                    unpack_uvec4_2f16vec4(sh_feat[u][int(ty) + ky][int(tx) + kx], t_lo[ki], t_hi[ki]);
+                    ki++;
+                }
+            }
+
+            for (uint sub = 0u; sub < 8u; ++sub) {
+                uint ic = u * 8u + sub;
+                f16vec4 p03, p47;
+                float16_t p8;
+                if (sub < 4u) {
+                    p03 = f16vec4(t_lo[0][sub], t_lo[1][sub], t_lo[2][sub], t_lo[3][sub]);
+                    p47 = f16vec4(t_lo[4][sub], t_lo[5][sub], t_lo[6][sub], t_lo[7][sub]);
+                    p8  = t_lo[8][sub];
+                } else {
+                    uint s = sub - 4u;
+                    p03 = f16vec4(t_hi[0][s], t_hi[1][s], t_hi[2][s], t_hi[3][s]);
+                    p47 = f16vec4(t_hi[4][s], t_hi[5][s], t_hi[6][s], t_hi[7][s]);
+                    p8  = t_hi[8][s];
+                }
+                uint ic_off = dense_base + ic * 9u;
+                for (uint og = 0u; og < 4u; ++og) {
+                    uint b0 = ic_off + (og * 4u + 0u) * 144u;
+                    uint b1 = ic_off + (og * 4u + 1u) * 144u;
+                    uint b2 = ic_off + (og * 4u + 2u) * 144u;
+                    uint b3 = ic_off + (og * 4u + 3u) * 144u;
+                    f16vec4 d;
+                    d.x = dot(p03, load_w4(b0)) + dot(p47, load_w4(b0 + 4u)) + p8 * weights.w[b0 + 8u];
+                    d.y = dot(p03, load_w4(b1)) + dot(p47, load_w4(b1 + 4u)) + p8 * weights.w[b1 + 8u];
+                    d.z = dot(p03, load_w4(b2)) + dot(p47, load_w4(b2 + 4u)) + p8 * weights.w[b2 + 8u];
+                    d.w = dot(p03, load_w4(b3)) + dot(p47, load_w4(b3 + 4u)) + p8 * weights.w[b3 + 8u];
+                    mixed[og] += d;
+                }
+            }
+        }
+    } else {
+        uint pc_ch = min(max(pc.pconv_channels, 4u), 8u);
+        uint pc_groups = (pc_ch + 3u) / 4u;
+        mixed[0] = orig[0];
+        mixed[1] = orig[1];
+        mixed[2] = orig[2];
+        mixed[3] = orig[3];
+
+        f16vec4 t_lo[9];
+        f16vec4 t_hi[9];
+        uint ki = 0u;
+        for (int ky = -1; ky <= 1; ++ky) {
+            for (int kx = -1; kx <= 1; ++kx) {
+                unpack_uvec4_2f16vec4(sh_feat[0][int(ty) + ky][int(tx) + kx], t_lo[ki], t_hi[ki]);
+                ki++;
+            }
+        }
+
+        for (uint og = 0u; og < pc_groups; ++og) {
+            f16vec4 acc = orig[og];
+            for (uint k = 0u; k < 4u; ++k) {
+                uint oc = og * 4u + k;
+                if (oc >= pc_ch) {
+                    continue;
+                }
+                float16_t sum = weights.w[blk_base + BLK_PCONV_B + oc];
+                for (uint ic = 0u; ic < pc_ch; ++ic) {
+                    uint wb = blk_base + BLK_PCONV_W + (oc * 8u + ic) * 9u;
+                    f16vec4 p03, p47;
+                    float16_t p8;
+                    if (ic < 4u) {
+                        p03 = f16vec4(t_lo[0][ic], t_lo[1][ic], t_lo[2][ic], t_lo[3][ic]);
+                        p47 = f16vec4(t_lo[4][ic], t_lo[5][ic], t_lo[6][ic], t_lo[7][ic]);
+                        p8  = t_lo[8][ic];
+                    } else {
+                        uint s = ic - 4u;
+                        p03 = f16vec4(t_hi[0][s], t_hi[1][s], t_hi[2][s], t_hi[3][s]);
+                        p47 = f16vec4(t_hi[4][s], t_hi[5][s], t_hi[6][s], t_hi[7][s]);
+                        p8  = t_hi[8][s];
+                    }
+                    sum += dot(p03, load_w4(wb)) + dot(p47, load_w4(wb + 4u)) + p8 * weights.w[wb + 8u];
+                }
+                acc[k] = sum;
+            }
+            mixed[og] = acc;
+        }
+    }
+
+    f16vec4 out_f[4];
+    out_f[0] = orig[0] + load_w4(blk_base + BLK_PW_CON_B + 0u);
+    out_f[1] = orig[1] + load_w4(blk_base + BLK_PW_CON_B + 4u);
+    out_f[2] = orig[2] + load_w4(blk_base + BLK_PW_CON_B + 8u);
+    out_f[3] = orig[3] + load_w4(blk_base + BLK_PW_CON_B + 12u);
+
+    for (uint eg = 0u; eg < 8u; ++eg) {
+        f16vec4 e = load_w4(blk_base + BLK_PW_EXP_B + eg * 4u);
+        uint eb0 = blk_base + BLK_PW_EXP_W + (eg * 4u + 0u) * 16u;
+        uint eb1 = blk_base + BLK_PW_EXP_W + (eg * 4u + 1u) * 16u;
+        uint eb2 = blk_base + BLK_PW_EXP_W + (eg * 4u + 2u) * 16u;
+        uint eb3 = blk_base + BLK_PW_EXP_W + (eg * 4u + 3u) * 16u;
+        for (uint ig = 0u; ig < 4u; ++ig) {
+            f16vec4 mv = mixed[ig];
+            e.x += dot(mv, load_w4(eb0 + ig * 4u));
+            e.y += dot(mv, load_w4(eb1 + ig * 4u));
+            e.z += dot(mv, load_w4(eb2 + ig * 4u));
+            e.w += dot(mv, load_w4(eb3 + ig * 4u));
+        }
+        e = apply_act_f16vec4(e, pc.block_act);
+
+        uint con_eg_off = blk_base + BLK_PW_CON_W + eg * 4u;
+        for (uint og = 0u; og < 4u; ++og) {
+            uint cb0 = con_eg_off + (og * 4u + 0u) * 32u;
+            uint cb1 = con_eg_off + (og * 4u + 1u) * 32u;
+            uint cb2 = con_eg_off + (og * 4u + 2u) * 32u;
+            uint cb3 = con_eg_off + (og * 4u + 3u) * 32u;
+            out_f[og].x += dot(e, load_w4(cb0));
+            out_f[og].y += dot(e, load_w4(cb1));
+            out_f[og].z += dot(e, load_w4(cb2));
+            out_f[og].w += dot(e, load_w4(cb3));
+        }
+    }
+
+    res_u0 = pack_2f16vec4_uvec4(out_f[0], out_f[1]);
+    res_u1 = pack_2f16vec4_uvec4(out_f[2], out_f[3]);
+}
+
+void main() {
+    uint lx  = gl_LocalInvocationID.x;
+    uint ly  = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+    int wg_x = int(gl_WorkGroupID.x * 16u);
+    int wg_y = int(gl_WorkGroupID.y * 8u);
+
+    // Stage 1: Cooperative ANE read (+ optional 2x2 ConvTranspose) + GPU skip merge.
+    for (uint slot = tid; slot < TILE_CELLS; slot += 128u) {
+        uint ty = slot / TILE_W;
+        uint tx = slot % TILE_W;
+        int sy = wg_y + int(ty) - 2;
+        int sx = wg_x + int(tx) - 2;
+        uvec4 u0, u1;
+        load_ane_and_merge_skip(sy, sx, u0, u1);
+        sh_feat[0][ty][tx] = u0;
+        sh_feat[1][ty][tx] = u1;
+    }
+    barrier();
+
+    // Stage 2: 1 or 2 fused Scale-1 decoder blocks in shared memory.
+    uint blocks = min(pc.num_blocks, 2u);
+    for (uint b = 0u; b < blocks; ++b) {
+        uint blk_base = OFF_BLK0 + b * BLK_STRIDE;
+        if (blocks == 2u && b == 0u) {
+            uvec4 out_u0[2], out_u1[2];
+            uint slot_ty[2], slot_tx[2];
+            uint n_owned = 0u;
+
+            for (uint idx = tid; idx < 180u; idx += 128u) {
+                uint ty = 1u + (idx / 18u);
+                uint tx = 1u + (idx % 18u);
+                int sy = wg_y + int(ty) - 2;
+                int sx = wg_x + int(tx) - 2;
+                uvec4 r0 = uvec4(0u), r1 = uvec4(0u);
+                if (sy >= 0 && sx >= 0 && sy < int(pc.s1_h) && sx < int(pc.s1_w)) {
+                    run_scale1_block_cell(b, blk_base, ty, tx, r0, r1);
+                }
+                out_u0[n_owned] = r0;
+                out_u1[n_owned] = r1;
+                slot_ty[n_owned] = ty;
+                slot_tx[n_owned] = tx;
+                n_owned++;
+            }
+            barrier();
+            for (uint i = 0u; i < n_owned; ++i) {
+                sh_feat[0][slot_ty[i]][slot_tx[i]] = out_u0[i];
+                sh_feat[1][slot_ty[i]][slot_tx[i]] = out_u1[i];
+            }
+            barrier();
+        } else {
+            uint ty = ly + 2u;
+            uint tx = lx + 2u;
+            int sy = wg_y + int(ly);
+            int sx = wg_x + int(lx);
+            uvec4 r0 = uvec4(0u), r1 = uvec4(0u);
+            if (sy >= 0 && sx >= 0 && sy < int(pc.s1_h) && sx < int(pc.s1_w)) {
+                run_scale1_block_cell(b, blk_base, ty, tx, r0, r1);
+            }
+            barrier();
+            sh_feat[0][ty][tx] = r0;
+            sh_feat[1][ty][tx] = r1;
+            barrier();
+        }
+    }
+
+    // Stage 3: Final Head 1x1(16 -> 32) + fused 2x2 Depth-to-Space -> 8-ch RGBA16F textures.
+    uint s1_x = uint(wg_x) + lx;
+    uint s1_y = uint(wg_y) + ly;
+    if (s1_x >= pc.s1_w || s1_y >= pc.s1_h) {
+        return;
+    }
+
+    f16vec4 feat[4];
+    unpack_uvec4_2f16vec4(sh_feat[0][ly + 2u][lx + 2u], feat[0], feat[1]);
+    unpack_uvec4_2f16vec4(sh_feat[1][ly + 2u][lx + 2u], feat[2], feat[3]);
+
+    int px = int(s1_x * 2u);
+    int py = int(s1_y * 2u);
+
+    // Split into two 4-ch passes (outTex0 then outTex1) to minimize live register count.
+    f16vec4 ch0[4];
+    for (uint c = 0u; c < 4u; ++c) {
+        f16vec4 sp = load_w4(OFF_HEAD_B + c * 4u);
+        uint wb0 = OFF_HEAD_W + (c * 4u + 0u) * 16u;
+        uint wb1 = OFF_HEAD_W + (c * 4u + 1u) * 16u;
+        uint wb2 = OFF_HEAD_W + (c * 4u + 2u) * 16u;
+        uint wb3 = OFF_HEAD_W + (c * 4u + 3u) * 16u;
+        for (uint ig = 0u; ig < 4u; ++ig) {
+            f16vec4 fv = feat[ig];
+            sp.x += dot(fv, load_w4(wb0 + ig * 4u));
+            sp.y += dot(fv, load_w4(wb1 + ig * 4u));
+            sp.z += dot(fv, load_w4(wb2 + ig * 4u));
+            sp.w += dot(fv, load_w4(wb3 + ig * 4u));
+        }
+        ch0[c] = apply_act_f16vec4(sp, pc.head_act);
+    }
+    for (uint dy = 0u; dy < 2u; ++dy) {
+        int oy = py + int(dy);
+        if (oy >= int(pc.out_h)) continue;
+        for (uint dx = 0u; dx < 2u; ++dx) {
+            int ox = px + int(dx);
+            if (ox >= int(pc.out_w)) continue;
+            uint p = dy * 2u + dx;
+            imageStore(outTex0, ivec2(ox, oy),
+                       vec4(float(ch0[0][p]), float(ch0[1][p]), float(ch0[2][p]), float(ch0[3][p])));
+        }
+    }
+
+    f16vec4 ch1[4];
+    for (uint c = 0u; c < 4u; ++c) {
+        uint lc = c + 4u;
+        f16vec4 sp = load_w4(OFF_HEAD_B + lc * 4u);
+        uint wb0 = OFF_HEAD_W + (lc * 4u + 0u) * 16u;
+        uint wb1 = OFF_HEAD_W + (lc * 4u + 1u) * 16u;
+        uint wb2 = OFF_HEAD_W + (lc * 4u + 2u) * 16u;
+        uint wb3 = OFF_HEAD_W + (lc * 4u + 3u) * 16u;
+        for (uint ig = 0u; ig < 4u; ++ig) {
+            f16vec4 fv = feat[ig];
+            sp.x += dot(fv, load_w4(wb0 + ig * 4u));
+            sp.y += dot(fv, load_w4(wb1 + ig * 4u));
+            sp.z += dot(fv, load_w4(wb2 + ig * 4u));
+            sp.w += dot(fv, load_w4(wb3 + ig * 4u));
+        }
+        ch1[c] = apply_act_f16vec4(sp, pc.head_act);
+    }
+    for (uint dy = 0u; dy < 2u; ++dy) {
+        int oy = py + int(dy);
+        if (oy >= int(pc.out_h)) continue;
+        for (uint dx = 0u; dx < 2u; ++dx) {
+            int ox = px + int(dx);
+            if (ox >= int(pc.out_w)) continue;
+            uint p = dy * 2u + dx;
+            imageStore(outTex1, ivec2(ox, oy),
+                       vec4(float(ch1[0][p]), float(ch1[1][p]), float(ch1[2][p]), float(ch1[3][p])));
+        }
+    }
+}

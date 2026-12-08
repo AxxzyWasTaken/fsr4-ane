@@ -1,0 +1,39 @@
+#version 450
+// Post-sentinel compute marker pass for fsr4-layer-e2e mid-command-buffer split test.
+// Recorded in the SAME primary VkCommandBuffer immediately after the FSR4-ANE sentinel.
+// Reads freshly unpacked ANE output pixels from outTex0 and records a non-zero
+// verification summary into post_marker_buf, proving:
+//   cmd_pre (pre_marker + sentinel) -> ANE -> cmd_unpack -> cmd_post (post_marker).
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D outTex0;
+layout(std430, set = 0, binding = 1) buffer PostMarkerBuf {
+    uint words[4];
+} post_marker;
+
+layout(push_constant) uniform PostMarkerPC {
+    uint tag;
+    uint seq;
+} pc;
+
+void main() {
+    ivec2 sz = imageSize(outTex0);
+    uint nonzero = 0u;
+    uint acc = 0u;
+    for (int y = 0; y < 8 && y < sz.y; ++y) {
+        for (int x = 0; x < 8 && x < sz.x; ++x) {
+            vec4 v = imageLoad(outTex0, ivec2(x, y));
+            uvec4 bits = floatBitsToUint(v);
+            if ((bits.x & 0x7FFFFFFFu) != 0u || (bits.y & 0x7FFFFFFFu) != 0u ||
+                (bits.z & 0x7FFFFFFFu) != 0u || (bits.w & 0x7FFFFFFFu) != 0u) {
+                nonzero++;
+            }
+            acc ^= bits.x ^ bits.y ^ bits.z ^ bits.w;
+        }
+    }
+    post_marker.words[0] = pc.tag;
+    post_marker.words[1] = nonzero;
+    post_marker.words[2] = acc;
+    post_marker.words[3] = 0x504F5354u; // "POST"
+}

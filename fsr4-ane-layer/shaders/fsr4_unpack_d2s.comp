@@ -1,0 +1,109 @@
+#version 450
+// Unpack a planar 64-byte-row-aligned FP16 ANE output surface
+// [1, 4 * out_channels, H/2, W/2] (typically 32-ch -> 8-ch FSR 4 output)
+// using 2x2 Depth-to-Space into up to two RGBA16F storage images.
+//
+// Uses uint32 SSBO loads with unpackHalf2x16 so zero 16-bit storage device
+// features are required from the host application's VkDevice.
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer AneOutputBuf {
+    uint data[];
+} ane_out;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D outTex0;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D outTex1;
+
+layout(push_constant) uniform UnpackParams {
+    uint grid_w;          // W_active / 2
+    uint grid_h;          // H_active / 2
+    uint out_channels;    // 1..8 (8 -> 32 ANE channels)
+    uint row_stride_u32;   // HWX row_stride_bytes / 4
+    uint origin_x;         // even pixel origin X (0 for full frame)
+    uint origin_y;         // even pixel origin Y (0 for full frame)
+    uint layout_dcr;       // 0 = CRD (c*4 + dy*2 + dx), 1 = DCR ((dy*2 + dx)*C + c)
+    uint plane_stride_u32; // HWX plane_stride_bytes / 4 (0 -> grid_h * row_stride_u32)
+} pc;
+
+vec2 load_pair(uint ane_ch, uint gy, uint gx) {
+    uint plane_u32 = (pc.plane_stride_u32 != 0u) ? pc.plane_stride_u32 : (pc.grid_h * pc.row_stride_u32);
+    uint idx = ane_ch * plane_u32 + gy * pc.row_stride_u32 + gx;
+    return unpackHalf2x16(ane_out.data[idx]);
+}
+
+uint map_ane_ch(uint c, uint phase) {
+    return (pc.layout_dcr != 0u) ? (phase * pc.out_channels + c) : (c * 4u + phase);
+}
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    uint x0 = gx * 2u;
+    if (x0 >= pc.grid_w || gy >= pc.grid_h) {
+        return;
+    }
+    uint x1 = x0 + 1u;
+    bool has_x1 = (x1 < pc.grid_w);
+
+    int px0 = int(pc.origin_x + x0 * 2u);
+    int py0 = int(pc.origin_y + gy * 2u);
+    int px1 = int(pc.origin_x + x1 * 2u);
+
+    // Output texture 0: channels 0..3
+    vec4 a00 = vec4(0.0), a01 = vec4(0.0), a10 = vec4(0.0), a11 = vec4(0.0);
+    vec4 b00 = vec4(0.0), b01 = vec4(0.0), b10 = vec4(0.0), b11 = vec4(0.0);
+
+    uint c0_max = min(pc.out_channels, 4u);
+    for (uint c = 0u; c < c0_max; ++c) {
+        vec2 p0 = load_pair(map_ane_ch(c, 0u), gy, gx);
+        vec2 p1 = load_pair(map_ane_ch(c, 1u), gy, gx);
+        vec2 p2 = load_pair(map_ane_ch(c, 2u), gy, gx);
+        vec2 p3 = load_pair(map_ane_ch(c, 3u), gy, gx);
+        a00[c] = p0.x; b00[c] = p0.y;
+        a01[c] = p1.x; b01[c] = p1.y;
+        a10[c] = p2.x; b10[c] = p2.y;
+        a11[c] = p3.x; b11[c] = p3.y;
+    }
+
+    imageStore(outTex0, ivec2(px0,     py0),     a00);
+    imageStore(outTex0, ivec2(px0 + 1, py0),     a01);
+    imageStore(outTex0, ivec2(px0,     py0 + 1), a10);
+    imageStore(outTex0, ivec2(px0 + 1, py0 + 1), a11);
+    if (has_x1) {
+        imageStore(outTex0, ivec2(px1,     py0),     b00);
+        imageStore(outTex0, ivec2(px1 + 1, py0),     b01);
+        imageStore(outTex0, ivec2(px1,     py0 + 1), b10);
+        imageStore(outTex0, ivec2(px1 + 1, py0 + 1), b11);
+    }
+
+    // Output texture 1: channels 4..7
+    if (pc.out_channels > 4u) {
+        vec4 c00 = vec4(0.0), c01 = vec4(0.0), c10 = vec4(0.0), c11 = vec4(0.0);
+        vec4 d00 = vec4(0.0), d01 = vec4(0.0), d10 = vec4(0.0), d11 = vec4(0.0);
+
+        uint c1_max = min(pc.out_channels, 8u);
+        for (uint c = 4u; c < c1_max; ++c) {
+            uint lc = c - 4u;
+            vec2 p0 = load_pair(map_ane_ch(c, 0u), gy, gx);
+            vec2 p1 = load_pair(map_ane_ch(c, 1u), gy, gx);
+            vec2 p2 = load_pair(map_ane_ch(c, 2u), gy, gx);
+            vec2 p3 = load_pair(map_ane_ch(c, 3u), gy, gx);
+            c00[lc] = p0.x; d00[lc] = p0.y;
+            c01[lc] = p1.x; d01[lc] = p1.y;
+            c10[lc] = p2.x; d10[lc] = p2.y;
+            c11[lc] = p3.x; d11[lc] = p3.y;
+        }
+
+        imageStore(outTex1, ivec2(px0,     py0),     c00);
+        imageStore(outTex1, ivec2(px0 + 1, py0),     c01);
+        imageStore(outTex1, ivec2(px0,     py0 + 1), c10);
+        imageStore(outTex1, ivec2(px0 + 1, py0 + 1), c11);
+        if (has_x1) {
+            imageStore(outTex1, ivec2(px1,     py0),     d00);
+            imageStore(outTex1, ivec2(px1 + 1, py0),     d01);
+            imageStore(outTex1, ivec2(px1,     py0 + 1), d10);
+            imageStore(outTex1, ivec2(px1 + 1, py0 + 1), d11);
+        }
+    }
+}

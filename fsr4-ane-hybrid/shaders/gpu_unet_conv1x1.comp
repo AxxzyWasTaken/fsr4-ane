@@ -1,0 +1,140 @@
+#version 460
+// SPDX-License-Identifier: MIT
+//
+// Borealis Apple G17P FP16 U-Net Pointwise 1x1 Convolution:
+//   - Planar 64B-row-aligned FP16 tensors: [1, Cin, H, W] -> [1, Cout, H, W]
+//   - f16vec4 vectorized 4-output-channel x 4-input-channel accumulation
+//   - Shared-memory weight tile staging (16 input channels per tile)
+//   - Fused bias + activation + optional residual add (flags bit 0)
+//
+// Weights layout: [Cout, Cin] contiguous FP16
+// Bias layout:    [Cout] FP16
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_fp16.glsl"
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    float16_t data[];
+} src_buf;
+
+layout(std430, set = 0, binding = 1) readonly buffer WeightBuf {
+    float16_t data[];
+} w_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer BiasBuf {
+    float16_t data[];
+} b_buf;
+
+layout(std430, set = 0, binding = 3) readonly buffer ResBuf {
+    float16_t data[];
+} res_buf;
+
+layout(std430, set = 0, binding = 4) writeonly buffer DstBuf {
+    float16_t data[];
+} dst_buf;
+
+layout(push_constant) uniform Conv1x1PC {
+    uint width;
+    uint height;
+    uint cin;
+    uint cout;
+    uint src_row_stride_f16;
+    uint dst_row_stride_f16;
+    uint act_type;
+    uint flags;
+} pc;
+
+// Stage 4 output channels x 16 input channels (4 f16vec4 per oc) in shared memory.
+shared f16vec4 sh_w[4][4];
+shared f16vec4 sh_bias;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint oc_base = gl_WorkGroupID.z * 4u;
+    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+
+    bool in_bounds = (x < pc.width && y < pc.height);
+
+    if (tid == 0u) {
+        sh_bias = f16vec4(
+            (oc_base + 0u < pc.cout) ? b_buf.data[oc_base + 0u] : float16_t(0.0),
+            (oc_base + 1u < pc.cout) ? b_buf.data[oc_base + 1u] : float16_t(0.0),
+            (oc_base + 2u < pc.cout) ? b_buf.data[oc_base + 2u] : float16_t(0.0),
+            (oc_base + 3u < pc.cout) ? b_buf.data[oc_base + 3u] : float16_t(0.0)
+        );
+    }
+    barrier();
+
+    f16vec4 acc = sh_bias;
+
+    for (uint ic_tile = 0u; ic_tile < pc.cin; ic_tile += 16u) {
+        // First 16 threads load the 4x4 f16vec4 weight block for [oc_base..+3, ic_tile..+15].
+        if (tid < 16u) {
+            uint k = tid >> 2u;   // output channel offset 0..3
+            uint g = tid & 3u;    // input vec4 group 0..3
+            uint oc = oc_base + k;
+            uint ic0 = ic_tile + g * 4u;
+            if (oc < pc.cout) {
+                uint wb = oc * pc.cin + ic0;
+                sh_w[k][g] = f16vec4(
+                    (ic0 + 0u < pc.cin) ? w_buf.data[wb + 0u] : float16_t(0.0),
+                    (ic0 + 1u < pc.cin) ? w_buf.data[wb + 1u] : float16_t(0.0),
+                    (ic0 + 2u < pc.cin) ? w_buf.data[wb + 2u] : float16_t(0.0),
+                    (ic0 + 3u < pc.cin) ? w_buf.data[wb + 3u] : float16_t(0.0)
+                );
+            } else {
+                sh_w[k][g] = f16vec4(0.0);
+            }
+        }
+        barrier();
+
+        if (in_bounds) {
+            for (uint g = 0u; g < 4u; ++g) {
+                uint ic0 = ic_tile + g * 4u;
+                if (ic0 >= pc.cin) {
+                    break;
+                }
+                f16vec4 xv = f16vec4(
+                    (ic0 + 0u < pc.cin) ? src_buf.data[planar_f16_idx(ic0 + 0u, y, x, pc.height, pc.src_row_stride_f16)] : float16_t(0.0),
+                    (ic0 + 1u < pc.cin) ? src_buf.data[planar_f16_idx(ic0 + 1u, y, x, pc.height, pc.src_row_stride_f16)] : float16_t(0.0),
+                    (ic0 + 2u < pc.cin) ? src_buf.data[planar_f16_idx(ic0 + 2u, y, x, pc.height, pc.src_row_stride_f16)] : float16_t(0.0),
+                    (ic0 + 3u < pc.cin) ? src_buf.data[planar_f16_idx(ic0 + 3u, y, x, pc.height, pc.src_row_stride_f16)] : float16_t(0.0)
+                );
+                acc.x += dot(xv, sh_w[0][g]);
+                acc.y += dot(xv, sh_w[1][g]);
+                acc.z += dot(xv, sh_w[2][g]);
+                acc.w += dot(xv, sh_w[3][g]);
+            }
+        }
+        barrier();
+    }
+
+    if (!in_bounds) {
+        return;
+    }
+
+    acc = apply_act_f16vec4(acc, pc.act_type);
+
+    if ((pc.flags & 1u) != 0u) {
+        f16vec4 rv = f16vec4(
+            (oc_base + 0u < pc.cout) ? res_buf.data[planar_f16_idx(oc_base + 0u, y, x, pc.height, pc.dst_row_stride_f16)] : float16_t(0.0),
+            (oc_base + 1u < pc.cout) ? res_buf.data[planar_f16_idx(oc_base + 1u, y, x, pc.height, pc.dst_row_stride_f16)] : float16_t(0.0),
+            (oc_base + 2u < pc.cout) ? res_buf.data[planar_f16_idx(oc_base + 2u, y, x, pc.height, pc.dst_row_stride_f16)] : float16_t(0.0),
+            (oc_base + 3u < pc.cout) ? res_buf.data[planar_f16_idx(oc_base + 3u, y, x, pc.height, pc.dst_row_stride_f16)] : float16_t(0.0)
+        );
+        acc += rv;
+    }
+
+    for (uint k = 0u; k < 4u; ++k) {
+        uint oc = oc_base + k;
+        if (oc < pc.cout) {
+            dst_buf.data[planar_f16_idx(oc, y, x, pc.height, pc.dst_row_stride_f16)] = acc[k];
+        }
+    }
+}

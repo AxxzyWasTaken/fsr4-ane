@@ -1,0 +1,2233 @@
+diff --git a/OptiScaler.ini b/OptiScaler.ini
+index d20ca86..5b5ce5b 100644
+--- a/OptiScaler.ini
++++ b/OptiScaler.ini
+@@ -725,6 +725,15 @@ Fsr4Preset=auto
+ ; From 0 to 3 - Default (auto) is the best one the GPU supports
+ Fsr4Model=auto
+ 
++; Apple Silicon ANE offload mode for FSR 4 U-Net (requires VK_LAYER_AURORA_fsr4_ane on Borealis)
++; 0 = Off | 1 = Auto (Pure ANE <=1080p, Hybrid >1080p) | 2 = Pure ANE | 3 = Hybrid (Scale 1 GPU, Scale 2+ ANE)
++; From 0 to 3 - Default (auto) is 1
++Fsr4AneMode=auto
++
++; Automatically switch to native FSR 3.1 when ANE or VK_LAYER_AURORA_fsr4_ane is unavailable/quarantined
++; true or false - Default (auto) is true
++Fsr4AneFallbackToFsr31=auto
++
+ ; Enable FSR4 Watermark
+ ; true or false - Default (auto) is false
+ Fsr4EnableWatermark=auto
+diff --git a/OptiScaler/Config.cpp b/OptiScaler/Config.cpp
+index 33e794e..5e8185c 100644
+--- a/OptiScaler/Config.cpp
++++ b/OptiScaler/Config.cpp
+@@ -337,6 +337,21 @@ bool Config::Reload(std::filesystem::path iniPath)
+ 
+             Fsr4Model.set_from_config(readEnum<FSR4Model>("FSR", "Fsr4Model"));
+ 
++            if (auto v = readEnum<fsr4_ane::AneMode>("FSR", "Fsr4AneMode"))
++                Fsr4AneMode.set_from_config(*v);
++            else if (auto s = readString("FSR", "Fsr4AneMode", true))
++            {
++                if (*s == "off")
++                    Fsr4AneMode.set_from_config(fsr4_ane::AneMode::Off);
++                else if (*s == "auto")
++                    Fsr4AneMode.set_from_config(fsr4_ane::AneMode::Auto);
++                else if (*s == "pureane" || *s == "pure_ane")
++                    Fsr4AneMode.set_from_config(fsr4_ane::AneMode::PureANE);
++                else if (*s == "hybrid")
++                    Fsr4AneMode.set_from_config(fsr4_ane::AneMode::Hybrid);
++            }
++            Fsr4AneFallbackToFsr31.set_from_config(readBool("FSR", "Fsr4AneFallbackToFsr31"));
++
+             FsrNonLinearColorSpace.set_from_config(readBool("FSR", "FsrNonLinearColorSpace"));
+             FsrNonLinearPQ.set_from_config(readBool("FSR", "FsrNonLinearPQ"));
+             FsrNonLinearSRGB.set_from_config(readBool("FSR", "FsrNonLinearSRGB"));
+@@ -1667,6 +1682,9 @@ bool Config::SaveIni()
+         ini.SetValue("FSR", "Fsr4GpuSupport", GetIntValue(Instance()->Fsr4GpuSupport.value_for_config()).c_str());
+         ini.SetValue("FSR", "Fsr4Preset", GetIntValue(Instance()->Fsr4Preset.value_for_config()).c_str());
+         ini.SetValue("FSR", "Fsr4Model", GetIntValue(Instance()->Fsr4Model.value_for_config()).c_str());
++        ini.SetValue("FSR", "Fsr4AneMode", GetIntValue(Instance()->Fsr4AneMode.value_for_config()).c_str());
++        ini.SetValue("FSR", "Fsr4AneFallbackToFsr31",
++                     GetBoolValue(Instance()->Fsr4AneFallbackToFsr31.value_for_config()).c_str());
+         ini.SetValue("FSR", "Fsr4EnableWatermark",
+                      GetBoolValue(Instance()->Fsr4EnableWatermark.value_for_config()).c_str());
+         ini.SetValue("FSR", "Fsr4DoNotLoadAmdxc64",
+diff --git a/OptiScaler/Config.h b/OptiScaler/Config.h
+index 2c2d37d..9a37e47 100644
+--- a/OptiScaler/Config.h
++++ b/OptiScaler/Config.h
+@@ -2,6 +2,7 @@
+ #include "SysUtils.h"
+ #include "State.h"
+ 
++#include <fsr4/FSR4AneAbi.h>
+ #include <optional>
+ #include <filesystem>
+ 
+@@ -602,6 +603,8 @@ class Config
+     CustomOptional<FSR4Model, NoDefault> Fsr4Model;
+     CustomOptional<bool> Fsr4EnableWatermark { false };
+     CustomOptional<bool, SoftDefault> Fsr4DoNotLoadAmdxc64 { false };
++    CustomOptional<fsr4_ane::AneMode> Fsr4AneMode { fsr4_ane::AneMode::Auto };
++    CustomOptional<bool> Fsr4AneFallbackToFsr31 { true };
+ 
+     // FSR Common
+     CustomOptional<float> FsrVerticalFov { 60.0f };
+diff --git a/OptiScaler/dllmain.cpp b/OptiScaler/dllmain.cpp
+index b296ffc..546f93a 100644
+--- a/OptiScaler/dllmain.cpp
++++ b/OptiScaler/dllmain.cpp
+@@ -50,6 +50,7 @@
+ #include <magic_enum.hpp>
+ #include <version_check.h>
+ #include <misc/IdentifyGpu.h>
++#include <fsr4/FSR4AneBackend.h>
+ #include <misc/CrashDumps.h>
+ #include <sha1/sha1.hpp>
+ 
+@@ -1703,12 +1704,20 @@ DWORD WINAPI getGpuInfo(LPVOID hModuleVoid)
+ 
+     auto primaryGpu = IdentifyGpu::getPrimaryGpu();
+ 
++    const bool fsr4AneForced =
++        Config::Instance()->Fsr4GpuSupport.value_or_default() != FSR4Support::None &&
++        Config::Instance()->Fsr4AneMode.value_or_default() != fsr4_ane::AneMode::Off &&
++        FSR4AneBackend::IsLayerEnvPresent();
++
+     // We don't yet know if the GPU supports FSR 4 so hook any AMD
+     if (primaryGpu.vendorId == VendorId::AMD)
+         Amdxc64Hooks::Init();
+ 
+-    else if (IsFsr4Int8(Config::Instance()->Fsr4GpuSupport.value_or_default()))
++    else if (IsFsr4Int8(Config::Instance()->Fsr4GpuSupport.value_or_default()) || fsr4AneForced)
+     {
++        if (fsr4AneForced)
++            Amdxc64Hooks::Init();
++
+         // We need spoofing hooks for FFX but want to avoid spoofing for the rest of the game
+         if (!Config::Instance()->DxgiSpoofing.value_or_default())
+         {
+diff --git a/OptiScaler/hooks/Arm64EcHookUtils.h b/OptiScaler/hooks/Arm64EcHookUtils.h
+new file mode 100644
+index 0000000..b9ee911
+--- /dev/null
++++ b/OptiScaler/hooks/Arm64EcHookUtils.h
+@@ -0,0 +1,665 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <shared_mutex>
++#include <unordered_map>
++#include <unordered_set>
++#include <utility>
++#include <vector>
++
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#endif
++
++namespace arm64ec_hook
++{
++
++constexpr uint16_t kPeMachineAmd64 = 0x8664u;
++constexpr uint16_t kPeMachineArm64 = 0xAA64u;
++constexpr uint16_t kPeMachineArm64Ec = 0xA641u;
++constexpr uint16_t kPeOptMagicPe32Plus = 0x020Bu;
++constexpr uint32_t kPeDirEntryLoadConfig = 10u;
++constexpr uint32_t kLoadConfigChpePtrOffset64 = 200u; // offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, CHPEMetadataPointer)
++
++// ARM64EC IMAGE_CHPE_RANGE_ENTRY bottom 2 bits of StartOffset
++constexpr uint32_t kCodeMapTypeArm64 = 0u;
++constexpr uint32_t kCodeMapTypeArm64Ec = 1u;
++constexpr uint32_t kCodeMapTypeAmd64 = 2u;
++
++#ifdef _WIN32
++static_assert(offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, CHPEMetadataPointer) == kLoadConfigChpePtrOffset64,
++              "IMAGE_LOAD_CONFIG_DIRECTORY64::CHPEMetadataPointer offset mismatch");
++#endif
++
++namespace detail
++{
++
++inline uint16_t ReadLe16(const uint8_t* p)
++{
++    uint16_t v = 0;
++    std::memcpy(&v, p, sizeof(v));
++    return v;
++}
++
++inline uint32_t ReadLe32(const uint8_t* p)
++{
++    uint32_t v = 0;
++    std::memcpy(&v, p, sizeof(v));
++    return v;
++}
++
++inline uint64_t ReadLe64(const uint8_t* p)
++{
++    uint64_t v = 0;
++    std::memcpy(&v, p, sizeof(v));
++    return v;
++}
++
++inline int32_t ReadLeI32(const uint8_t* p)
++{
++    int32_t v = 0;
++    std::memcpy(&v, p, sizeof(v));
++    return v;
++}
++
++} // namespace detail
++
++struct CodeRange
++{
++    uint32_t rvaStart = 0;
++    uint32_t rvaEnd = 0; // exclusive
++    uint32_t type = 0;
++};
++
++struct ModuleCodeMapInfo
++{
++    bool validPe = false;
++    bool isArm64Module = false; // Machine == 0xAA64 or 0xA641
++    uint16_t machine = 0;
++    uint32_t sizeOfImage = 0;
++    std::vector<CodeRange> amd64Ranges; // sorted by rvaStart
++};
++
++// Parse a PE32+ image (either an in-memory mapped module or a raw PE buffer) and extract
++// its machine type and ARM64EC CHPE AMD64 CodeMap ranges.
++// runtimeBaseAddr: base address where the image is mapped at runtime (0 for offline buffers).
++// readableCheck: optional callback bool(const uint8_t* ptr, size_t size) to guard reads in live memory.
++template <typename ReadableFn>
++inline ModuleCodeMapInfo ParsePeImageCodeMapChecked(const uint8_t* imageBase, size_t maxBytes, uint64_t runtimeBaseAddr,
++                                                    ReadableFn&& isReadable)
++{
++    ModuleCodeMapInfo info {};
++    if (imageBase == nullptr)
++        return info;
++
++    const size_t headerCap = (maxBytes > 0) ? maxBytes : 4096u;
++    if (headerCap < 64u || !isReadable(imageBase, 64u))
++        return info;
++
++    if (detail::ReadLe16(imageBase) != 0x5A4Du) // 'MZ'
++        return info;
++
++    const uint32_t eLfanew = detail::ReadLe32(imageBase + 0x3Cu);
++    if (eLfanew < 64u || eLfanew > headerCap - 24u)
++        return info;
++    if (!isReadable(imageBase + eLfanew, 24u))
++        return info;
++
++    const uint8_t* nt = imageBase + eLfanew;
++    if (detail::ReadLe32(nt) != 0x00004550u) // "PE\0\0"
++        return info;
++
++    const uint16_t machine = detail::ReadLe16(nt + 4u);
++    const uint16_t sizeOfOptHeader = detail::ReadLe16(nt + 20u);
++
++    info.validPe = true;
++    info.machine = machine;
++
++    if (machine == kPeMachineAmd64)
++    {
++        info.isArm64Module = false;
++        return info;
++    }
++
++    if (machine != kPeMachineArm64 && machine != kPeMachineArm64Ec)
++    {
++        info.isArm64Module = false;
++        return info;
++    }
++
++    info.isArm64Module = true;
++
++    // Need PE32+ optional header with Load Config data directory (index 10).
++    if (sizeOfOptHeader < 112u)
++        return info;
++    if (static_cast<size_t>(eLfanew) + 24u + sizeOfOptHeader > headerCap)
++        return info;
++    if (!isReadable(nt + 24u, sizeOfOptHeader))
++        return info;
++
++    const uint8_t* opt = nt + 24u;
++    if (detail::ReadLe16(opt) != kPeOptMagicPe32Plus)
++        return info;
++
++    const uint64_t optImageBase = detail::ReadLe64(opt + 24u);
++    const uint32_t sizeOfImage = detail::ReadLe32(opt + 56u);
++    const uint32_t numDataDirs = detail::ReadLe32(opt + 108u);
++    info.sizeOfImage = sizeOfImage;
++
++    const size_t effectiveLimit = (maxBytes > 0)
++                                      ? ((sizeOfImage > 0) ? std::min<size_t>(maxBytes, sizeOfImage) : maxBytes)
++                                      : static_cast<size_t>(sizeOfImage);
++    if (effectiveLimit < 64u)
++        return info;
++
++    if (numDataDirs <= kPeDirEntryLoadConfig)
++        return info;
++    const size_t loadCfgDirOff = 112u + static_cast<size_t>(kPeDirEntryLoadConfig) * 8u;
++    if (loadCfgDirOff + 8u > sizeOfOptHeader)
++        return info;
++
++    const uint32_t loadCfgRva = detail::ReadLe32(opt + loadCfgDirOff);
++    const uint32_t loadCfgDirSize = detail::ReadLe32(opt + loadCfgDirOff + 4u);
++    if (loadCfgRva == 0u || loadCfgRva > effectiveLimit - 4u)
++        return info;
++    if (!isReadable(imageBase + loadCfgRva, 4u))
++        return info;
++
++    const uint32_t cfgStructSize = detail::ReadLe32(imageBase + loadCfgRva);
++    const uint32_t effectiveCfgSize = (loadCfgDirSize > 0u) ? std::min(loadCfgDirSize, cfgStructSize) : cfgStructSize;
++    if (effectiveCfgSize < kLoadConfigChpePtrOffset64 + 8u)
++        return info;
++    if (loadCfgRva > effectiveLimit - (kLoadConfigChpePtrOffset64 + 8u))
++        return info;
++    if (!isReadable(imageBase + loadCfgRva + kLoadConfigChpePtrOffset64, 8u))
++        return info;
++
++    const uint64_t chpeVa = detail::ReadLe64(imageBase + loadCfgRva + kLoadConfigChpePtrOffset64);
++    if (chpeVa == 0u)
++        return info;
++
++    // Resolve CHPEMetadataPointer VA to an RVA (supports both relocated runtime images and
++    // unrelocated/preferred-ImageBase PE buffers).
++    uint32_t chpeRva = 0u;
++    bool chpeResolved = false;
++    if (runtimeBaseAddr != 0u && chpeVa >= runtimeBaseAddr && (chpeVa - runtimeBaseAddr) < effectiveLimit)
++    {
++        chpeRva = static_cast<uint32_t>(chpeVa - runtimeBaseAddr);
++        chpeResolved = true;
++    }
++    else if (chpeVa >= optImageBase && (chpeVa - optImageBase) < effectiveLimit)
++    {
++        chpeRva = static_cast<uint32_t>(chpeVa - optImageBase);
++        chpeResolved = true;
++    }
++
++    if (!chpeResolved || chpeRva > effectiveLimit - 12u)
++        return info;
++    if (!isReadable(imageBase + chpeRva, 12u))
++        return info;
++
++    // IMAGE_ARM64EC_METADATA layout:
++    //   +0: ULONG Version
++    //   +4: ULONG CodeMap (RVA)
++    //   +8: ULONG CodeMapCount
++    const uint32_t codeMapRva = detail::ReadLe32(imageBase + chpeRva + 4u);
++    const uint32_t codeMapCount = detail::ReadLe32(imageBase + chpeRva + 8u);
++    if (codeMapRva == 0u || codeMapCount == 0u || codeMapCount > 131072u)
++        return info;
++
++    const uint64_t codeMapBytes = static_cast<uint64_t>(codeMapCount) * 8u;
++    if (static_cast<uint64_t>(codeMapRva) + codeMapBytes > effectiveLimit)
++        return info;
++    if (!isReadable(imageBase + codeMapRva, static_cast<size_t>(codeMapBytes)))
++        return info;
++
++    for (uint32_t i = 0; i < codeMapCount; ++i)
++    {
++        const uint8_t* entry = imageBase + codeMapRva + static_cast<size_t>(i) * 8u;
++        const uint32_t startOffsetAndType = detail::ReadLe32(entry);
++        const uint32_t length = detail::ReadLe32(entry + 4u);
++        const uint32_t type = startOffsetAndType & 0x3u;
++        const uint32_t rvaStart = startOffsetAndType & ~0x3u;
++        if (length == 0u || type != kCodeMapTypeAmd64)
++            continue;
++        const uint32_t rvaEnd = (rvaStart <= UINT32_MAX - length) ? (rvaStart + length) : UINT32_MAX;
++        info.amd64Ranges.push_back(CodeRange { rvaStart, rvaEnd, type });
++    }
++
++    std::sort(info.amd64Ranges.begin(), info.amd64Ranges.end(),
++              [](const CodeRange& a, const CodeRange& b) { return a.rvaStart < b.rvaStart; });
++
++    return info;
++}
++
++inline ModuleCodeMapInfo ParsePeImageCodeMap(const uint8_t* imageBase, size_t maxBytes, uint64_t runtimeBaseAddr = 0)
++{
++    return ParsePeImageCodeMapChecked(imageBase, maxBytes, runtimeBaseAddr,
++                                      [](const uint8_t*, size_t) { return true; });
++}
++
++// Returns true if the given RVA within `info` contains native ARM64 / ARM64EC code
++// (i.e. NOT safe for x86_64 inline Detours patching).
++inline bool IsRvaArm64NativeCode(const ModuleCodeMapInfo& info, uint32_t rva)
++{
++    if (!info.isArm64Module)
++        return false;
++
++    // Binary search sorted AMD64 (type == 2) ranges.
++    auto it = std::upper_bound(info.amd64Ranges.begin(), info.amd64Ranges.end(), rva,
++                               [](uint32_t value, const CodeRange& r) { return value < r.rvaStart; });
++    if (it != info.amd64Ranges.begin())
++    {
++        --it;
++        if (rva >= it->rvaStart && rva < it->rvaEnd)
++            return false; // x86_64 code / Fast-Forward Sequence inside ARM64EC module
++    }
++
++    return true;
++}
++
++#ifdef _WIN32
++
++namespace runtime
++{
++
++struct PatchedVTableEntry
++{
++    void** slotAddr = nullptr;
++    void* original = nullptr;
++    void* detour = nullptr;
++};
++
++struct State
++{
++    std::shared_mutex moduleCacheMutex;
++    std::unordered_map<uintptr_t, std::shared_ptr<const ModuleCodeMapInfo>> moduleCache;
++
++    std::mutex guardMutex;
++    std::unordered_set<uintptr_t> loggedSkippedTargets;
++    std::vector<std::pair<void*, void*>> skippedDetours;
++    std::vector<PatchedVTableEntry> patchedVTables;
++};
++
++inline State& GetState()
++{
++    static State s {};
++    return s;
++}
++
++inline bool IsReadableMemory(const void* ptr, size_t size)
++{
++    if (ptr == nullptr || size == 0u)
++        return false;
++
++    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
++    if (start > UINTPTR_MAX - size)
++        return false;
++
++    uintptr_t cur = start;
++    const uintptr_t end = start + size;
++    while (cur < end)
++    {
++        MEMORY_BASIC_INFORMATION mbi {};
++        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0)
++            return false;
++        if (mbi.State != MEM_COMMIT)
++            return false;
++        const DWORD prot = mbi.Protect;
++        if ((prot & (PAGE_NOACCESS | PAGE_GUARD)) != 0u)
++            return false;
++        const DWORD baseProt = prot & 0xFFu;
++        if (baseProt != PAGE_READONLY && baseProt != PAGE_READWRITE && baseProt != PAGE_WRITECOPY &&
++            baseProt != PAGE_EXECUTE_READ && baseProt != PAGE_EXECUTE_READWRITE && baseProt != PAGE_EXECUTE_WRITECOPY)
++        {
++            return false;
++        }
++        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
++        if (regionEnd <= cur)
++            return false;
++        cur = regionEnd;
++    }
++
++    return true;
++}
++
++inline const void* GetContainingImageBase(const void* addr)
++{
++    if (addr == nullptr)
++        return nullptr;
++
++    HMODULE hMod = nullptr;
++    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                           reinterpret_cast<LPCSTR>(addr), &hMod) &&
++        hMod != nullptr)
++    {
++        return reinterpret_cast<const void*>(hMod);
++    }
++
++    MEMORY_BASIC_INFORMATION mbi {};
++    if (VirtualQuery(addr, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT && mbi.Type == MEM_IMAGE &&
++        mbi.AllocationBase != nullptr)
++    {
++        return mbi.AllocationBase;
++    }
++
++    return nullptr;
++}
++
++inline std::shared_ptr<const ModuleCodeMapInfo> GetModuleCodeMapInfo(const void* moduleBase)
++{
++    if (moduleBase == nullptr)
++        return nullptr;
++
++    const uintptr_t key = reinterpret_cast<uintptr_t>(moduleBase);
++    auto& st = GetState();
++
++    {
++        std::shared_lock<std::shared_mutex> lock(st.moduleCacheMutex);
++        if (auto it = st.moduleCache.find(key); it != st.moduleCache.end())
++            return it->second;
++    }
++
++    auto parsed = std::make_shared<ModuleCodeMapInfo>(ParsePeImageCodeMapChecked(
++        reinterpret_cast<const uint8_t*>(moduleBase), 0u, static_cast<uint64_t>(key),
++        [](const uint8_t* p, size_t n) { return IsReadableMemory(p, n); }));
++
++    {
++        std::unique_lock<std::shared_mutex> lock(st.moduleCacheMutex);
++        auto [it, inserted] = st.moduleCache.emplace(key, parsed);
++        return it->second;
++    }
++}
++
++} // namespace runtime
++
++// Returns true if `addr` lies inside a PE image with Machine == ARM64 (0xAA64) or ARM64EC (0xA641).
++inline bool IsAddressInArm64Module(const void* addr)
++{
++    const void* base = runtime::GetContainingImageBase(addr);
++    if (base == nullptr)
++        return false;
++
++    auto info = runtime::GetModuleCodeMapInfo(base);
++    return info != nullptr && info->isArm64Module;
++}
++
++// Returns true if `addr` points to native ARM64 / ARM64EC instructions (unsafe for x86_64 Detours).
++// Returns false for x86_64 (0x8664) modules, dynamic x86_64 code, and AMD64 (type == 2) CodeMap
++// ranges (such as x86_64 Fast-Forward Sequences) inside ARM64EC modules.
++inline bool IsArm64NativeCode(const void* addr)
++{
++    if (addr == nullptr)
++        return false;
++
++    const void* base = runtime::GetContainingImageBase(addr);
++    if (base == nullptr)
++        return false;
++
++    auto info = runtime::GetModuleCodeMapInfo(base);
++    if (info == nullptr || !info->isArm64Module)
++        return false;
++
++    const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(base);
++    const uintptr_t targetAddr = reinterpret_cast<uintptr_t>(addr);
++    if (targetAddr < baseAddr)
++        return true;
++
++    const uintptr_t offset = targetAddr - baseAddr;
++    if (info->sizeOfImage != 0u && offset >= info->sizeOfImage)
++        return true;
++
++    return IsRvaArm64NativeCode(*info, static_cast<uint32_t>(offset));
++}
++
++// Checks both `addr` and any immediate unconditional x86_64 jump chain (E9 / EB / FF 25 / 48 FF 25)
++// that x86_64 Detours' detour_skip_jmp would follow before writing a trampoline.
++inline bool IsArm64DetourTargetUnsafe(const void* addr)
++{
++    const void* cur = addr;
++    for (int hop = 0; hop < 4 && cur != nullptr; ++hop)
++    {
++        if (IsArm64NativeCode(cur))
++            return true;
++
++        const auto* p = reinterpret_cast<const uint8_t*>(cur);
++        if (!runtime::IsReadableMemory(p, 8u))
++            return false;
++
++        if (p[0] == 0xE9u) // jmp rel32
++        {
++            const int32_t rel = detail::ReadLeI32(p + 1);
++            cur = p + 5 + rel;
++            continue;
++        }
++        if (p[0] == 0xEBu) // jmp rel8
++        {
++            const int8_t rel = static_cast<int8_t>(p[1]);
++            cur = p + 2 + rel;
++            continue;
++        }
++        if (p[0] == 0xFFu && p[1] == 0x25u) // jmp qword ptr [rip + rel32]
++        {
++            const int32_t rel = detail::ReadLeI32(p + 2);
++            const auto* slot = reinterpret_cast<const uint8_t*>(p + 6 + rel);
++            if (!runtime::IsReadableMemory(slot, sizeof(void*)))
++                return false;
++            void* next = nullptr;
++            std::memcpy(&next, slot, sizeof(next));
++            cur = next;
++            continue;
++        }
++        if (p[0] == 0x48u && p[1] == 0xFFu && p[2] == 0x25u) // rex.w jmp qword ptr [rip + rel32]
++        {
++            const int32_t rel = detail::ReadLeI32(p + 3);
++            const auto* slot = reinterpret_cast<const uint8_t*>(p + 7 + rel);
++            if (!runtime::IsReadableMemory(slot, sizeof(void*)))
++                return false;
++            void* next = nullptr;
++            std::memcpy(&next, slot, sizeof(next));
++            cur = next;
++            continue;
++        }
++
++        break;
++    }
++
++    return cur != nullptr && IsArm64NativeCode(cur);
++}
++
++// Safely patch a COM vtable slot in place so x86_64 callers invoke `pDetour` directly while
++// `*ppOriginal` preserves the unmodified ARM64EC entry thunk.
++inline bool PatchVTableSlot(void** pVTable, size_t slot, void** ppOriginal, void* pDetour)
++{
++    if (pVTable == nullptr || ppOriginal == nullptr || pDetour == nullptr)
++        return false;
++
++    void** slotAddr = &pVTable[slot];
++    if (!runtime::IsReadableMemory(slotAddr, sizeof(void*)))
++        return false;
++
++    void* current = *slotAddr;
++    if (current == nullptr)
++        return false;
++
++    if (current == pDetour)
++        return *ppOriginal != nullptr;
++
++    const bool savedHere = (*ppOriginal == nullptr);
++    if (savedHere)
++        *ppOriginal = current;
++
++    if (current != *ppOriginal)
++        return false;
++
++    DWORD oldProt = 0;
++    if (!VirtualProtect(slotAddr, sizeof(void*), PAGE_READWRITE, &oldProt))
++    {
++        if (savedHere)
++            *ppOriginal = nullptr;
++        return false;
++    }
++
++    void* prev = InterlockedCompareExchangePointer(slotAddr, pDetour, *ppOriginal);
++
++    DWORD dummyProt = 0;
++    VirtualProtect(slotAddr, sizeof(void*), oldProt, &dummyProt);
++
++    if (prev == *ppOriginal)
++    {
++        auto& st = runtime::GetState();
++        std::lock_guard<std::mutex> lock(st.guardMutex);
++        st.patchedVTables.push_back(runtime::PatchedVTableEntry { slotAddr, *ppOriginal, pDetour });
++        return true;
++    }
++
++    if (prev == pDetour)
++        return true;
++
++    if (savedHere)
++        *ppOriginal = nullptr;
++    return false;
++}
++
++inline bool UnpatchVTableSlotIfRegistered(void* original, void* detour)
++{
++    if (original == nullptr || detour == nullptr)
++        return false;
++
++    void** slotAddr = nullptr;
++    {
++        auto& st = runtime::GetState();
++        std::lock_guard<std::mutex> lock(st.guardMutex);
++        for (auto it = st.patchedVTables.begin(); it != st.patchedVTables.end(); ++it)
++        {
++            if (it->original == original && it->detour == detour)
++            {
++                slotAddr = it->slotAddr;
++                st.patchedVTables.erase(it);
++                break;
++            }
++        }
++    }
++
++    if (slotAddr == nullptr)
++        return false;
++
++    if (!runtime::IsReadableMemory(slotAddr, sizeof(void*)))
++        return true;
++
++    DWORD oldProt = 0;
++    if (VirtualProtect(slotAddr, sizeof(void*), PAGE_READWRITE, &oldProt))
++    {
++        InterlockedCompareExchangePointer(slotAddr, original, detour);
++        DWORD dummyProt = 0;
++        VirtualProtect(slotAddr, sizeof(void*), oldProt, &dummyProt);
++    }
++
++    return true;
++}
++
++inline bool ShouldUseVTablePatch(void** pVTable, size_t slot)
++{
++    if (pVTable == nullptr)
++        return false;
++    if (!runtime::IsReadableMemory(&pVTable[slot], sizeof(void*)))
++        return false;
++
++    void* target = pVTable[slot];
++    if (target == nullptr)
++        return false;
++
++    return IsArm64DetourTargetUnsafe(target) || IsAddressInArm64Module(pVTable);
++}
++
++#ifdef _DETOURS_H_
++
++inline LONG SafeDetourAttach(PVOID* ppPointer, PVOID pDetour)
++{
++    if (ppPointer != nullptr && *ppPointer != nullptr && IsArm64DetourTargetUnsafe(*ppPointer))
++    {
++        const uintptr_t targetAddr = reinterpret_cast<uintptr_t>(*ppPointer);
++        bool firstLog = false;
++        {
++            auto& st = runtime::GetState();
++            std::lock_guard<std::mutex> lock(st.guardMutex);
++            st.skippedDetours.emplace_back(*ppPointer, pDetour);
++            firstLog = st.loggedSkippedTargets.insert(targetAddr).second;
++        }
++        if (firstLog)
++        {
++#ifdef LOG_WARN
++            LOG_WARN("ARM64EC guard: skipped unsafe x64 DetourAttach on ARM64 target {:X}", targetAddr);
++#endif
++        }
++        return NO_ERROR;
++    }
++
++    return ::DetourAttach(ppPointer, pDetour);
++}
++
++inline LONG SafeDetourDetach(PVOID* ppPointer, PVOID pDetour)
++{
++    if (ppPointer != nullptr && *ppPointer != nullptr)
++    {
++        if (UnpatchVTableSlotIfRegistered(*ppPointer, pDetour))
++            return NO_ERROR;
++
++        {
++            auto& st = runtime::GetState();
++            std::lock_guard<std::mutex> lock(st.guardMutex);
++            for (auto it = st.skippedDetours.begin(); it != st.skippedDetours.end(); ++it)
++            {
++                if (it->first == *ppPointer && it->second == pDetour)
++                {
++                    st.skippedDetours.erase(it);
++                    return NO_ERROR;
++                }
++            }
++        }
++
++        if (IsArm64DetourTargetUnsafe(*ppPointer))
++            return NO_ERROR;
++    }
++
++    return ::DetourDetach(ppPointer, pDetour);
++}
++
++// Hybrid COM vtable hook helper:
++// - On ARM64EC targets / vtables: patches `pVTable[slot]` in place (safe on ARM64EC).
++// - On x86_64 targets: preserves upstream Detours inline hooking behavior.
++template <typename T, typename D>
++inline bool HookVTableSlot(void** pVTable, size_t slot, T& original, D detour)
++{
++    if (pVTable == nullptr || !runtime::IsReadableMemory(&pVTable[slot], sizeof(void*)) || pVTable[slot] == nullptr)
++        return false;
++
++    void* detourPtr = reinterpret_cast<void*>(detour);
++    if (ShouldUseVTablePatch(pVTable, slot))
++    {
++        void* origPtr = reinterpret_cast<void*>(original);
++        const bool ok = PatchVTableSlot(pVTable, slot, &origPtr, detourPtr);
++        if (ok)
++            original = reinterpret_cast<T>(origPtr);
++        return ok;
++    }
++
++    if (original == nullptr)
++        original = reinterpret_cast<T>(pVTable[slot]);
++
++    return SafeDetourAttach(reinterpret_cast<PVOID*>(&original), detourPtr) == NO_ERROR;
++}
++
++#endif // _DETOURS_H_
++#endif // _WIN32
++
++} // namespace arm64ec_hook
+diff --git a/OptiScaler/hooks/D3D12_Hooks.cpp b/OptiScaler/hooks/D3D12_Hooks.cpp
+index d39faa6..6de0d5f 100644
+--- a/OptiScaler/hooks/D3D12_Hooks.cpp
++++ b/OptiScaler/hooks/D3D12_Hooks.cpp
+@@ -1,5 +1,6 @@
+ #include "pch.h"
+ #include "D3D12_Hooks.h"
++#include <fsr4/FSR4AneBackend.h>
+ #include "Sampler_Overrides.h"
+ 
+ #include <Util.h>
+@@ -97,6 +98,7 @@ using PFN_Close = rewrite_signature<decltype(&ID3D12GraphicsCommandList::Close)>
+ // Common
+ using PFN_SetDescriptorHeaps = rewrite_signature<decltype(&ID3D12GraphicsCommandList::SetDescriptorHeaps)>::type;
+ using PFN_SetPipelineState = rewrite_signature<decltype(&ID3D12GraphicsCommandList::SetPipelineState)>::type;
++using PFN_Dispatch = rewrite_signature<decltype(&ID3D12GraphicsCommandList::Dispatch)>::type;
+ 
+ // ComputeRoot
+ using PFN_SetComputeRootSignature =
+@@ -135,6 +137,7 @@ namespace CmdListVTable
+ {
+ constexpr int Close = 9;
+ constexpr int Reset = 10;
++constexpr int Dispatch = 14;
+ constexpr int SetPipelineState = 25;
+ constexpr int SetDescriptorHeaps = 28;
+ constexpr int SetComputeRootSignature = 29;
+@@ -278,6 +281,7 @@ static RootRestoreHook<PFN_SetGraphicsRootUnorderedAccessView> s_SetGraphicsRoot
+ 
+ static std::mutex s_lateHookMutex;
+ static bool s_lateHooksInstalled = false;
++static PVOID* s_earlyCmdListVTable = nullptr;
+ 
+ // Raised while a late hook calls down the chain and while restoring
+ static thread_local int t_suppressRecording = 0;
+@@ -615,9 +619,23 @@ static HRESULT hkClose(ID3D12GraphicsCommandList* commandList)
+     return result;
+ }
+ 
++static RootRestoreHook<PFN_Dispatch> s_Dispatch {};
++
++VALIDATE_HOOK(hkDispatch, PFN_Dispatch)
++static void hkDispatch(ID3D12GraphicsCommandList* commandList, UINT ThreadGroupCountX, UINT ThreadGroupCountY,
++                       UINT ThreadGroupCountZ)
++{
++    if (t_suppressRecording == 0 &&
++        FSR4AneBackend::OnDispatch(commandList, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ))
++        return;
++    s_Dispatch.o_earlyHook(commandList, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
++}
++
+ VALIDATE_HOOK(hkSetPipelineState, PFN_SetPipelineState)
+ static void hkSetPipelineState(ID3D12GraphicsCommandList* commandList, ID3D12PipelineState* pPipelineState)
+ {
++    if (t_suppressRecording == 0)
++        FSR4AneBackend::OnSetPipelineState(commandList, pPipelineState);
+     RecordPipelineState(commandList, pPipelineState);
+     s_SetPipelineState.o_earlyHook(commandList, pPipelineState);
+ }
+@@ -626,6 +644,8 @@ VALIDATE_HOOK(hkSetDescriptorHeaps, PFN_SetDescriptorHeaps)
+ static void hkSetDescriptorHeaps(ID3D12GraphicsCommandList* commandList, UINT NumDescriptorHeaps,
+                                  ID3D12DescriptorHeap* const* ppDescriptorHeaps)
+ {
++    if (t_suppressRecording == 0)
++        FSR4AneBackend::OnSetDescriptorHeaps(commandList, NumDescriptorHeaps, ppDescriptorHeaps);
+     RecordDescriptorHeaps(commandList, NumDescriptorHeaps, ppDescriptorHeaps);
+     s_SetDescriptorHeaps.o_earlyHook(commandList, NumDescriptorHeaps, ppDescriptorHeaps);
+ }
+@@ -633,6 +653,8 @@ static void hkSetDescriptorHeaps(ID3D12GraphicsCommandList* commandList, UINT Nu
+ VALIDATE_HOOK(hkSetComputeRootSignature, PFN_SetComputeRootSignature)
+ static void hkSetComputeRootSignature(ID3D12GraphicsCommandList* commandList, ID3D12RootSignature* pRootSignature)
+ {
++    if (t_suppressRecording == 0)
++        FSR4AneBackend::OnSetComputeRootSignature(commandList, pRootSignature);
+     RecordRootSignature<Pipeline::Compute>(commandList, pRootSignature);
+     s_SetComputeRootSignature.o_earlyHook(commandList, pRootSignature);
+ }
+@@ -641,6 +663,8 @@ VALIDATE_HOOK(hkSetComputeRootDescriptorTable, PFN_SetComputeRootDescriptorTable
+ static void hkSetComputeRootDescriptorTable(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
+                                             D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor)
+ {
++    if (t_suppressRecording == 0)
++        FSR4AneBackend::OnSetComputeRootDescriptorTable(commandList, RootParameterIndex, BaseDescriptor);
+     RecordRootTable<Pipeline::Compute>(commandList, RootParameterIndex, BaseDescriptor);
+     s_SetComputeRootDescriptorTable.o_earlyHook(commandList, RootParameterIndex, BaseDescriptor);
+ }
+@@ -649,6 +673,9 @@ VALIDATE_HOOK(hkSetComputeRoot32BitConstants, PFN_SetComputeRoot32BitConstants)
+ static void hkSetComputeRoot32BitConstants(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
+                                            UINT Num32BitValuesToSet, const void* pSrcData, UINT DestOffsetIn32BitValues)
+ {
++    if (t_suppressRecording == 0)
++        FSR4AneBackend::OnSetComputeRoot32BitConstants(commandList, RootParameterIndex, Num32BitValuesToSet, pSrcData,
++                                                       DestOffsetIn32BitValues);
+     RecordRootConstants<Pipeline::Compute>(commandList, RootParameterIndex, Num32BitValuesToSet, pSrcData,
+                                            DestOffsetIn32BitValues);
+     s_SetComputeRoot32BitConstants.o_earlyHook(commandList, RootParameterIndex, Num32BitValuesToSet, pSrcData,
+@@ -659,6 +686,9 @@ VALIDATE_HOOK(hkSetComputeRoot32BitConstant, PFN_SetComputeRoot32BitConstant)
+ static void hkSetComputeRoot32BitConstant(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex, UINT SrcData,
+                                           UINT DestOffsetIn32BitValues)
+ {
++    if (t_suppressRecording == 0)
++        FSR4AneBackend::OnSetComputeRoot32BitConstant(commandList, RootParameterIndex, SrcData,
++                                                      DestOffsetIn32BitValues);
+     RecordRootConstant<Pipeline::Compute>(commandList, RootParameterIndex, SrcData, DestOffsetIn32BitValues);
+     s_SetComputeRoot32BitConstant.o_earlyHook(commandList, RootParameterIndex, SrcData, DestOffsetIn32BitValues);
+ }
+@@ -667,6 +697,8 @@ VALIDATE_HOOK(hkSetComputeRootConstantBufferView, PFN_SetComputeRootConstantBuff
+ static void hkSetComputeRootConstantBufferView(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
+                                                D3D12_GPU_VIRTUAL_ADDRESS BufferLocation)
+ {
++    if (t_suppressRecording == 0)
++        FSR4AneBackend::OnSetComputeRootConstantBufferView(commandList, RootParameterIndex, BufferLocation);
+     RecordRootView<Pipeline::Compute>(RootEntryType::CBV, commandList, RootParameterIndex, BufferLocation);
+     s_SetComputeRootConstantBufferView.o_earlyHook(commandList, RootParameterIndex, BufferLocation);
+ }
+@@ -675,6 +707,8 @@ VALIDATE_HOOK(hkSetComputeRootShaderResourceView, PFN_SetComputeRootShaderResour
+ static void hkSetComputeRootShaderResourceView(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
+                                                D3D12_GPU_VIRTUAL_ADDRESS BufferLocation)
+ {
++    if (t_suppressRecording == 0)
++        FSR4AneBackend::OnSetComputeRootShaderResourceView(commandList, RootParameterIndex, BufferLocation);
+     RecordRootView<Pipeline::Compute>(RootEntryType::SRV, commandList, RootParameterIndex, BufferLocation);
+     s_SetComputeRootShaderResourceView.o_earlyHook(commandList, RootParameterIndex, BufferLocation);
+ }
+@@ -683,6 +717,8 @@ VALIDATE_HOOK(hkSetComputeRootUnorderedAccessView, PFN_SetComputeRootUnorderedAc
+ static void hkSetComputeRootUnorderedAccessView(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
+                                                 D3D12_GPU_VIRTUAL_ADDRESS BufferLocation)
+ {
++    if (t_suppressRecording == 0)
++        FSR4AneBackend::OnSetComputeRootUnorderedAccessView(commandList, RootParameterIndex, BufferLocation);
+     RecordRootView<Pipeline::Compute>(RootEntryType::UAV, commandList, RootParameterIndex, BufferLocation);
+     s_SetComputeRootUnorderedAccessView.o_earlyHook(commandList, RootParameterIndex, BufferLocation);
+ }
+@@ -777,9 +813,20 @@ static HRESULT hkCloseLate(ID3D12GraphicsCommandList* commandList)
+     return result;
+ }
+ 
++VALIDATE_HOOK(hkDispatchLate, PFN_Dispatch)
++static void hkDispatchLate(ID3D12GraphicsCommandList* commandList, UINT ThreadGroupCountX, UINT ThreadGroupCountY,
++                           UINT ThreadGroupCountZ)
++{
++    if (FSR4AneBackend::OnDispatch(commandList, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ))
++        return;
++    SuppressRecordingScope suppress;
++    s_Dispatch.o_lateHook(commandList, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
++}
++
+ VALIDATE_HOOK(hkSetPipelineStateLate, PFN_SetPipelineState)
+ static void hkSetPipelineStateLate(ID3D12GraphicsCommandList* commandList, ID3D12PipelineState* pPipelineState)
+ {
++    FSR4AneBackend::OnSetPipelineState(commandList, pPipelineState);
+     RecordPipelineState(commandList, pPipelineState);
+     SuppressRecordingScope suppress;
+     s_SetPipelineState.o_lateHook(commandList, pPipelineState);
+@@ -789,6 +836,7 @@ VALIDATE_HOOK(hkSetDescriptorHeapsLate, PFN_SetDescriptorHeaps)
+ static void hkSetDescriptorHeapsLate(ID3D12GraphicsCommandList* commandList, UINT NumDescriptorHeaps,
+                                      ID3D12DescriptorHeap* const* ppDescriptorHeaps)
+ {
++    FSR4AneBackend::OnSetDescriptorHeaps(commandList, NumDescriptorHeaps, ppDescriptorHeaps);
+     RecordDescriptorHeaps(commandList, NumDescriptorHeaps, ppDescriptorHeaps);
+     SuppressRecordingScope suppress;
+     s_SetDescriptorHeaps.o_lateHook(commandList, NumDescriptorHeaps, ppDescriptorHeaps);
+@@ -797,6 +845,7 @@ static void hkSetDescriptorHeapsLate(ID3D12GraphicsCommandList* commandList, UIN
+ VALIDATE_HOOK(hkSetComputeRootSignatureLate, PFN_SetComputeRootSignature)
+ static void hkSetComputeRootSignatureLate(ID3D12GraphicsCommandList* commandList, ID3D12RootSignature* pRootSignature)
+ {
++    FSR4AneBackend::OnSetComputeRootSignature(commandList, pRootSignature);
+     RecordRootSignature<Pipeline::Compute>(commandList, pRootSignature);
+     SuppressRecordingScope suppress;
+     s_SetComputeRootSignature.o_lateHook(commandList, pRootSignature);
+@@ -806,6 +855,7 @@ VALIDATE_HOOK(hkSetComputeRootDescriptorTableLate, PFN_SetComputeRootDescriptorT
+ static void hkSetComputeRootDescriptorTableLate(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
+                                                 D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor)
+ {
++    FSR4AneBackend::OnSetComputeRootDescriptorTable(commandList, RootParameterIndex, BaseDescriptor);
+     RecordRootTable<Pipeline::Compute>(commandList, RootParameterIndex, BaseDescriptor);
+     SuppressRecordingScope suppress;
+     s_SetComputeRootDescriptorTable.o_lateHook(commandList, RootParameterIndex, BaseDescriptor);
+@@ -816,6 +866,8 @@ static void hkSetComputeRoot32BitConstantsLate(ID3D12GraphicsCommandList* comman
+                                                UINT Num32BitValuesToSet, const void* pSrcData,
+                                                UINT DestOffsetIn32BitValues)
+ {
++    FSR4AneBackend::OnSetComputeRoot32BitConstants(commandList, RootParameterIndex, Num32BitValuesToSet, pSrcData,
++                                                   DestOffsetIn32BitValues);
+     RecordRootConstants<Pipeline::Compute>(commandList, RootParameterIndex, Num32BitValuesToSet, pSrcData,
+                                            DestOffsetIn32BitValues);
+     SuppressRecordingScope suppress;
+@@ -827,6 +879,7 @@ VALIDATE_HOOK(hkSetComputeRoot32BitConstantLate, PFN_SetComputeRoot32BitConstant
+ static void hkSetComputeRoot32BitConstantLate(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
+                                               UINT SrcData, UINT DestOffsetIn32BitValues)
+ {
++    FSR4AneBackend::OnSetComputeRoot32BitConstant(commandList, RootParameterIndex, SrcData, DestOffsetIn32BitValues);
+     RecordRootConstant<Pipeline::Compute>(commandList, RootParameterIndex, SrcData, DestOffsetIn32BitValues);
+     SuppressRecordingScope suppress;
+     s_SetComputeRoot32BitConstant.o_lateHook(commandList, RootParameterIndex, SrcData, DestOffsetIn32BitValues);
+@@ -836,6 +889,7 @@ VALIDATE_HOOK(hkSetComputeRootConstantBufferViewLate, PFN_SetComputeRootConstant
+ static void hkSetComputeRootConstantBufferViewLate(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
+                                                    D3D12_GPU_VIRTUAL_ADDRESS BufferLocation)
+ {
++    FSR4AneBackend::OnSetComputeRootConstantBufferView(commandList, RootParameterIndex, BufferLocation);
+     RecordRootView<Pipeline::Compute>(RootEntryType::CBV, commandList, RootParameterIndex, BufferLocation);
+     SuppressRecordingScope suppress;
+     s_SetComputeRootConstantBufferView.o_lateHook(commandList, RootParameterIndex, BufferLocation);
+@@ -845,6 +899,7 @@ VALIDATE_HOOK(hkSetComputeRootShaderResourceViewLate, PFN_SetComputeRootShaderRe
+ static void hkSetComputeRootShaderResourceViewLate(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
+                                                    D3D12_GPU_VIRTUAL_ADDRESS BufferLocation)
+ {
++    FSR4AneBackend::OnSetComputeRootShaderResourceView(commandList, RootParameterIndex, BufferLocation);
+     RecordRootView<Pipeline::Compute>(RootEntryType::SRV, commandList, RootParameterIndex, BufferLocation);
+     SuppressRecordingScope suppress;
+     s_SetComputeRootShaderResourceView.o_lateHook(commandList, RootParameterIndex, BufferLocation);
+@@ -854,6 +909,7 @@ VALIDATE_HOOK(hkSetComputeRootUnorderedAccessViewLate, PFN_SetComputeRootUnorder
+ static void hkSetComputeRootUnorderedAccessViewLate(ID3D12GraphicsCommandList* commandList, UINT RootParameterIndex,
+                                                     D3D12_GPU_VIRTUAL_ADDRESS BufferLocation)
+ {
++    FSR4AneBackend::OnSetComputeRootUnorderedAccessView(commandList, RootParameterIndex, BufferLocation);
+     RecordRootView<Pipeline::Compute>(RootEntryType::UAV, commandList, RootParameterIndex, BufferLocation);
+     SuppressRecordingScope suppress;
+     s_SetComputeRootUnorderedAccessView.o_lateHook(commandList, RootParameterIndex, BufferLocation);
+@@ -930,6 +986,7 @@ template <typename F> static void ForEachCmdListHook(F&& f)
+ {
+     f(s_Reset);
+     f(s_Close);
++    f(s_Dispatch);
+     f(s_SetPipelineState);
+     f(s_SetDescriptorHeaps);
+     f(s_SetComputeRootSignature);
+@@ -959,6 +1016,7 @@ static void LoadCmdListHooks(PVOID* vtable, bool late)
+     using namespace CmdListVTable;
+     load(s_Reset, Reset);
+     load(s_Close, Close);
++    load(s_Dispatch, CmdListVTable::Dispatch);
+     load(s_SetPipelineState, SetPipelineState);
+     load(s_SetDescriptorHeaps, SetDescriptorHeaps);
+     load(s_SetComputeRootSignature, SetComputeRootSignature);
+@@ -977,9 +1035,24 @@ static void LoadCmdListHooks(PVOID* vtable, bool late)
+     load(s_SetGraphicsRootUnorderedAccessView, SetGraphicsRootUnorderedAccessView);
+ }
+ 
+-template <typename T, typename D> static void AttachIf(bool condition, T& target, D detour)
++template <typename T, typename D>
++static void AttachCmdListSlot(bool condition, PVOID* vtable, int slot, T& target, D detour)
+ {
+-    if (condition && target != nullptr)
++    if (!condition || vtable == nullptr || vtable[slot] == nullptr)
++        return;
++
++    if (arm64ec_hook::ShouldUseVTablePatch(vtable, static_cast<size_t>(slot)))
++    {
++        void* origPtr = nullptr;
++        if (arm64ec_hook::PatchVTableSlot(vtable, static_cast<size_t>(slot), &origPtr,
++                                          reinterpret_cast<void*>(detour)))
++        {
++            target = reinterpret_cast<T>(origPtr);
++        }
++        return;
++    }
++
++    if (target != nullptr)
+         DetourAttach(reinterpret_cast<PVOID*>(&target), reinterpret_cast<PVOID>(detour));
+ }
+ 
+@@ -1014,9 +1087,23 @@ void D3D12Hooks::HookToCommandListLate(ID3D12GraphicsCommandList* commandList)
+     if (s_lateHooksInstalled)
+         return;
+ 
++    PVOID* vtable = *(PVOID**) commandList;
++    if (vtable == nullptr)
++        return;
++
+     s_lateHooksInstalled = true;
+ 
+-    LoadCmdListHooks(*(PVOID**) commandList, true);
++    // On ARM64EC vtable-patched command lists, if this command list uses the same vtable
++    // already patched by HookToCommandList (even if ResTrack chained on top), do not re-hook.
++    if ((s_earlyCmdListVTable != nullptr && vtable == s_earlyCmdListVTable &&
++         arm64ec_hook::IsAddressInArm64Module(vtable)) ||
++        vtable[CmdListVTable::Dispatch] == reinterpret_cast<PVOID>(hkDispatch))
++    {
++        LOG_DEBUG("Command list vtable already hooked early, skipping duplicate late hook");
++        return;
++    }
++
++    LoadCmdListHooks(vtable, true);
+ 
+     const auto c = CmdListHookConfig::Get();
+     const bool computeArgs = c.extended && c.restoreCompute;
+@@ -1025,29 +1112,48 @@ void D3D12Hooks::HookToCommandListLate(ID3D12GraphicsCommandList* commandList)
+     DetourTransactionBegin();
+     DetourUpdateThread(GetCurrentThread());
+ 
+-    // Common
+-    AttachIf(c.restoreCompute || c.restoreGraphics, s_Reset.o_lateHook, hkResetLate);
+-    AttachIf(c.restoreCompute || c.restoreGraphics, s_Close.o_lateHook, hkCloseLate);
+-    AttachIf(c.extended, s_SetPipelineState.o_lateHook, hkSetPipelineStateLate);
+-    AttachIf(c.hookDescriptorHeaps, s_SetDescriptorHeaps.o_lateHook, hkSetDescriptorHeapsLate);
+-
+-    // Compute
+-    AttachIf(c.restoreCompute, s_SetComputeRootSignature.o_lateHook, hkSetComputeRootSignatureLate);
+-    AttachIf(computeArgs, s_SetComputeRootDescriptorTable.o_lateHook, hkSetComputeRootDescriptorTableLate);
+-    AttachIf(computeArgs, s_SetComputeRoot32BitConstant.o_lateHook, hkSetComputeRoot32BitConstantLate);
+-    AttachIf(computeArgs, s_SetComputeRoot32BitConstants.o_lateHook, hkSetComputeRoot32BitConstantsLate);
+-    AttachIf(computeArgs, s_SetComputeRootConstantBufferView.o_lateHook, hkSetComputeRootConstantBufferViewLate);
+-    AttachIf(computeArgs, s_SetComputeRootShaderResourceView.o_lateHook, hkSetComputeRootShaderResourceViewLate);
+-    AttachIf(computeArgs, s_SetComputeRootUnorderedAccessView.o_lateHook, hkSetComputeRootUnorderedAccessViewLate);
++    // Common (Dispatch, SetPipelineState, SetDescriptorHeaps always hooked for FSR4-ANE tracking)
++    AttachCmdListSlot(c.restoreCompute || c.restoreGraphics, vtable, CmdListVTable::Reset, s_Reset.o_lateHook,
++                      hkResetLate);
++    AttachCmdListSlot(c.restoreCompute || c.restoreGraphics, vtable, CmdListVTable::Close, s_Close.o_lateHook,
++                      hkCloseLate);
++    AttachCmdListSlot(true, vtable, CmdListVTable::Dispatch, s_Dispatch.o_lateHook, hkDispatchLate);
++    AttachCmdListSlot(true, vtable, CmdListVTable::SetPipelineState, s_SetPipelineState.o_lateHook,
++                      hkSetPipelineStateLate);
++    AttachCmdListSlot(true, vtable, CmdListVTable::SetDescriptorHeaps, s_SetDescriptorHeaps.o_lateHook,
++                      hkSetDescriptorHeapsLate);
++
++    // Compute (always hooked for FSR4-ANE FFX state restore & ScratchBuffer tracking)
++    AttachCmdListSlot(true, vtable, CmdListVTable::SetComputeRootSignature, s_SetComputeRootSignature.o_lateHook,
++                      hkSetComputeRootSignatureLate);
++    AttachCmdListSlot(true, vtable, CmdListVTable::SetComputeRootDescriptorTable,
++                      s_SetComputeRootDescriptorTable.o_lateHook, hkSetComputeRootDescriptorTableLate);
++    AttachCmdListSlot(true, vtable, CmdListVTable::SetComputeRoot32BitConstant,
++                      s_SetComputeRoot32BitConstant.o_lateHook, hkSetComputeRoot32BitConstantLate);
++    AttachCmdListSlot(true, vtable, CmdListVTable::SetComputeRoot32BitConstants,
++                      s_SetComputeRoot32BitConstants.o_lateHook, hkSetComputeRoot32BitConstantsLate);
++    AttachCmdListSlot(true, vtable, CmdListVTable::SetComputeRootConstantBufferView,
++                      s_SetComputeRootConstantBufferView.o_lateHook, hkSetComputeRootConstantBufferViewLate);
++    AttachCmdListSlot(true, vtable, CmdListVTable::SetComputeRootShaderResourceView,
++                      s_SetComputeRootShaderResourceView.o_lateHook, hkSetComputeRootShaderResourceViewLate);
++    AttachCmdListSlot(true, vtable, CmdListVTable::SetComputeRootUnorderedAccessView,
++                      s_SetComputeRootUnorderedAccessView.o_lateHook, hkSetComputeRootUnorderedAccessViewLate);
+ 
+     // Graphics
+-    AttachIf(c.restoreGraphics, s_SetGraphicsRootSignature.o_lateHook, hkSetGraphicsRootSignatureLate);
+-    AttachIf(graphicsArgs, s_SetGraphicsRootDescriptorTable.o_lateHook, hkSetGraphicsRootDescriptorTableLate);
+-    AttachIf(graphicsArgs, s_SetGraphicsRoot32BitConstant.o_lateHook, hkSetGraphicsRoot32BitConstantLate);
+-    AttachIf(graphicsArgs, s_SetGraphicsRoot32BitConstants.o_lateHook, hkSetGraphicsRoot32BitConstantsLate);
+-    AttachIf(graphicsArgs, s_SetGraphicsRootConstantBufferView.o_lateHook, hkSetGraphicsRootConstantBufferViewLate);
+-    AttachIf(graphicsArgs, s_SetGraphicsRootShaderResourceView.o_lateHook, hkSetGraphicsRootShaderResourceViewLate);
+-    AttachIf(graphicsArgs, s_SetGraphicsRootUnorderedAccessView.o_lateHook, hkSetGraphicsRootUnorderedAccessViewLate);
++    AttachCmdListSlot(c.restoreGraphics, vtable, CmdListVTable::SetGraphicsRootSignature,
++                      s_SetGraphicsRootSignature.o_lateHook, hkSetGraphicsRootSignatureLate);
++    AttachCmdListSlot(graphicsArgs, vtable, CmdListVTable::SetGraphicsRootDescriptorTable,
++                      s_SetGraphicsRootDescriptorTable.o_lateHook, hkSetGraphicsRootDescriptorTableLate);
++    AttachCmdListSlot(graphicsArgs, vtable, CmdListVTable::SetGraphicsRoot32BitConstant,
++                      s_SetGraphicsRoot32BitConstant.o_lateHook, hkSetGraphicsRoot32BitConstantLate);
++    AttachCmdListSlot(graphicsArgs, vtable, CmdListVTable::SetGraphicsRoot32BitConstants,
++                      s_SetGraphicsRoot32BitConstants.o_lateHook, hkSetGraphicsRoot32BitConstantsLate);
++    AttachCmdListSlot(graphicsArgs, vtable, CmdListVTable::SetGraphicsRootConstantBufferView,
++                      s_SetGraphicsRootConstantBufferView.o_lateHook, hkSetGraphicsRootConstantBufferViewLate);
++    AttachCmdListSlot(graphicsArgs, vtable, CmdListVTable::SetGraphicsRootShaderResourceView,
++                      s_SetGraphicsRootShaderResourceView.o_lateHook, hkSetGraphicsRootShaderResourceViewLate);
++    AttachCmdListSlot(graphicsArgs, vtable, CmdListVTable::SetGraphicsRootUnorderedAccessView,
++                      s_SetGraphicsRootUnorderedAccessView.o_lateHook, hkSetGraphicsRootUnorderedAccessViewLate);
+ 
+     if (DetourTransactionCommit() == NO_ERROR)
+     {
+@@ -1074,7 +1180,8 @@ static void HookToCommandList(ID3D12Device* InDevice)
+     if (InDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, commandAllocator, nullptr,
+                                     IID_PPV_ARGS(&commandList)) == S_OK)
+     {
+-        LoadCmdListHooks(*(PVOID**) commandList, false);
++        PVOID* vtable = *(PVOID**) commandList;
++        LoadCmdListHooks(vtable, false);
+ 
+         const auto c = CmdListHookConfig::Get();
+         const bool computeArgs = c.extended && c.restoreCompute;
+@@ -1083,34 +1190,54 @@ static void HookToCommandList(ID3D12Device* InDevice)
+         DetourTransactionBegin();
+         DetourUpdateThread(GetCurrentThread());
+ 
+-        // Common
+-        AttachIf(c.restoreCompute || c.restoreGraphics, s_Reset.o_earlyHook, hkReset);
+-        AttachIf(c.restoreCompute || c.restoreGraphics, s_Close.o_earlyHook, hkClose);
+-        AttachIf(c.extended, s_SetPipelineState.o_earlyHook, hkSetPipelineState);
+-        AttachIf(c.hookDescriptorHeaps, s_SetDescriptorHeaps.o_earlyHook, hkSetDescriptorHeaps);
++        // Common (Dispatch, SetPipelineState, SetDescriptorHeaps always hooked for FSR4-ANE tracking)
++        AttachCmdListSlot(c.restoreCompute || c.restoreGraphics, vtable, CmdListVTable::Reset, s_Reset.o_earlyHook,
++                          hkReset);
++        AttachCmdListSlot(c.restoreCompute || c.restoreGraphics, vtable, CmdListVTable::Close, s_Close.o_earlyHook,
++                          hkClose);
++        AttachCmdListSlot(true, vtable, CmdListVTable::Dispatch, s_Dispatch.o_earlyHook, hkDispatch);
++        AttachCmdListSlot(true, vtable, CmdListVTable::SetPipelineState, s_SetPipelineState.o_earlyHook,
++                          hkSetPipelineState);
++        AttachCmdListSlot(true, vtable, CmdListVTable::SetDescriptorHeaps, s_SetDescriptorHeaps.o_earlyHook,
++                          hkSetDescriptorHeaps);
+ 
+         // Signatures are always hooked, ResTrack uses them too
+-        AttachIf(true, s_SetComputeRootSignature.o_earlyHook, hkSetComputeRootSignature);
+-        AttachIf(true, s_SetGraphicsRootSignature.o_earlyHook, hkSetGraphicsRootSignature);
+-
+-        // Compute
+-        AttachIf(computeArgs, s_SetComputeRootDescriptorTable.o_earlyHook, hkSetComputeRootDescriptorTable);
+-        AttachIf(computeArgs, s_SetComputeRoot32BitConstant.o_earlyHook, hkSetComputeRoot32BitConstant);
+-        AttachIf(computeArgs, s_SetComputeRoot32BitConstants.o_earlyHook, hkSetComputeRoot32BitConstants);
+-        AttachIf(computeArgs, s_SetComputeRootConstantBufferView.o_earlyHook, hkSetComputeRootConstantBufferView);
+-        AttachIf(computeArgs, s_SetComputeRootShaderResourceView.o_earlyHook, hkSetComputeRootShaderResourceView);
+-        AttachIf(computeArgs, s_SetComputeRootUnorderedAccessView.o_earlyHook, hkSetComputeRootUnorderedAccessView);
++        AttachCmdListSlot(true, vtable, CmdListVTable::SetComputeRootSignature, s_SetComputeRootSignature.o_earlyHook,
++                          hkSetComputeRootSignature);
++        AttachCmdListSlot(true, vtable, CmdListVTable::SetGraphicsRootSignature, s_SetGraphicsRootSignature.o_earlyHook,
++                          hkSetGraphicsRootSignature);
++
++        // Compute (always hooked for FSR4-ANE FFX state restore & ScratchBuffer tracking)
++        AttachCmdListSlot(true, vtable, CmdListVTable::SetComputeRootDescriptorTable,
++                          s_SetComputeRootDescriptorTable.o_earlyHook, hkSetComputeRootDescriptorTable);
++        AttachCmdListSlot(true, vtable, CmdListVTable::SetComputeRoot32BitConstant,
++                          s_SetComputeRoot32BitConstant.o_earlyHook, hkSetComputeRoot32BitConstant);
++        AttachCmdListSlot(true, vtable, CmdListVTable::SetComputeRoot32BitConstants,
++                          s_SetComputeRoot32BitConstants.o_earlyHook, hkSetComputeRoot32BitConstants);
++        AttachCmdListSlot(true, vtable, CmdListVTable::SetComputeRootConstantBufferView,
++                          s_SetComputeRootConstantBufferView.o_earlyHook, hkSetComputeRootConstantBufferView);
++        AttachCmdListSlot(true, vtable, CmdListVTable::SetComputeRootShaderResourceView,
++                          s_SetComputeRootShaderResourceView.o_earlyHook, hkSetComputeRootShaderResourceView);
++        AttachCmdListSlot(true, vtable, CmdListVTable::SetComputeRootUnorderedAccessView,
++                          s_SetComputeRootUnorderedAccessView.o_earlyHook, hkSetComputeRootUnorderedAccessView);
+ 
+         // Graphics
+-        AttachIf(graphicsArgs, s_SetGraphicsRootDescriptorTable.o_earlyHook, hkSetGraphicsRootDescriptorTable);
+-        AttachIf(graphicsArgs, s_SetGraphicsRoot32BitConstant.o_earlyHook, hkSetGraphicsRoot32BitConstant);
+-        AttachIf(graphicsArgs, s_SetGraphicsRoot32BitConstants.o_earlyHook, hkSetGraphicsRoot32BitConstants);
+-        AttachIf(graphicsArgs, s_SetGraphicsRootConstantBufferView.o_earlyHook, hkSetGraphicsRootConstantBufferView);
+-        AttachIf(graphicsArgs, s_SetGraphicsRootShaderResourceView.o_earlyHook, hkSetGraphicsRootShaderResourceView);
+-        AttachIf(graphicsArgs, s_SetGraphicsRootUnorderedAccessView.o_earlyHook, hkSetGraphicsRootUnorderedAccessView);
++        AttachCmdListSlot(graphicsArgs, vtable, CmdListVTable::SetGraphicsRootDescriptorTable,
++                          s_SetGraphicsRootDescriptorTable.o_earlyHook, hkSetGraphicsRootDescriptorTable);
++        AttachCmdListSlot(graphicsArgs, vtable, CmdListVTable::SetGraphicsRoot32BitConstant,
++                          s_SetGraphicsRoot32BitConstant.o_earlyHook, hkSetGraphicsRoot32BitConstant);
++        AttachCmdListSlot(graphicsArgs, vtable, CmdListVTable::SetGraphicsRoot32BitConstants,
++                          s_SetGraphicsRoot32BitConstants.o_earlyHook, hkSetGraphicsRoot32BitConstants);
++        AttachCmdListSlot(graphicsArgs, vtable, CmdListVTable::SetGraphicsRootConstantBufferView,
++                          s_SetGraphicsRootConstantBufferView.o_earlyHook, hkSetGraphicsRootConstantBufferView);
++        AttachCmdListSlot(graphicsArgs, vtable, CmdListVTable::SetGraphicsRootShaderResourceView,
++                          s_SetGraphicsRootShaderResourceView.o_earlyHook, hkSetGraphicsRootShaderResourceView);
++        AttachCmdListSlot(graphicsArgs, vtable, CmdListVTable::SetGraphicsRootUnorderedAccessView,
++                          s_SetGraphicsRootUnorderedAccessView.o_earlyHook, hkSetGraphicsRootUnorderedAccessView);
+ 
+         if (DetourTransactionCommit() == NO_ERROR)
+         {
++            s_earlyCmdListVTable = vtable;
+             LOG_DEBUG("Hooked command list functions");
+         }
+         else
+@@ -1754,27 +1881,27 @@ static constexpr PFN_Release hkD3D12DeviceReleases[] = { hkD3D12DeviceRelease<0>
+ // Hooks the Release of the device's class once
+ static void HookD3D12DeviceRelease(ID3D12Device* device)
+ {
+-    auto target = (*(PVOID**) device)[2];
++    PVOID* pVTable = *(PVOID**) device;
++    auto target = pVTable[2];
+ 
+     std::scoped_lock lock(_d3d12DeviceReleaseMutex);
+ 
+     for (size_t i = 0; i < std::size(_d3d12DeviceReleaseTargets); i++)
+     {
+-        if (_d3d12DeviceReleaseTargets[i] == target)
++        if (_d3d12DeviceReleaseTargets[i] == target || reinterpret_cast<PVOID>(hkD3D12DeviceReleases[i]) == target)
+             return;
+ 
+         if (_d3d12DeviceReleaseTargets[i] != nullptr)
+             continue;
+ 
+         _d3d12DeviceReleaseTargets[i] = target;
+-        o_D3D12DeviceRelease[i] = (PFN_Release) target;
+ 
+         DetourTransactionBegin();
+         DetourUpdateThread(GetCurrentThread());
+-        DetourAttach(&(PVOID&) o_D3D12DeviceRelease[i], (PVOID) hkD3D12DeviceReleases[i]);
++        const bool hooked = arm64ec_hook::HookVTableSlot(pVTable, 2, o_D3D12DeviceRelease[i], hkD3D12DeviceReleases[i]);
+ 
+         auto detourResult = DetourTransactionCommit();
+-        if (detourResult != NO_ERROR)
++        if (!hooked || detourResult != NO_ERROR)
+         {
+             LOG_ERROR("Failed to detour ID3D12Device::Release, error: {:X}", detourResult);
+             o_D3D12DeviceRelease[i] = nullptr;
+@@ -1796,7 +1923,7 @@ static PFN_Release OriginalD3D12DeviceRelease(IUnknown* device)
+ 
+     for (size_t i = 0; i < std::size(_d3d12DeviceReleaseTargets); i++)
+     {
+-        if (_d3d12DeviceReleaseTargets[i] == target)
++        if (_d3d12DeviceReleaseTargets[i] == target || reinterpret_cast<PVOID>(hkD3D12DeviceReleases[i]) == target)
+             return o_D3D12DeviceRelease[i];
+     }
+ 
+@@ -1877,8 +2004,11 @@ static HRESULT hkCreateCommittedResource(ID3D12Device* device, const D3D12_HEAP_
+         }
+     }
+ 
+-    return o_CreateCommittedResource(device, pHeapProperties, HeapFlags, pDesc, InitialResourceState,
+-                                     pOptimizedClearValue, riidResource, ppvResource);
++    auto result = o_CreateCommittedResource(device, pHeapProperties, HeapFlags, pDesc, InitialResourceState,
++                                            pOptimizedClearValue, riidResource, ppvResource);
++    if (SUCCEEDED(result) && ppvResource != nullptr && *ppvResource != nullptr)
++        FSR4AneBackend::OnCreateCommittedResource(static_cast<ID3D12Resource*>(*ppvResource), pDesc);
++    return result;
+ }
+ 
+ static bool skipPlacedResource = false;
+@@ -2089,9 +2219,21 @@ VALIDATE_HOOK(hkCreateComputePipelineState, PFN_CreateComputePipelineState)
+ static HRESULT hkCreateComputePipelineState(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC* pDesc,
+                                             REFIID riid, void** ppPipelineState)
+ {
++    HRESULT aneResult = S_OK;
++    if (FSR4AneBackend::TryCreateDummyMlPso(device, pDesc, riid, ppPipelineState, o_CreateComputePipelineState,
++                                            aneResult))
++        return aneResult;
++
+     auto result = o_CreateComputePipelineState(device, pDesc, riid, ppPipelineState);
+ 
+-    if (SUCCEEDED(result) || pDesc == nullptr || pDesc->CS.pShaderBytecode == nullptr)
++    if (SUCCEEDED(result))
++    {
++        if (ppPipelineState != nullptr && *ppPipelineState != nullptr)
++            FSR4AneBackend::OnCreateComputePipelineState(static_cast<ID3D12PipelineState*>(*ppPipelineState), pDesc);
++        return result;
++    }
++
++    if (pDesc == nullptr || pDesc->CS.pShaderBytecode == nullptr)
+         return result;
+ 
+     auto bytecode = (const uint8_t*) pDesc->CS.pShaderBytecode;
+@@ -2104,7 +2246,10 @@ static HRESULT hkCreateComputePipelineState(ID3D12Device* device, const D3D12_CO
+ 
+     auto desc = *pDesc;
+     desc.CS = { cs.data(), cs.size() };
+-    return o_CreateComputePipelineState(device, &desc, riid, ppPipelineState);
++    result = o_CreateComputePipelineState(device, &desc, riid, ppPipelineState);
++    if (SUCCEEDED(result) && ppPipelineState != nullptr && *ppPipelineState != nullptr)
++        FSR4AneBackend::OnCreateComputePipelineState(static_cast<ID3D12PipelineState*>(*ppPipelineState), pDesc);
++    return result;
+ }
+ 
+ static thread_local bool inCreateSampler = false;
+@@ -2315,6 +2460,8 @@ static void hkCreateUnorderedAccessView(ID3D12Device* device, ID3D12Resource* pR
+                                         ID3D12Resource* pCounterResource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* pDesc,
+                                         D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor)
+ {
++    FSR4AneBackend::OnCreateUnorderedAccessView(pResource, pDesc);
++
+     if (pDesc == nullptr || !D3D12Hooks::IsForcedHDRBuffer(pResource))
+         return o_CreateUnorderedAccessView(device, pResource, pCounterResource, pDesc, DestDescriptor);
+ 
+@@ -2351,17 +2498,15 @@ static HRESULT hkD3D12GetInterface(REFCLSID rclsid, REFIID riid, void** ppvDebug
+ 
+         PVOID* pVTable = *(PVOID**) deviceFactory;
+ 
+-        o_CreateDevice = (PFN_CreateDevice) pVTable[9];
+-
+-        if (o_CreateDevice != nullptr)
++        if (pVTable[9] != nullptr)
+         {
+             LOG_DEBUG("Detouring ID3D12DeviceFactory::CreateDevice");
+ 
+             DetourTransactionBegin();
+             DetourUpdateThread(GetCurrentThread());
+-            DetourAttach(&(PVOID&) o_CreateDevice, hkCreateDevice);
++            const bool hooked = arm64ec_hook::HookVTableSlot(pVTable, 9, o_CreateDevice, hkCreateDevice);
+             auto detourResult = DetourTransactionCommit();
+-            if (detourResult != NO_ERROR)
++            if (!hooked || detourResult != NO_ERROR)
+             {
+                 LOG_ERROR("Failed to detour ID3D12DeviceFactory::CreateDevice, error: {:X}", detourResult);
+                 o_CreateDevice = nullptr;
+@@ -2377,6 +2522,9 @@ static void HookToDevice(ID3D12Device* InDevice)
+     if (InDevice == nullptr)
+         return;
+ 
++    static std::recursive_mutex deviceHookMutex;
++    std::scoped_lock lock(deviceHookMutex);
++
+     // Later devices can have another Release, it tracks the current d3d12 device too
+     static ID3D12Device* lastReleaseDevice = nullptr;
+     if (InDevice != lastReleaseDevice)
+@@ -2400,73 +2548,64 @@ static void HookToDevice(ID3D12Device* InDevice)
+     if (Util::CheckForRealObject(__FUNCTION__, InDevice, (IUnknown**) &realDevice))
+         pVTable = *(PVOID**) realDevice;
+ 
+-    // hudless
+-    o_CreateSampler = (PFN_CreateSampler) pVTable[22];
+-    o_CreateComputePipelineState = (PFN_CreateComputePipelineState) pVTable[11];
+-    o_CheckFeatureSupport = (PFN_CheckFeatureSupport) pVTable[13];
+-    o_CreateRootSignature = (PFN_CreateRootSignature) pVTable[16];
+-    o_GetResourceAllocationInfo = (PFN_GetResourceAllocationInfo) pVTable[25];
+-    o_CreateCommittedResource = (PFN_CreateCommittedResource) pVTable[27];
+-    o_CreatePlacedResource = (PFN_CreatePlacedResource) pVTable[29];
+-
+     ID3D12Device1* device12_1 = nullptr;
++    PVOID* pVTable1 = nullptr;
+     if (realDevice)
+         realDevice->QueryInterface(IID_PPV_ARGS(&device12_1));
+     else
+         InDevice->QueryInterface(IID_PPV_ARGS(&device12_1));
+ 
+     if (device12_1 /*&& isAMD*/)
+-    {
+-        PVOID* pVTable = *(PVOID**) device12_1;
+-        o_SetResidencyPriority = (PFN_SetResidencyPriority) pVTable[46];
+-        device12_1->Release();
+-    }
++        pVTable1 = *(PVOID**) device12_1;
+ 
+     // Older runtimes don't have the slot
+     ID3D12Device11* device11 = nullptr;
+-    if ((realDevice != nullptr ? realDevice : InDevice)->QueryInterface(IID_PPV_ARGS(&device11)) == S_OK)
++    PVOID* pVTable11 = nullptr;
++    if ((realDevice != nullptr ? realDevice : InDevice)->QueryInterface(IID_PPV_ARGS(&device11)) == S_OK &&
++        device11 != nullptr)
+     {
+-        o_CreateSampler2 = (PFN_CreateSampler2) (*(PVOID**) device11)[79];
+-        device11->Release();
++        pVTable11 = *(PVOID**) device11;
+     }
+ 
+-    // Apply the detour
+-    if (o_CreateSampler != nullptr)
++    // Apply the hooks (ARM64EC-safe vtable patching or x64 Detours)
++    if (pVTable[22] != nullptr)
+     {
+         DetourTransactionBegin();
+         DetourUpdateThread(GetCurrentThread());
+ 
+-        if (o_CreateSampler != nullptr)
+-            DetourAttach(&(PVOID&) o_CreateSampler, hkCreateSampler);
++        arm64ec_hook::HookVTableSlot(pVTable, 22, o_CreateSampler, hkCreateSampler);
++
++        if (pVTable11 != nullptr && pVTable11[79] != nullptr)
++            arm64ec_hook::HookVTableSlot(pVTable11, 79, o_CreateSampler2, hkCreateSampler2);
++
++        if (pVTable[16] != nullptr)
++            arm64ec_hook::HookVTableSlot(pVTable, 16, o_CreateRootSignature, hkCreateRootSignature);
+ 
+-        if (o_CreateSampler2 != nullptr)
+-            DetourAttach(&(PVOID&) o_CreateSampler2, hkCreateSampler2);
++        if (pVTable[11] != nullptr)
++            arm64ec_hook::HookVTableSlot(pVTable, 11, o_CreateComputePipelineState, hkCreateComputePipelineState);
+ 
+-        if (o_CreateRootSignature != nullptr)
+-            DetourAttach(&(PVOID&) o_CreateRootSignature, hkCreateRootSignature);
++        if (pVTable[27] != nullptr)
++            arm64ec_hook::HookVTableSlot(pVTable, 27, o_CreateCommittedResource, hkCreateCommittedResource);
+ 
+-        if (o_CreateComputePipelineState != nullptr)
+-            DetourAttach(&(PVOID&) o_CreateComputePipelineState, hkCreateComputePipelineState);
++        if (pVTable[19] != nullptr)
++            arm64ec_hook::HookVTableSlot(pVTable, 19, o_CreateUnorderedAccessView, hkCreateUnorderedAccessView);
+ 
+         // HACK: see reason in hkSetResidencyPriority
+-        if (o_SetResidencyPriority != nullptr)
+-            DetourAttach(&(PVOID&) o_SetResidencyPriority, hkSetResidencyPriority);
++        if (pVTable1 != nullptr && pVTable1[46] != nullptr)
++            arm64ec_hook::HookVTableSlot(pVTable1, 46, o_SetResidencyPriority, hkSetResidencyPriority);
+ 
+         if (Config::Instance()->UESpoofIntelAtomics64.value_or_default())
+         {
+             LOG_DEBUG("UE spoofing for Intel Atomics64 enabled, applying detours");
+ 
+-            if (o_CheckFeatureSupport != nullptr)
+-                DetourAttach(&(PVOID&) o_CheckFeatureSupport, hkCheckFeatureSupport);
++            if (pVTable[13] != nullptr)
++                arm64ec_hook::HookVTableSlot(pVTable, 13, o_CheckFeatureSupport, hkCheckFeatureSupport);
+ 
+-            if (o_CreateCommittedResource != nullptr)
+-                DetourAttach(&(PVOID&) o_CreateCommittedResource, hkCreateCommittedResource);
++            if (pVTable[29] != nullptr)
++                arm64ec_hook::HookVTableSlot(pVTable, 29, o_CreatePlacedResource, hkCreatePlacedResource);
+ 
+-            if (o_CreatePlacedResource != nullptr)
+-                DetourAttach(&(PVOID&) o_CreatePlacedResource, hkCreatePlacedResource);
+-
+-            if (o_GetResourceAllocationInfo != nullptr)
+-                DetourAttach(&(PVOID&) o_GetResourceAllocationInfo, hkGetResourceAllocationInfo);
++            if (pVTable[25] != nullptr)
++                arm64ec_hook::HookVTableSlot(pVTable, 25, o_GetResourceAllocationInfo, hkGetResourceAllocationInfo);
+         }
+ 
+         auto detourResult = DetourTransactionCommit();
+@@ -2478,12 +2617,18 @@ static void HookToDevice(ID3D12Device* InDevice)
+             o_CheckFeatureSupport = nullptr;
+             o_CreateRootSignature = nullptr;
+             o_CreateComputePipelineState = nullptr;
++            o_CreateUnorderedAccessView = nullptr;
+             o_CreateCommittedResource = nullptr;
+             o_CreatePlacedResource = nullptr;
+             o_GetResourceAllocationInfo = nullptr;
+         }
+     }
+ 
++    if (device12_1 != nullptr)
++        device12_1->Release();
++    if (device11 != nullptr)
++        device11->Release();
++
+     HookToCommandList(InDevice);
+ 
+     if (State::Instance().activeFgInput == FGInput::Upscaler &&
+@@ -2495,21 +2640,21 @@ static void HookToDevice(ID3D12Device* InDevice)
+     else if (Config::Instance()->ForceHDR.value_or_default() && o_CreateShaderResourceView == nullptr)
+     {
+         // ResTrack forces these itself
+-        o_CreateShaderResourceView = (PFN_CreateShaderResourceView) pVTable[18];
+-        o_CreateUnorderedAccessView = (PFN_CreateUnorderedAccessView) pVTable[19];
+-        o_CreateRenderTargetView = (PFN_CreateRenderTargetView) pVTable[20];
++        const bool attachUavHere = (o_CreateUnorderedAccessView == nullptr);
+ 
+         DetourTransactionBegin();
+         DetourUpdateThread(GetCurrentThread());
+-        DetourAttach(&(PVOID&) o_CreateShaderResourceView, hkCreateShaderResourceView);
+-        DetourAttach(&(PVOID&) o_CreateUnorderedAccessView, hkCreateUnorderedAccessView);
+-        DetourAttach(&(PVOID&) o_CreateRenderTargetView, hkCreateRenderTargetView);
++        arm64ec_hook::HookVTableSlot(pVTable, 18, o_CreateShaderResourceView, hkCreateShaderResourceView);
++        if (attachUavHere && pVTable[19] != nullptr)
++            arm64ec_hook::HookVTableSlot(pVTable, 19, o_CreateUnorderedAccessView, hkCreateUnorderedAccessView);
++        arm64ec_hook::HookVTableSlot(pVTable, 20, o_CreateRenderTargetView, hkCreateRenderTargetView);
+ 
+         if (DetourTransactionCommit() != NO_ERROR)
+         {
+             LOG_ERROR("Failed to detour view creation for ForceHDR");
+             o_CreateShaderResourceView = nullptr;
+-            o_CreateUnorderedAccessView = nullptr;
++            if (attachUavHere)
++                o_CreateUnorderedAccessView = nullptr;
+             o_CreateRenderTargetView = nullptr;
+         }
+     }
+@@ -2546,6 +2691,9 @@ static void UnhookDevice()
+     if (o_CreateCommittedResource != nullptr)
+         DetourDetach(&(PVOID&) o_CreateCommittedResource, hkCreateCommittedResource);
+ 
++    if (o_CreateUnorderedAccessView != nullptr)
++        DetourDetach(&(PVOID&) o_CreateUnorderedAccessView, hkCreateUnorderedAccessView);
++
+     if (o_CreatePlacedResource != nullptr)
+         DetourDetach(&(PVOID&) o_CreatePlacedResource, hkCreatePlacedResource);
+ 
+@@ -2564,6 +2712,7 @@ static void UnhookDevice()
+         o_CreateComputePipelineState = nullptr;
+         o_CheckFeatureSupport = nullptr;
+         o_CreateCommittedResource = nullptr;
++        o_CreateUnorderedAccessView = nullptr;
+         o_CreatePlacedResource = nullptr;
+         o_GetResourceAllocationInfo = nullptr;
+     }
+@@ -2637,6 +2786,9 @@ void D3D12Hooks::Unhook()
+     if (o_CreateCommittedResource != nullptr)
+         DetourDetach(&(PVOID&) o_CreateCommittedResource, hkCreateCommittedResource);
+ 
++    if (o_CreateUnorderedAccessView != nullptr)
++        DetourDetach(&(PVOID&) o_CreateUnorderedAccessView, hkCreateUnorderedAccessView);
++
+     if (o_CreatePlacedResource != nullptr)
+         DetourDetach(&(PVOID&) o_CreatePlacedResource, hkCreatePlacedResource);
+ 
+@@ -2655,6 +2807,7 @@ void D3D12Hooks::Unhook()
+         o_CreateComputePipelineState = nullptr;
+         o_CheckFeatureSupport = nullptr;
+         o_CreateCommittedResource = nullptr;
++        o_CreateUnorderedAccessView = nullptr;
+         o_CreatePlacedResource = nullptr;
+         o_GetResourceAllocationInfo = nullptr;
+     }
+@@ -2666,6 +2819,9 @@ void D3D12Hooks::HookDevice(ID3D12Device* device) { HookToDevice(device); }
+ 
+ void D3D12Hooks::CaptureDevice(ID3D12CommandQueue* queue)
+ {
++    if (queue != nullptr)
++        FSR4AneBackend::SetCommandQueue(queue);
++
+     ID3D12Device* device = nullptr;
+     if (queue->GetDevice(IID_PPV_ARGS(&device)) != S_OK || device == nullptr)
+         return;
+diff --git a/OptiScaler/hooks/DxgiFactory_Hooks.cpp b/OptiScaler/hooks/DxgiFactory_Hooks.cpp
+index 03893bd..eda2743 100644
+--- a/OptiScaler/hooks/DxgiFactory_Hooks.cpp
++++ b/OptiScaler/hooks/DxgiFactory_Hooks.cpp
+@@ -315,34 +315,19 @@ void DxgiFactoryHooks::HookToFactory(IDXGIFactory* pFactory, bool fromSpecialK)
+     DetourTransactionBegin();
+     DetourUpdateThread(GetCurrentThread());
+ 
+-    if (o_EnumAdapters == nullptr)
+-    {
+-        o_EnumAdapters = (PFN_EnumAdapters) pFactoryVTable[7];
+-
+-        if (o_EnumAdapters != nullptr)
+-            DetourAttach(&(PVOID&) o_EnumAdapters, DxgiFactoryHooks::EnumAdapters);
+-    }
+-
+-    if (o_CreateSwapChain == nullptr)
+-    {
+-        o_CreateSwapChain = (PFN_CreateSwapChain) pFactoryVTable[10];
++    if (o_EnumAdapters == nullptr && pFactoryVTable[7] != nullptr)
++        arm64ec_hook::HookVTableSlot(pFactoryVTable, 7, o_EnumAdapters, DxgiFactoryHooks::EnumAdapters);
+ 
+-        if (o_CreateSwapChain != nullptr)
+-            DetourAttach(&(PVOID&) o_CreateSwapChain, DxgiFactoryHooks::CreateSwapChain);
+-    }
++    if (o_CreateSwapChain == nullptr && pFactoryVTable[10] != nullptr)
++        arm64ec_hook::HookVTableSlot(pFactoryVTable, 10, o_CreateSwapChain, DxgiFactoryHooks::CreateSwapChain);
+ 
+     IDXGIFactory1* factory1 = nullptr;
+     if (pFactory->QueryInterface(IID_PPV_ARGS(&factory1)) == S_OK)
+     {
+         factory1->Release();
+ 
+-        if (o_EnumAdapters1 == nullptr)
+-        {
+-            o_EnumAdapters1 = (PFN_EnumAdapters1) pFactoryVTable[12];
+-
+-            if (o_EnumAdapters1 != nullptr)
+-                DetourAttach(&(PVOID&) o_EnumAdapters1, DxgiFactoryHooks::EnumAdapters1);
+-        }
++        if (o_EnumAdapters1 == nullptr && pFactoryVTable[12] != nullptr)
++            arm64ec_hook::HookVTableSlot(pFactoryVTable, 12, o_EnumAdapters1, DxgiFactoryHooks::EnumAdapters1);
+     }
+ 
+     IDXGIFactory2* factory2 = nullptr;
+@@ -350,21 +335,13 @@ void DxgiFactoryHooks::HookToFactory(IDXGIFactory* pFactory, bool fromSpecialK)
+     {
+         factory2->Release();
+ 
+-        if (o_CreateSwapChainForHwnd == nullptr)
+-        {
+-            o_CreateSwapChainForHwnd = (PFN_CreateSwapChainForHwnd) pFactoryVTable[15];
+-
+-            if (o_CreateSwapChainForHwnd != nullptr)
+-                DetourAttach(&(PVOID&) o_CreateSwapChainForHwnd, DxgiFactoryHooks::CreateSwapChainForHwnd);
+-        }
++        if (o_CreateSwapChainForHwnd == nullptr && pFactoryVTable[15] != nullptr)
++            arm64ec_hook::HookVTableSlot(pFactoryVTable, 15, o_CreateSwapChainForHwnd,
++                                         DxgiFactoryHooks::CreateSwapChainForHwnd);
+ 
+-        if (o_CreateSwapChainForCoreWindow == nullptr)
+-        {
+-            o_CreateSwapChainForCoreWindow = (PFN_CreateSwapChainForCoreWindow) pFactoryVTable[16];
+-
+-            if (o_CreateSwapChainForCoreWindow != nullptr)
+-                DetourAttach(&(PVOID&) o_CreateSwapChainForCoreWindow, DxgiFactoryHooks::CreateSwapChainForCoreWindow);
+-        }
++        if (o_CreateSwapChainForCoreWindow == nullptr && pFactoryVTable[16] != nullptr)
++            arm64ec_hook::HookVTableSlot(pFactoryVTable, 16, o_CreateSwapChainForCoreWindow,
++                                         DxgiFactoryHooks::CreateSwapChainForCoreWindow);
+     }
+ 
+     IDXGIFactory4* factory4 = nullptr;
+@@ -372,13 +349,9 @@ void DxgiFactoryHooks::HookToFactory(IDXGIFactory* pFactory, bool fromSpecialK)
+     {
+         factory4->Release();
+ 
+-        if (o_EnumAdapterByLuid == nullptr)
+-        {
+-            o_EnumAdapterByLuid = (PFN_EnumAdapterByLuid) pFactoryVTable[26];
+-
+-            if (o_EnumAdapterByLuid != nullptr)
+-                DetourAttach(&(PVOID&) o_EnumAdapterByLuid, DxgiFactoryHooks::EnumAdapterByLuid);
+-        }
++        if (o_EnumAdapterByLuid == nullptr && pFactoryVTable[26] != nullptr)
++            arm64ec_hook::HookVTableSlot(pFactoryVTable, 26, o_EnumAdapterByLuid,
++                                         DxgiFactoryHooks::EnumAdapterByLuid);
+     }
+ 
+     IDXGIFactory6* factory6 = nullptr;
+@@ -386,13 +359,9 @@ void DxgiFactoryHooks::HookToFactory(IDXGIFactory* pFactory, bool fromSpecialK)
+     {
+         factory6->Release();
+ 
+-        if (o_EnumAdapterByGpuPreference == nullptr)
+-        {
+-            o_EnumAdapterByGpuPreference = (PFN_EnumAdapterByGpuPreference) pFactoryVTable[29];
+-
+-            if (o_EnumAdapterByGpuPreference != nullptr)
+-                DetourAttach(&(PVOID&) o_EnumAdapterByGpuPreference, DxgiFactoryHooks::EnumAdapterByGpuPreference);
+-        }
++        if (o_EnumAdapterByGpuPreference == nullptr && pFactoryVTable[29] != nullptr)
++            arm64ec_hook::HookVTableSlot(pFactoryVTable, 29, o_EnumAdapterByGpuPreference,
++                                         DxgiFactoryHooks::EnumAdapterByGpuPreference);
+     }
+ 
+     auto detourResult = DetourTransactionCommit();
+@@ -427,35 +396,22 @@ void DxgiFactoryHooks::HookToDLSSGFactory(IDXGIFactory* pFactory)
+     DetourTransactionBegin();
+     DetourUpdateThread(GetCurrentThread());
+ 
+-    if (o_DLSSGCreateSwapChain == nullptr)
+-    {
+-        o_DLSSGCreateSwapChain = (PFN_CreateSwapChain) pFactoryVTable[10];
+-
+-        if (o_DLSSGCreateSwapChain != nullptr)
+-            DetourAttach(&(PVOID&) o_DLSSGCreateSwapChain, DxgiFactoryHooks::DLSSGCreateSwapChain);
+-    }
++    if (o_DLSSGCreateSwapChain == nullptr && pFactoryVTable[10] != nullptr)
++        arm64ec_hook::HookVTableSlot(pFactoryVTable, 10, o_DLSSGCreateSwapChain,
++                                     DxgiFactoryHooks::DLSSGCreateSwapChain);
+ 
+     IDXGIFactory2* factory2 = nullptr;
+     if (pFactory->QueryInterface(IID_PPV_ARGS(&factory2)) == S_OK)
+     {
+         factory2->Release();
+ 
+-        if (o_DLSSGCreateSwapChainForHwnd == nullptr)
+-        {
+-            o_DLSSGCreateSwapChainForHwnd = (PFN_CreateSwapChainForHwnd) pFactoryVTable[15];
+-
+-            if (o_DLSSGCreateSwapChainForHwnd != nullptr)
+-                DetourAttach(&(PVOID&) o_DLSSGCreateSwapChainForHwnd, DxgiFactoryHooks::DLSSGCreateSwapChainForHwnd);
+-        }
++        if (o_DLSSGCreateSwapChainForHwnd == nullptr && pFactoryVTable[15] != nullptr)
++            arm64ec_hook::HookVTableSlot(pFactoryVTable, 15, o_DLSSGCreateSwapChainForHwnd,
++                                         DxgiFactoryHooks::DLSSGCreateSwapChainForHwnd);
+ 
+-        if (o_DLSSGCreateSwapChainForCoreWindow == nullptr)
+-        {
+-            o_DLSSGCreateSwapChainForCoreWindow = (PFN_CreateSwapChainForCoreWindow) pFactoryVTable[16];
+-
+-            if (o_DLSSGCreateSwapChainForCoreWindow != nullptr)
+-                DetourAttach(&(PVOID&) o_DLSSGCreateSwapChainForCoreWindow,
+-                             DxgiFactoryHooks::DLSSGCreateSwapChainForCoreWindow);
+-        }
++        if (o_DLSSGCreateSwapChainForCoreWindow == nullptr && pFactoryVTable[16] != nullptr)
++            arm64ec_hook::HookVTableSlot(pFactoryVTable, 16, o_DLSSGCreateSwapChainForCoreWindow,
++                                         DxgiFactoryHooks::DLSSGCreateSwapChainForCoreWindow);
+     }
+ 
+     DetourTransactionCommit();
+diff --git a/OptiScaler/hooks/FG_Hooks.cpp b/OptiScaler/hooks/FG_Hooks.cpp
+index f61c482..d68b513 100644
+--- a/OptiScaler/hooks/FG_Hooks.cpp
++++ b/OptiScaler/hooks/FG_Hooks.cpp
+@@ -884,60 +884,50 @@ void FGHooks::HookFGSwapchain(IDXGISwapChain* pSwapChain)
+ 
+     void** pFactoryVTable = *reinterpret_cast<void***>(pSwapChain);
+ 
+-    o_FGRelease = (PFN_Release) pFactoryVTable[2];
+-    o_FGSCPresent = (PFN_Present) pFactoryVTable[8];
+-    o_FGSCSetFullscreenState = (PFN_SetFullscreenState) pFactoryVTable[10];
+-    o_FGSCGetFullscreenState = (PFN_GetFullscreenState) pFactoryVTable[11];
+-    o_FGSCResizeBuffers = (PFN_ResizeBuffers) pFactoryVTable[13];
+-    o_FGSCResizeTarget = (PFN_ResizeTarget) pFactoryVTable[14];
+-    o_FGSCGetFullscreenDesc = (PFN_GetFullscreenDesc) pFactoryVTable[19];
+-    o_FGSCPresent1 = (PFN_Present1) pFactoryVTable[22];
+-    o_FGSCGetFrameLatencyWaitableObject = (PFN_GetFrameLatencyWaitableObject) pFactoryVTable[33];
+-    o_FGSCResizeBuffers1 = (PFN_ResizeBuffers1) pFactoryVTable[39];
+-
+-    if (o_FGSCPresent != nullptr)
++    if (pFactoryVTable[8] != nullptr)
+     {
+         LOG_INFO("Hooking FG SwapChain present");
+-        LOG_TRACE("FGRelease: {:X}", (size_t) o_FGRelease);
+-        LOG_TRACE("FGSCPresent: {:X}", (size_t) o_FGSCPresent);
+-        LOG_TRACE("FGSCSetFullscreenState: {:X}", (size_t) o_FGSCSetFullscreenState);
+-        LOG_TRACE("FGSCGetFullscreenState: {:X}", (size_t) o_FGSCGetFullscreenState);
+-        LOG_TRACE("FGSCResizeBuffers: {:X}", (size_t) o_FGSCResizeBuffers);
+-        LOG_TRACE("FGSCResizeTarget: {:X}", (size_t) o_FGSCResizeTarget);
+-        LOG_TRACE("FGSCGetFullscreenDesc: {:X}", (size_t) o_FGSCGetFullscreenDesc);
+-        LOG_TRACE("FGSCPresent1: {:X}", (size_t) o_FGSCPresent1);
+-        LOG_TRACE("FGSCResizeBuffers1: {:X}", (size_t) o_FGSCResizeBuffers1);
+-        LOG_TRACE("FGSCGetFrameLatencyWaitableObject: {:X}", (size_t) o_FGSCGetFrameLatencyWaitableObject);
++        LOG_TRACE("FGRelease: {:X}", (size_t) pFactoryVTable[2]);
++        LOG_TRACE("FGSCPresent: {:X}", (size_t) pFactoryVTable[8]);
++        LOG_TRACE("FGSCSetFullscreenState: {:X}", (size_t) pFactoryVTable[10]);
++        LOG_TRACE("FGSCGetFullscreenState: {:X}", (size_t) pFactoryVTable[11]);
++        LOG_TRACE("FGSCResizeBuffers: {:X}", (size_t) pFactoryVTable[13]);
++        LOG_TRACE("FGSCResizeTarget: {:X}", (size_t) pFactoryVTable[14]);
++        LOG_TRACE("FGSCGetFullscreenDesc: {:X}", (size_t) pFactoryVTable[19]);
++        LOG_TRACE("FGSCPresent1: {:X}", (size_t) pFactoryVTable[22]);
++        LOG_TRACE("FGSCResizeBuffers1: {:X}", (size_t) pFactoryVTable[39]);
++        LOG_TRACE("FGSCGetFrameLatencyWaitableObject: {:X}", (size_t) pFactoryVTable[33]);
+ 
+         DetourTransactionBegin();
+         DetourUpdateThread(GetCurrentThread());
+ 
+-        DetourAttach(&(PVOID&) o_FGRelease, hkFGRelease);
+-        DetourAttach(&(PVOID&) o_FGSCPresent, hkFGPresent);
+-        DetourAttach(&(PVOID&) o_FGSCResizeTarget, hkResizeTarget);
+-        DetourAttach(&(PVOID&) o_FGSCResizeBuffers, hkResizeBuffers);
+-        DetourAttach(&(PVOID&) o_FGSCSetFullscreenState, hkSetFullscreenState);
++        arm64ec_hook::HookVTableSlot(pFactoryVTable, 2, o_FGRelease, hkFGRelease);
++        arm64ec_hook::HookVTableSlot(pFactoryVTable, 8, o_FGSCPresent, hkFGPresent);
++        arm64ec_hook::HookVTableSlot(pFactoryVTable, 14, o_FGSCResizeTarget, hkResizeTarget);
++        arm64ec_hook::HookVTableSlot(pFactoryVTable, 13, o_FGSCResizeBuffers, hkResizeBuffers);
++        arm64ec_hook::HookVTableSlot(pFactoryVTable, 10, o_FGSCSetFullscreenState, hkSetFullscreenState);
+ 
+-        if (o_FGSCPresent1 != nullptr)
+-            DetourAttach(&(PVOID&) o_FGSCPresent1, hkFGPresent1);
++        if (pFactoryVTable[22] != nullptr)
++            arm64ec_hook::HookVTableSlot(pFactoryVTable, 22, o_FGSCPresent1, hkFGPresent1);
+ 
+-        if (o_FGSCResizeBuffers1 != nullptr)
+-            DetourAttach(&(PVOID&) o_FGSCResizeBuffers1, hkResizeBuffers1);
++        if (pFactoryVTable[39] != nullptr)
++            arm64ec_hook::HookVTableSlot(pFactoryVTable, 39, o_FGSCResizeBuffers1, hkResizeBuffers1);
+ 
+         if (State::Instance().activeFgOutput == FGOutput::XeFG)
+         {
+-            if (o_FGSCGetFullscreenState != nullptr)
+-                DetourAttach(&(PVOID&) o_FGSCGetFullscreenState, hkGetFullscreenState);
++            if (pFactoryVTable[11] != nullptr)
++                arm64ec_hook::HookVTableSlot(pFactoryVTable, 11, o_FGSCGetFullscreenState, hkGetFullscreenState);
+ 
+-            if (o_FGSCGetFullscreenDesc != nullptr)
+-                DetourAttach(&(PVOID&) o_FGSCGetFullscreenDesc, hkGetFullscreenDesc);
++            if (pFactoryVTable[19] != nullptr)
++                arm64ec_hook::HookVTableSlot(pFactoryVTable, 19, o_FGSCGetFullscreenDesc, hkGetFullscreenDesc);
+ 
+             if ((Config::Instance()->SimulateWaitableObject.value_or_default() ||
+                  (State::Instance().gameEngine == GameEngineType::Unity &&
+                   State::Instance().activeFgOutput == FGOutput::XeFG)) &&
+-                o_FGSCGetFrameLatencyWaitableObject != nullptr)
++                pFactoryVTable[33] != nullptr)
+             {
+-                DetourAttach(&(PVOID&) o_FGSCGetFrameLatencyWaitableObject, hkGetFrameLatencyWaitableObject);
++                arm64ec_hook::HookVTableSlot(pFactoryVTable, 33, o_FGSCGetFrameLatencyWaitableObject,
++                                             hkGetFrameLatencyWaitableObject);
+             }
+         }
+ 
+diff --git a/OptiScaler/include/detours/detours.h b/OptiScaler/include/detours/detours.h
+index c5a5a8e..59d8e0c 100644
+--- a/OptiScaler/include/detours/detours.h
++++ b/OptiScaler/include/detours/detours.h
+@@ -941,6 +941,16 @@ extern "C"
+ #endif // DETOURS_INTERNAL
+ #endif // __cplusplus
+ 
++#if defined(__cplusplus) && !defined(DETOURS_INTERNAL) && defined(_WIN32) && defined(DETOURS_X64)
++#include <hooks/Arm64EcHookUtils.h>
++#ifndef DetourAttach
++#define DetourAttach(ppPointer, pDetour) ::arm64ec_hook::SafeDetourAttach((ppPointer), (pDetour))
++#endif
++#ifndef DetourDetach
++#define DetourDetach(ppPointer, pDetour) ::arm64ec_hook::SafeDetourDetach((ppPointer), (pDetour))
++#endif
++#endif
++
+ #endif // _DETOURS_H_
+ //
+ ////////////////////////////////////////////////////////////////  End of File.
+diff --git a/OptiScaler/inputs/XeSS_UE_Dx12.cpp b/OptiScaler/inputs/XeSS_UE_Dx12.cpp
+index 8dd8277..5b9438e 100644
+--- a/OptiScaler/inputs/XeSS_UE_Dx12.cpp
++++ b/OptiScaler/inputs/XeSS_UE_Dx12.cpp
+@@ -610,19 +610,15 @@ bool InitCopy(ID3D12GraphicsCommandList* commandList, ID3D12Device* device)
+     auto listVtable = *(void***) commandList;
+     auto queueVtable = *(void***) queue;
+ 
+-    o_CommandListReset = (PFN_CommandListReset) listVtable[10];
+-    o_ResourceBarrier = (PFN_ResourceBarrier) listVtable[26];
+-    o_ExecuteCommandLists = (PFN_ExecuteCommandLists) queueVtable[10];
+-
+-    queue->Release();
+-
+     DetourTransactionBegin();
+     DetourUpdateThread(GetCurrentThread());
+-    DetourAttach(&(PVOID&) o_CommandListReset, hkCommandListReset);
+-    DetourAttach(&(PVOID&) o_ResourceBarrier, hkResourceBarrier);
+-    DetourAttach(&(PVOID&) o_ExecuteCommandLists, hkExecuteCommandLists);
++    arm64ec_hook::HookVTableSlot(listVtable, 10, o_CommandListReset, hkCommandListReset);
++    arm64ec_hook::HookVTableSlot(listVtable, 26, o_ResourceBarrier, hkResourceBarrier);
++    arm64ec_hook::HookVTableSlot(queueVtable, 10, o_ExecuteCommandLists, hkExecuteCommandLists);
+     DetourTransactionCommit();
+ 
++    queue->Release();
++
+     LOG_INFO("Hooked ResourceBarrier, Reset and ExecuteCommandLists to copy the scene depth in queue order");
+ 
+     return _shader->IsInit();
+diff --git a/OptiScaler/menu/menu_common.cpp b/OptiScaler/menu/menu_common.cpp
+index c1725ff..73e64b4 100644
+--- a/OptiScaler/menu/menu_common.cpp
++++ b/OptiScaler/menu/menu_common.cpp
+@@ -15,6 +15,7 @@
+ #include <fsr4/FSR4Models.h>
+ #include <fsr4/FSR4Presets.h>
+ #include <fsr4/FSR4DriverProviderVk.h>
++#include <fsr4/FSR4AneBackend.h>
+ #include <proxies/Streamline_Proxy.h>
+ 
+ #include <framegen/nvngx/Nvngx_FG.h>
+@@ -4206,6 +4207,27 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
+                 else
+                     ImGui::TextColored(StatusWarn(), "(Potential FSR3 fallback)");
+             }
++
++            // Apple Silicon ANE Offload Mode (Off / Auto / Pure ANE / Hybrid)
++            const char* aneModes[] = { "Off", "Auto", "Pure ANE", "Hybrid" };
++            int currentAneMode = static_cast<int>(config->Fsr4AneMode.value_or_default());
++            if (currentAneMode < 0 || currentAneMode >= IM_ARRAYSIZE(aneModes))
++                currentAneMode = 1;
++
++            ImGui::SetNextItemWidth(150.0f * menuResScale);
++            if (ImGui::Combo("FSR4 ANE Offload", &currentAneMode, aneModes, IM_ARRAYSIZE(aneModes)))
++            {
++                config->Fsr4AneMode = static_cast<fsr4_ane::AneMode>(currentAneMode);
++                state.newBackend = SameBackend(currentBackend);
++                MARK_ALL_BACKENDS_CHANGED();
++            }
++            ShowTooltip("Offloads FSR 4 ML U-Net passes to Apple Silicon ANE via VK_LAYER_AURORA_fsr4_ane.\n"
++                        "Auto: Pure ANE <=1080p, Hybrid >1080p; falls back to FSR 3.1 if unavailable.\n"
++                        "Pure ANE: Offload full U-Net.\n"
++                        "Hybrid: Keep Scale 1 on GPU, offload Scale 2+ to ANE.");
++            ImGui::SameLine();
++            ImGui::TextDisabled("(%s | %s)", FSR4AneBackend::StatusName(FSR4AneBackend::Status()),
++                                FSR4AneBackend::ModeName(FSR4AneBackend::EffectiveMode()));
+         }
+ 
+         if (majorFsrVersion >= 3)
+diff --git a/OptiScaler/misc/IdentifyGpu.cpp b/OptiScaler/misc/IdentifyGpu.cpp
+index 49cb373..ee67112 100644
+--- a/OptiScaler/misc/IdentifyGpu.cpp
++++ b/OptiScaler/misc/IdentifyGpu.cpp
+@@ -1,5 +1,6 @@
+ #include "pch.h"
+ #include "IdentifyGpu.h"
++#include <fsr4/FSR4AneBackend.h>
+ 
+ #include <magic_enum.hpp>
+ #include <include/device_info/device_info.hpp>
+@@ -715,8 +716,12 @@ void IdentifyGpu::updateD3d12Capabilities(D3d12Proxy::PFN_D3D12CreateDevice o_D3
+ 
+     auto primaryGpu = !detectedGpus.empty() ? detectedGpus.front() : GpuInformation {};
+ 
++    const bool fsr4AneFp8Allowed =
++        Config::Instance()->Fsr4AneMode.value_or_default() != fsr4_ane::AneMode::Off &&
++        FSR4AneBackend::IsLayerEnvPresent();
++
+     if (primaryGpu.vendorId != VendorId::AMD && primaryGpu.fsr4ForcedSupport &&
+-        primaryGpu.fsr4Support == FSR4Support::FP8)
++        primaryGpu.fsr4Support == FSR4Support::FP8 && !fsr4AneFp8Allowed)
+     {
+         State::Instance().postCodes |= PostCode::TryingFsr4Fp8OnUnsupported;
+ 
+diff --git a/OptiScaler/resource_tracking/ResTrack_dx12.cpp b/OptiScaler/resource_tracking/ResTrack_dx12.cpp
+index 211d98a..3fbed41 100644
+--- a/OptiScaler/resource_tracking/ResTrack_dx12.cpp
++++ b/OptiScaler/resource_tracking/ResTrack_dx12.cpp
+@@ -759,12 +759,11 @@ HRESULT ResTrack_Dx12::hkCreateDescriptorHeap(ID3D12Device* This, D3D12_DESCRIPT
+             if (!o_HeapRelease)
+             {
+                 PVOID* vtbl = *(PVOID**) heap;
+-                o_HeapRelease = (PFN_HeapRelease) vtbl[2];
+                 DetourTransactionBegin();
+                 DetourUpdateThread(GetCurrentThread());
+-                DetourAttach(&(PVOID&) o_HeapRelease, hkHeapRelease);
++                const bool hooked = arm64ec_hook::HookVTableSlot(vtbl, 2, o_HeapRelease, hkHeapRelease);
+                 auto detourResult = DetourTransactionCommit();
+-                if (detourResult != NO_ERROR)
++                if (!hooked || detourResult != NO_ERROR)
+                 {
+                     LOG_ERROR("Failed to hook Heap Release: {:X}", detourResult);
+                     o_HeapRelease = nullptr;
+@@ -2496,25 +2495,7 @@ void ResTrack_Dx12::HookCommandList(ID3D12Device* InDevice)
+             PVOID* pVTable = *(PVOID**) realCL;
+             const bool persistentBindings = Config::Instance()->FGHudfixPersistentBindings.value_or_default();
+ 
+-            // Persistent command-list binding invalidation
+-            if (persistentBindings)
+-            {
+-                o_Reset = (PFN_Reset) pVTable[10];
+-                o_ClearState = (PFN_ClearState) pVTable[11];
+-            }
+-
+-            // hudless shader
+-            o_OMSetRenderTargets = (PFN_OMSetRenderTargets) pVTable[46];
+-            o_SetGraphicsRootDescriptorTable = (PFN_SetGraphicsRootDescriptorTable) pVTable[32];
+-
+-            o_DrawInstanced = (PFN_DrawInstanced) pVTable[12];
+-            o_DrawIndexedInstanced = (PFN_DrawIndexedInstanced) pVTable[13];
+-            o_Dispatch = (PFN_Dispatch) pVTable[14];
+-
+-            // hudless compute
+-            o_SetComputeRootDescriptorTable = (PFN_SetComputeRootDescriptorTable) pVTable[31];
+-
+-            if (o_OMSetRenderTargets != nullptr)
++            if (pVTable[46] != nullptr)
+             {
+                 DetourTransactionBegin();
+                 DetourUpdateThread(GetCurrentThread());
+@@ -2522,28 +2503,33 @@ void ResTrack_Dx12::HookCommandList(ID3D12Device* InDevice)
+                 // Only needed for hudfix
+                 if (State::Instance().activeFgInput == FGInput::Upscaler)
+                 {
+-                    if (o_Reset != nullptr)
+-                        DetourAttach(&(PVOID&) o_Reset, hkReset);
+-                    if (o_ClearState != nullptr)
+-                        DetourAttach(&(PVOID&) o_ClearState, hkClearState);
++                    if (persistentBindings)
++                    {
++                        if (pVTable[10] != nullptr)
++                            arm64ec_hook::HookVTableSlot(pVTable, 10, o_Reset, hkReset);
++                        if (pVTable[11] != nullptr)
++                            arm64ec_hook::HookVTableSlot(pVTable, 11, o_ClearState, hkClearState);
++                    }
+ 
+-                    if (o_OMSetRenderTargets != nullptr)
+-                        DetourAttach(&(PVOID&) o_OMSetRenderTargets, hkOMSetRenderTargets);
++                    if (pVTable[46] != nullptr)
++                        arm64ec_hook::HookVTableSlot(pVTable, 46, o_OMSetRenderTargets, hkOMSetRenderTargets);
+ 
+-                    if (o_SetGraphicsRootDescriptorTable != nullptr)
+-                        DetourAttach(&(PVOID&) o_SetGraphicsRootDescriptorTable, hkSetGraphicsRootDescriptorTable);
++                    if (pVTable[32] != nullptr)
++                        arm64ec_hook::HookVTableSlot(pVTable, 32, o_SetGraphicsRootDescriptorTable,
++                                                     hkSetGraphicsRootDescriptorTable);
+ 
+-                    if (o_SetComputeRootDescriptorTable != nullptr)
+-                        DetourAttach(&(PVOID&) o_SetComputeRootDescriptorTable, hkSetComputeRootDescriptorTable);
++                    if (pVTable[31] != nullptr)
++                        arm64ec_hook::HookVTableSlot(pVTable, 31, o_SetComputeRootDescriptorTable,
++                                                     hkSetComputeRootDescriptorTable);
+ 
+-                    if (o_DrawIndexedInstanced != nullptr)
+-                        DetourAttach(&(PVOID&) o_DrawIndexedInstanced, hkDrawIndexedInstanced);
++                    if (pVTable[13] != nullptr)
++                        arm64ec_hook::HookVTableSlot(pVTable, 13, o_DrawIndexedInstanced, hkDrawIndexedInstanced);
+ 
+-                    if (o_DrawInstanced != nullptr)
+-                        DetourAttach(&(PVOID&) o_DrawInstanced, hkDrawInstanced);
++                    if (pVTable[12] != nullptr)
++                        arm64ec_hook::HookVTableSlot(pVTable, 12, o_DrawInstanced, hkDrawInstanced);
+ 
+-                    if (o_Dispatch != nullptr)
+-                        DetourAttach(&(PVOID&) o_Dispatch, hkDispatch);
++                    if (pVTable[14] != nullptr)
++                        arm64ec_hook::HookVTableSlot(pVTable, 14, o_Dispatch, hkDispatch);
+                 }
+ 
+                 auto detourResult = DetourTransactionCommit();
+@@ -2637,41 +2623,35 @@ void ResTrack_Dx12::HookDevice(ID3D12Device* device)
+     PVOID* pVTable = *(PVOID**) realDevice;
+ 
+     // Hudfix
+-    o_CreateDescriptorHeap = (PFN_CreateDescriptorHeap) pVTable[14];
+-    o_CreateShaderResourceView = (PFN_CreateShaderResourceView) pVTable[18];
+-    o_CreateUnorderedAccessView = (PFN_CreateUnorderedAccessView) pVTable[19];
+-    o_CreateRenderTargetView = (PFN_CreateRenderTargetView) pVTable[20];
+     o_CreateSampler = (PFN_CreateSampler) pVTable[22];
+-    o_CopyDescriptors = (PFN_CopyDescriptors) pVTable[23];
+-    o_CopyDescriptorsSimple = (PFN_CopyDescriptorsSimple) pVTable[24];
+ 
+     // o_CreateDepthStencilView = (PFN_CreateDepthStencilView) pVTable[21];
+     // o_CreateConstantBufferView = (PFN_CreateConstantBufferView) pVTable[17];
+ 
+-    // Apply the detour
++    // Apply the hooks (ARM64EC-safe vtable patching or x64 Detours)
+ 
+-    if (o_CreateDescriptorHeap != nullptr)
++    if (pVTable[14] != nullptr)
+     {
+         DetourTransactionBegin();
+         DetourUpdateThread(GetCurrentThread());
+ 
+-        if (o_CreateDescriptorHeap != nullptr)
+-            DetourAttach(&(PVOID&) o_CreateDescriptorHeap, hkCreateDescriptorHeap);
++        if (pVTable[14] != nullptr)
++            arm64ec_hook::HookVTableSlot(pVTable, 14, o_CreateDescriptorHeap, hkCreateDescriptorHeap);
+ 
+-        if (o_CreateRenderTargetView != nullptr)
+-            DetourAttach(&(PVOID&) o_CreateRenderTargetView, hkCreateRenderTargetView);
++        if (pVTable[20] != nullptr)
++            arm64ec_hook::HookVTableSlot(pVTable, 20, o_CreateRenderTargetView, hkCreateRenderTargetView);
+ 
+-        if (o_CreateShaderResourceView != nullptr)
+-            DetourAttach(&(PVOID&) o_CreateShaderResourceView, hkCreateShaderResourceView);
++        if (pVTable[18] != nullptr)
++            arm64ec_hook::HookVTableSlot(pVTable, 18, o_CreateShaderResourceView, hkCreateShaderResourceView);
+ 
+-        if (o_CreateUnorderedAccessView != nullptr)
+-            DetourAttach(&(PVOID&) o_CreateUnorderedAccessView, hkCreateUnorderedAccessView);
++        if (pVTable[19] != nullptr)
++            arm64ec_hook::HookVTableSlot(pVTable, 19, o_CreateUnorderedAccessView, hkCreateUnorderedAccessView);
+ 
+-        if (o_CopyDescriptors != nullptr)
+-            DetourAttach(&(PVOID&) o_CopyDescriptors, hkCopyDescriptors);
++        if (pVTable[23] != nullptr)
++            arm64ec_hook::HookVTableSlot(pVTable, 23, o_CopyDescriptors, hkCopyDescriptors);
+ 
+-        if (o_CopyDescriptorsSimple != nullptr)
+-            DetourAttach(&(PVOID&) o_CopyDescriptorsSimple, hkCopyDescriptorsSimple);
++        if (pVTable[24] != nullptr)
++            arm64ec_hook::HookVTableSlot(pVTable, 24, o_CopyDescriptorsSimple, hkCopyDescriptorsSimple);
+ 
+         auto detourResult = DetourTransactionCommit();
+         if (detourResult != NO_ERROR)
+diff --git a/OptiScaler/spoofing/Dxgi_Spoofing.cpp b/OptiScaler/spoofing/Dxgi_Spoofing.cpp
+index c89e1cd..5889c95 100644
+--- a/OptiScaler/spoofing/Dxgi_Spoofing.cpp
++++ b/OptiScaler/spoofing/Dxgi_Spoofing.cpp
+@@ -9,6 +9,7 @@
+ #include <algorithm>
+ #include <cctype>
+ #include <misc/IdentifyGpu.h>
++#include <fsr4/FSR4AneBackend.h>
+ #include <proxies/FfxApi_Proxy.h>
+ 
+ typedef HRESULT (*PFN_GetDesc)(IDXGIAdapter* This, DXGI_ADAPTER_DESC* pDesc);
+@@ -186,8 +187,11 @@ HRESULT DxgiSpoofing::hkGetDesc1(IDXGIAdapter1* This, DXGI_ADAPTER_DESC1* pDesc)
+         if (isFfxUpscaler)
+         {
+             const auto primaryGpu = IdentifyGpu::getPrimaryGpu();
++            const bool aneFp8Spoof = primaryGpu.fsr4Support == FSR4Support::FP8 &&
++                                     Config::Instance()->Fsr4AneMode.value_or_default() != fsr4_ane::AneMode::Off &&
++                                     FSR4AneBackend::IsLayerEnvPresent();
+ 
+-            if (primaryGpu.fsr4ForcedSupport && primaryGpu.fsr4Support == FSR4Support::INT8)
++            if (primaryGpu.fsr4ForcedSupport && (primaryGpu.fsr4Support == FSR4Support::INT8 || aneFp8Spoof))
+             {
+                 LOG_TRACE("Spoofing vendor AMD for {}", caller);
+                 pDesc->VendorId = VendorId::AMD;
+@@ -291,9 +295,7 @@ void DxgiSpoofing::AttachToAdapter(IUnknown* unkAdapter)
+     if (o_GetDesc == nullptr && adapterOk)
+     {
+         LOG_DEBUG("Attach to GetDesc");
+-        o_GetDesc = (PFN_GetDesc) pVTable[8];
+-        DetourAttach(&(PVOID&) o_GetDesc, hkGetDesc);
+-        attached[0] = true;
++        attached[0] = arm64ec_hook::HookVTableSlot(pVTable, 8, o_GetDesc, hkGetDesc);
+     }
+ 
+     if (adapter != nullptr)
+@@ -303,9 +305,7 @@ void DxgiSpoofing::AttachToAdapter(IUnknown* unkAdapter)
+     if (o_GetDesc1 == nullptr && unkAdapter->QueryInterface(__uuidof(IDXGIAdapter1), (void**) &adapter1) == S_OK)
+     {
+         LOG_DEBUG("Attach to GetDesc1");
+-        o_GetDesc1 = (PFN_GetDesc1) pVTable[10];
+-        DetourAttach(&(PVOID&) o_GetDesc1, hkGetDesc1);
+-        attached[1] = true;
++        attached[1] = arm64ec_hook::HookVTableSlot(pVTable, 10, o_GetDesc1, hkGetDesc1);
+     }
+ 
+     if (adapter1 != nullptr)
+@@ -315,9 +315,7 @@ void DxgiSpoofing::AttachToAdapter(IUnknown* unkAdapter)
+     if (o_GetDesc2 == nullptr && unkAdapter->QueryInterface(__uuidof(IDXGIAdapter2), (void**) &adapter2) == S_OK)
+     {
+         LOG_DEBUG("Attach to GetDesc2");
+-        o_GetDesc2 = (PFN_GetDesc2) pVTable[11];
+-        DetourAttach(&(PVOID&) o_GetDesc2, hkGetDesc2);
+-        attached[2] = true;
++        attached[2] = arm64ec_hook::HookVTableSlot(pVTable, 11, o_GetDesc2, hkGetDesc2);
+     }
+ 
+     if (adapter2 != nullptr)
+@@ -327,9 +325,7 @@ void DxgiSpoofing::AttachToAdapter(IUnknown* unkAdapter)
+     if (o_GetDesc3 == nullptr && unkAdapter->QueryInterface(__uuidof(IDXGIAdapter4), (void**) &adapter4) == S_OK)
+     {
+         LOG_DEBUG("Attach to GetDesc3");
+-        o_GetDesc3 = (PFN_GetDesc3) pVTable[18];
+-        DetourAttach(&(PVOID&) o_GetDesc3, hkGetDesc3);
+-        attached[3] = true;
++        attached[3] = arm64ec_hook::HookVTableSlot(pVTable, 18, o_GetDesc3, hkGetDesc3);
+     }
+ 
+     if (adapter4 != nullptr)
+diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Dx12.cpp b/OptiScaler/upscalers/ffx/FFXFeature_Dx12.cpp
+index 54b9b47..b7da5ba 100644
+--- a/OptiScaler/upscalers/ffx/FFXFeature_Dx12.cpp
++++ b/OptiScaler/upscalers/ffx/FFXFeature_Dx12.cpp
+@@ -4,7 +4,9 @@
+ #include <proxies/FfxApi_Proxy.h>
+ #include "FFXFeature_Dx12.h"
+ #include <misc/DeferredRelease.h>
++#include <fsr4/FSR4AneBackend.h>
+ #include <fsr4/FSR4Models.h>
++#include <hooks/D3D12_Hooks.h>
+ #include "MathUtils.h"
+ 
+ using namespace OptiMath;
+@@ -50,7 +52,10 @@ bool FFXFeatureDx12::InitInternal(ID3D12GraphicsCommandList* InCommandList, NVSD
+     if (IsInited())
+         return true;
+ 
+-    return InitFFX(InParameters);
++    const bool ok = InitFFX(InParameters);
++    if (ok && InCommandList != nullptr)
++        D3D12Hooks::HookToCommandListLate(InCommandList);
++    return ok;
+ }
+ 
+ bool FFXFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters)
+@@ -498,7 +503,25 @@ bool FFXFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList,
+     }
+ 
+     LOG_DEBUG("Dispatch!!");
+-    auto result = FfxApiProxy::D3D12_Dispatch(&_context, &params.header);
++    ffxReturnCode_t result = FFX_API_RETURN_OK;
++    if (Version().major >= 4)
++    {
++        if (FSR4AneBackend::CheckHealthAndFallback(Handle()->Id))
++            return true;
++
++        fsr4_ane::Fsr4AneSentinelHeader aneDesc {};
++        aneDesc.width = params.upscaleSize.width;
++        aneDesc.height = params.upscaleSize.height;
++        if (params.reset)
++            aneDesc.flags |= fsr4_ane::kFlagResetHistory;
++
++        FSR4AneBackend::ScopedFfxDispatchGuard aneGuard(InCommandList, aneDesc, Handle()->Id);
++        result = FfxApiProxy::D3D12_Dispatch(&_context, &params.header);
++    }
++    else
++    {
++        result = FfxApiProxy::D3D12_Dispatch(&_context, &params.header);
++    }
+ 
+     if (result != FFX_API_RETURN_OK)
+     {
+@@ -562,6 +585,10 @@ bool FFXFeatureDx12::InitFFX(const NVSDK_NGX_Parameter* InParameters)
+         return false;
+     }
+ 
++    // Belt-and-suspenders: ensure ID3D12Device & ID3D12GraphicsCommandList vtables are hooked
++    // before D3D12_CreateContext runs (especially on ARM64EC where D3D12CreateDevice inline hook may be skipped).
++    D3D12Hooks::HookDevice(Device);
++
+     {
+         ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
+ 
+@@ -621,8 +648,12 @@ bool FFXFeatureDx12::InitFFX(const NVSDK_NGX_Parameter* InParameters)
+ 
+         LOG_DEBUG("_createContext!");
+ 
++        if (Version().major >= 4)
++            FSR4AneBackend::Initialize(Device, _upscalerModule, TargetWidth(), TargetHeight());
++
+         {
+             ScopedSkipHeapCapture skipHeapCapture {};
++            FSR4AneBackend::ScopedFfxContextCreateGuard aneCreateGuard(Version().major >= 4);
+ 
+             auto ret =
+                 _customUpscaler != nullptr
+diff --git a/OptiScaler/wrapped/wrapped_factory.cpp b/OptiScaler/wrapped/wrapped_factory.cpp
+index 7a3e525..104c0e2 100644
+--- a/OptiScaler/wrapped/wrapped_factory.cpp
++++ b/OptiScaler/wrapped/wrapped_factory.cpp
+@@ -89,15 +89,13 @@ static void AttachToAdapter(IDXGIAdapter* adapter)
+     // Get the vtable pointer
+     PVOID* pVTable = *(PVOID**) adapter;
+ 
+-    o_GetParent = (PFN_GetParent) pVTable[6];
+-
+-    // Apply the detour
+-    if (o_GetParent != nullptr)
++    // Apply the hook (ARM64EC-safe vtable patch or x64 Detours)
++    if (pVTable[6] != nullptr)
+     {
+         DetourTransactionBegin();
+         DetourUpdateThread(GetCurrentThread());
+ 
+-        DetourAttach(&(PVOID&) o_GetParent, hkGetParent);
++        arm64ec_hook::HookVTableSlot(pVTable, 6, o_GetParent, hkGetParent);
+ 
+         auto detourResult = DetourTransactionCommit();
+         if (detourResult != NO_ERROR)

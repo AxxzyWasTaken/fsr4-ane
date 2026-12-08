@@ -1,0 +1,20 @@
+# Build outputs
+build/
+**/build/
+*.o
+*.a
+*.so
+*.dll
+*.exe
+
+# Compiled ANE / weight cache artifacts (never commit real weights or .hwx)
+*.hwx
+*.fsr4w
+*.onnx
+*.safetensors
+*.bin
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/

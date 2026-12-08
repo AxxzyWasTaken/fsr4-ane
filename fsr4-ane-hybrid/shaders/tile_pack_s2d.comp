@@ -1,0 +1,82 @@
+#version 460
+// SPDX-License-Identifier: MIT
+//
+// HYBRID_TILE Strip Pre-Pack + 2x2 Space-to-Depth (Borealis Apple G17P FP16):
+//   Packs full-res 7-ch RGBA16F input strip [strip_in_y .. strip_in_y + strip_padded_h)
+//   into 64B-row-aligned planar FP16 [1, 28, dst_h, dst_w] in CRD order
+//   (ane_c = c * 4 + dy * 2 + dx) matching fsr4_pack_s2d.comp bit-for-bit.
+//   Out-of-frame bottom padding rows (when out_h is not aligned to 8) are zero-padded.
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_fp16.glsl"
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D inTex0;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D inTex1;
+
+layout(std430, set = 0, binding = 2) writeonly buffer StripS2DBuf {
+    float16_t data[];
+} dst_buf;
+
+layout(push_constant) uniform TilePackS2DPC {
+    uint out_w;
+    uint out_h;
+    uint strip_in_y;
+    uint strip_padded_h;
+    uint dst_w;
+    uint dst_h;
+    uint dst_row_stride_f16;
+    uint _pad;
+} pc;
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    if (gx >= pc.dst_w || gy >= pc.dst_h) {
+        return;
+    }
+
+    int max_x = int(pc.out_w) - 1;
+    int out_h_i = int(pc.out_h);
+    int px = int(gx * 2u);
+    int py = int(pc.strip_in_y + gy * 2u);
+
+    int x0 = min(px,     max_x);
+    int x1 = min(px + 1, max_x);
+    int y0 = py;
+    int y1 = py + 1;
+
+    bool y0_in = (y0 >= 0 && y0 < out_h_i);
+    bool y1_in = (y1 >= 0 && y1 < out_h_i);
+
+    f16vec4 zero4 = f16vec4(float16_t(0.0));
+    f16vec4 a00 = y0_in ? f16vec4(imageLoad(inTex0, ivec2(x0, y0))) : zero4;
+    f16vec4 a01 = y0_in ? f16vec4(imageLoad(inTex0, ivec2(x1, y0))) : zero4;
+    f16vec4 a10 = y1_in ? f16vec4(imageLoad(inTex0, ivec2(x0, y1))) : zero4;
+    f16vec4 a11 = y1_in ? f16vec4(imageLoad(inTex0, ivec2(x1, y1))) : zero4;
+
+    f16vec4 b00 = y0_in ? f16vec4(imageLoad(inTex1, ivec2(x0, y0))) : zero4;
+    f16vec4 b01 = y0_in ? f16vec4(imageLoad(inTex1, ivec2(x1, y0))) : zero4;
+    f16vec4 b10 = y1_in ? f16vec4(imageLoad(inTex1, ivec2(x0, y1))) : zero4;
+    f16vec4 b11 = y1_in ? f16vec4(imageLoad(inTex1, ivec2(x1, y1))) : zero4;
+
+    for (uint c = 0u; c < 4u; ++c) {
+        uint base_c = c * 4u;
+        dst_buf.data[planar_f16_idx(base_c + 0u, gy, gx, pc.dst_h, pc.dst_row_stride_f16)] = a00[c];
+        dst_buf.data[planar_f16_idx(base_c + 1u, gy, gx, pc.dst_h, pc.dst_row_stride_f16)] = a01[c];
+        dst_buf.data[planar_f16_idx(base_c + 2u, gy, gx, pc.dst_h, pc.dst_row_stride_f16)] = a10[c];
+        dst_buf.data[planar_f16_idx(base_c + 3u, gy, gx, pc.dst_h, pc.dst_row_stride_f16)] = a11[c];
+    }
+
+    for (uint c = 0u; c < 3u; ++c) {
+        uint base_c = (4u + c) * 4u;
+        dst_buf.data[planar_f16_idx(base_c + 0u, gy, gx, pc.dst_h, pc.dst_row_stride_f16)] = b00[c];
+        dst_buf.data[planar_f16_idx(base_c + 1u, gy, gx, pc.dst_h, pc.dst_row_stride_f16)] = b01[c];
+        dst_buf.data[planar_f16_idx(base_c + 2u, gy, gx, pc.dst_h, pc.dst_row_stride_f16)] = b10[c];
+        dst_buf.data[planar_f16_idx(base_c + 3u, gy, gx, pc.dst_h, pc.dst_row_stride_f16)] = b11[c];
+    }
+}

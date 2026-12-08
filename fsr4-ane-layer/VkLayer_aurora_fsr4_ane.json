@@ -1,0 +1,22 @@
+{
+    "file_format_version": "1.2.1",
+    "layer": {
+        "name": "VK_LAYER_AURORA_fsr4_ane",
+        "type": "GLOBAL",
+        "library_path": "./libVkLayer_aurora_fsr4_ane.so",
+        "api_version": "1.4.0",
+        "implementation_version": "1",
+        "description": "Aurora Apple Neural Engine zero-copy FSR 4 U-Net offload layer",
+        "functions": {
+            "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion",
+            "vkGetInstanceProcAddr": "vkGetInstanceProcAddr",
+            "vkGetDeviceProcAddr": "vkGetDeviceProcAddr"
+        },
+        "enable_environment": {
+            "ENABLE_AURORA_FSR4_ANE": "1"
+        },
+        "disable_environment": {
+            "DISABLE_AURORA_FSR4_ANE": "1"
+        }
+    }
+}

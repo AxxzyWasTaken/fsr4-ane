@@ -1,0 +1,24 @@
+; Example OptiScaler.ini for Aurora FSR 4 ANE + Borealis Hybrid Offload
+; Copy this file next to your game executable as OptiScaler.ini alongside
+; OptiScaler.dll (renamed to dxgi.dll or version.dll) and your local AMD
+; FidelityFX FSR 4 DLL (amd_fidelityfx_upscaler_dx12.dll or amdxcffx64.dll).
+
+[Upscalers]
+; Select FidelityFX (FSR 2.3 / 3.1 / 4.x) DX12 upscaler backend
+Dx12Upscaler=ffx
+
+[FSR]
+; Enable FSR 4 model selection on Borealis when VK_LAYER_AURORA_fsr4_ane is active:
+;   1 = FP8 (works with both amd_fidelityfx_upscaler_dx12.dll 4.1.2 and amdxcffx64.dll 4.1.0)
+;   2 = INT8 (pure-DXIL prepass/postpass path in amd_fidelityfx_upscaler_dx12.dll 4.1.2)
+Fsr4GpuSupport=1
+
+; ANE offload mode:
+;   0 = Off
+;   1 = Auto     - Let VK_LAYER_AURORA_fsr4_ane select the fastest path for your chip & resolution
+;   2 = Pure ANE - Force full post-stem U-Net on ANE
+;   3 = Hybrid   - Hybrid GPU + ANE offload
+Fsr4AneMode=1
+
+; Automatically fall back to native FSR 3.1 if ANE or VK_LAYER_AURORA_fsr4_ane is unavailable
+Fsr4AneFallbackToFsr31=true
