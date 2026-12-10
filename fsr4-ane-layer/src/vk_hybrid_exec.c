@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 
 #include "layer_internal.h"
+#include "fsr4_dll_extract.h"
 #include "vk_postpass_spirv.h"
 
 #include "fsr4_stem_s2d_sampled_spv.h"
@@ -370,6 +371,11 @@ int vk_hybrid_resolve_weights_path_preset(
                 return (n > 0 && (size_t)n < out_path_size) ? 0 : -ENAMETOOLONG;
             }
         }
+        /* Try auto-extracting exact preset weights from a loaded AMD FSR 4 DLL into cache_dir. */
+        if (fsr4_dll_auto_extract_to_cache(
+                cache_dir, model_hash, true, preset, out_path, out_path_size) == 0) {
+            return 0;
+        }
         /* Preset 5 (Ultra Performance) has distinct trained weights; never silently mismatch. */
         const char *strict_env = getenv("AURORA_FSR4_ANE_STRICT_PRESET");
         if (preset == 5U || (strict_env && strict_env[0] == '1')) {
@@ -396,6 +402,11 @@ int vk_hybrid_resolve_weights_path_preset(
             int n = snprintf(out_path, out_path_size, "%s", candidates[i]);
             return (n > 0 && (size_t)n < out_path_size) ? 0 : -ENAMETOOLONG;
         }
+    }
+    if (!has_preset &&
+        fsr4_dll_auto_extract_to_cache(
+            cache_dir, model_hash, false, 0U, out_path, out_path_size) == 0) {
+        return 0;
     }
     return -ENOENT;
 }
@@ -2658,6 +2669,9 @@ static bool vk_hybrid_prepare_route_uncached(
 {
     bool quarantined = atomic_load_explicit(&dev->ane.session_quarantined, memory_order_acquire);
     bool has_ane = dev->interop_ready && !quarantined;
+    bool can_parallel_ane = has_ane &&
+                            dev->ane_info.timeline_multibank_supported &&
+                            dev->opaque_timeline_supported;
     bool is_scratch_post_stem = (hdr->flags & FSR4_ANE_FLAG_SCRATCH_POST_STEM) != 0U;
 
     /* 0. Real-game ScratchBuffer post-stem (pass1..pass12, 16->16 @ H/2 x W/2) */
@@ -2730,52 +2744,62 @@ static bool vk_hybrid_prepare_route_uncached(
         }
 
         if (cfg.requested_mode == FSR4_MODE_HYBRID_TILE) {
-            if (has_ane && can_gpu &&
+            if (can_parallel_ane && can_gpu &&
                 try_setup_scratch_hybrid_tile(dev, hdr, tile_frac, halo_px, out_plan)) {
-                out_plan->reason = "explicit scratch post-stem HYBRID_TILE (80% GPU || 20% ANE)";
+                out_plan->reason = "explicit scratch post-stem HYBRID_TILE (GPU || ANE)";
                 return true;
             }
-            if (has_ane && can_gpu && try_setup_hybrid_scale1(dev, hdr, out_plan)) {
-                out_plan->reason = "scratch post-stem HYBRID_TILE -> HYBRID_SCALE1 fallback";
-                return true;
+            if (has_ane && !can_parallel_ane) {
+                layer_log_warn("HYBRID_TILE requires ANE ABI v3.3 timeline_multibank; falling back safely");
             }
             if (can_gpu && try_setup_gpu_fp16(dev, hdr, out_plan)) {
                 out_plan->reason = "scratch post-stem HYBRID_TILE -> GPU_FP16 fallback";
+                return true;
+            }
+            if (has_ane && try_setup_scratch_pure_ane(dev, hdr, geom, out_plan)) {
+                out_plan->reason = "scratch post-stem HYBRID_TILE -> PURE_ANE fallback";
                 return true;
             }
             return false;
         }
 
         /* AUTO for SCRATCH_POST_STEM:
-         * - Never pick a slower path than GPU_FP16 cmat-8x8 on M4 Pro/Max/Ultra.
-         * - Prefer concurrent HYBRID_TILE post-stem (80% GPU || 20% ANE) when a
-         *   post-stem tile .hwx matches, otherwise immediately use GPU_FP16 (universal
-         *   at any resolution/aspect/DRS).
+         * - Only select concurrent HYBRID_TILE (GPU || ANE) when the kernel actually
+         *   supports ABI v3.3 timeline_multibank AND resolution > 1080p (at <=1080p
+         *   GPU_FP16 cmat-8x8 beats both serial ANE and tile split, and ABI v3.2
+         *   cannot run parallel GPU||ANE safely).
+         * - Otherwise prefer GPU_FP16 (cmat-8x8) on >=16c or cmat-capable GPUs when
+         *   weights are present/auto-extracted, falling back to PURE_ANE.
+         * - On <16c GPUs without cmat-8x8, prefer PURE_ANE then GPU_FP16.
          */
         uint64_t pixels = (uint64_t)hdr->width * (uint64_t)hdr->height;
-        bool prefer_tile = has_ane && can_gpu &&
+        bool prefer_tile = can_parallel_ane && can_gpu &&
                            (dev->gpu_cores >= 16U) &&
-                           (pixels >= (1280ULL * 720ULL));
+                           (pixels > (1920ULL * 1080ULL));
         if (prefer_tile &&
             try_setup_scratch_hybrid_tile(dev, hdr, tile_frac, halo_px, out_plan)) {
-            out_plan->reason = "AUTO scratch post-stem: concurrent HYBRID_TILE (core-scaled GPU || ANE)";
+            out_plan->reason = "AUTO scratch post-stem: concurrent HYBRID_TILE (ABI v3.3 GPU || ANE)";
             return true;
         }
-        if (has_ane && dev->gpu_cores < 16U &&
+        if (has_ane && dev->gpu_cores < 16U && !dev->gpu_cmat_f16_8x8 &&
             try_setup_scratch_pure_ane(dev, hdr, geom, out_plan)) {
-            out_plan->reason = "AUTO scratch post-stem: base GPU (<16c) -> PURE_ANE";
+            out_plan->reason = "AUTO scratch post-stem: base GPU (<16c, no cmat) -> PURE_ANE";
             return true;
         }
         if (can_gpu && (dev->gpu_cores >= 16U || dev->gpu_cmat_f16_8x8 || !has_ane)) {
             if (try_setup_gpu_fp16(dev, hdr, out_plan)) {
                 out_plan->reason = has_ane
-                                       ? "AUTO scratch post-stem: GPU_FP16 (universal fast path)"
+                                       ? "AUTO scratch post-stem: GPU_FP16 (fast path)"
                                        : "AUTO scratch post-stem: ANE unavailable -> GPU_FP16";
                 return true;
             }
         }
         if (has_ane && try_setup_scratch_pure_ane(dev, hdr, geom, out_plan)) {
             out_plan->reason = "AUTO scratch post-stem: PURE_ANE";
+            return true;
+        }
+        if (can_gpu && try_setup_gpu_fp16(dev, hdr, out_plan)) {
+            out_plan->reason = "AUTO scratch post-stem: GPU_FP16 fallback";
             return true;
         }
         if (can_gpu && try_setup_gpu_fp16(dev, hdr, out_plan)) {
@@ -2853,12 +2877,19 @@ static bool vk_hybrid_prepare_route_uncached(
     }
 
     if (cfg.requested_mode == FSR4_MODE_HYBRID_TILE) {
-        if (has_ane && can_gpu && try_setup_hybrid_tile(dev, hdr, tile_frac, halo_px, out_plan)) {
+        if (can_parallel_ane && can_gpu && try_setup_hybrid_tile(dev, hdr, tile_frac, halo_px, out_plan)) {
             out_plan->reason = "explicit HYBRID_TILE";
             return true;
         }
-        if (!has_ane && can_gpu && try_setup_gpu_fp16(dev, hdr, out_plan)) {
-            out_plan->reason = "HYBRID_TILE -> GPU_FP16 fallback (ANE unavailable)";
+        if (has_ane && !can_parallel_ane) {
+            layer_log_warn("HYBRID_TILE requires ANE ABI v3.3 timeline_multibank; falling back safely");
+        }
+        if (can_gpu && try_setup_gpu_fp16(dev, hdr, out_plan)) {
+            out_plan->reason = "HYBRID_TILE -> GPU_FP16 fallback";
+            return true;
+        }
+        if (has_ane && try_setup_pure_ane(dev, hdr, geom, out_plan)) {
+            out_plan->reason = "HYBRID_TILE -> PURE_ANE fallback";
             return true;
         }
         return false;
@@ -2891,11 +2922,17 @@ static bool vk_hybrid_prepare_route_uncached(
     }
 
     uint64_t pixels = (uint64_t)hdr->width * (uint64_t)hdr->height;
-    bool prefer_tile = can_gpu && (dev->gpu_cores >= 16U) && (pixels >= (1280ULL * 720ULL));
+    bool prefer_tile = can_parallel_ane && can_gpu &&
+                       (dev->gpu_cores >= 16U) &&
+                       (pixels > (1920ULL * 1080ULL));
 
     if (prefer_tile) {
         if (try_setup_hybrid_tile(dev, hdr, tile_frac, halo_px, out_plan)) {
-            out_plan->reason = "AUTO: Pro/Max >=1080p concurrent HYBRID_TILE (80% GPU + 20% ANE)";
+            out_plan->reason = "AUTO: Pro/Max >1080p concurrent HYBRID_TILE (ABI v3.3 GPU || ANE)";
+            return true;
+        }
+        if (try_setup_gpu_fp16(dev, hdr, out_plan)) {
+            out_plan->reason = "AUTO: Pro/Max >1080p fallback GPU_FP16";
             return true;
         }
         if (try_setup_hybrid_scale1(dev, hdr, out_plan)) {
@@ -2906,15 +2943,17 @@ static bool vk_hybrid_prepare_route_uncached(
             out_plan->reason = "AUTO: fallback PURE_ANE";
             return true;
         }
-        if (try_setup_gpu_fp16(dev, hdr, out_plan)) {
-            out_plan->reason = "AUTO: no matching HWX -> GPU_FP16";
-            return true;
-        }
         return false;
     }
 
+    if (can_gpu && (dev->gpu_cmat_f16_8x8 || dev->gpu_cores >= 16U) &&
+        try_setup_gpu_fp16(dev, hdr, out_plan)) {
+        out_plan->reason = "AUTO: GPU_FP16 (fast path)";
+        return true;
+    }
+
     /* Follow fsr4_hybrid_select_mode() recommendation first, then cascade cleanly */
-    if (dec.mode == FSR4_MODE_HYBRID_TILE && can_gpu &&
+    if (dec.mode == FSR4_MODE_HYBRID_TILE && can_parallel_ane && can_gpu &&
         try_setup_hybrid_tile(dev, hdr, tile_frac, halo_px, out_plan)) {
         out_plan->reason = dec.reason;
         return true;
@@ -2951,6 +2990,9 @@ bool vk_hybrid_prepare_route(
     uint64_t model_hash = ((uint64_t)hdr->model_hash_hi << 32) | (uint64_t)hdr->model_hash_lo;
     bool quarantined = atomic_load_explicit(&dev->ane.session_quarantined, memory_order_acquire);
     bool interop_ready = dev->interop_ready;
+    bool can_parallel_ane = interop_ready && !quarantined &&
+                            dev->ane_info.timeline_multibank_supported &&
+                            dev->opaque_timeline_supported;
 
     /* Snapshot ANE loaded state briefly under ane_lock (respects lock hierarchy: never nest ane_lock + hs->lock) */
     uint64_t ane_gen = 0ULL;
@@ -2990,6 +3032,9 @@ bool vk_hybrid_prepare_route(
             rc->output_is_buffer == res->output_is_buffer &&
             rc->quarantined == quarantined &&
             rc->interop_ready == interop_ready &&
+            rc->can_parallel_ane == can_parallel_ane &&
+            rc->gpu_cores == dev->gpu_cores &&
+            rc->gpu_cmat_f16_8x8 == dev->gpu_cmat_f16_8x8 &&
             rc->ane_program_gen == ane_gen &&
             rc->ane_program_loaded == ane_loaded &&
             rc->ane_loaded_mode == ane_lmode &&
@@ -3045,6 +3090,9 @@ bool vk_hybrid_prepare_route(
         rc->output_is_buffer = res->output_is_buffer;
         rc->quarantined = quarantined;
         rc->interop_ready = interop_ready;
+        rc->can_parallel_ane = can_parallel_ane;
+        rc->gpu_cores = dev->gpu_cores;
+        rc->gpu_cmat_f16_8x8 = dev->gpu_cmat_f16_8x8;
         rc->ane_program_gen = ane_gen;
         rc->ane_program_loaded = ane_loaded;
         rc->ane_loaded_mode = ane_lmode;

@@ -3,6 +3,7 @@
 
 #include "ane_h16_runtime.h"
 #include "fsr4_ane_protocol.h"
+#include "fsr4_dll_extract.h"
 #include "layer_internal.h"
 #include "vk_postpass_spirv.h"
 
@@ -3829,6 +3830,8 @@ static void test_hybrid_tile_and_scale1_submit_paths(void) {
     VkSemaphore caller_sig = (VkSemaphore)(uintptr_t)0x9910ULL;
 
     /* 1. HYBRID_TILE at 1080p: prime loaded ANE program for 960x124 tile strip (248px padded_h) */
+    dd->ane_info.timeline_multibank_supported = true;
+    dd->opaque_timeline_supported = true;
     dd->ane.loaded_mode = FSR4_ANE_MODE_HYBRID_TILE;
     dd->ane.loaded_grid_w = 960U;
     dd->ane.loaded_grid_h = 124U;
@@ -4584,15 +4587,18 @@ static void test_scratch_post_stem_routes_and_submits(void) {
     CHECK(g_rm.last_v1_cmds[1][0] == dd->hybrid.slots[0].cmd_s1_dec);
     CHECK(g_rm.last_v1_cmds[1][1] == cb->split_cmd_post);
 
-    /* 4. AUTO WITH post_stem_tile .hwx -> concurrent HYBRID_TILE (80% GPU || 20% ANE)! */
+    /* 4. Explicit HYBRID_TILE WITH ABI v3.3 + post_stem_tile .hwx -> concurrent HYBRID_TILE (80% GPU || 20% ANE)! */
     create_dummy_file(ps_tile_hwx);
+    dd->ane_info.timeline_multibank_supported = true;
+    dd->opaque_timeline_supported = true;
     dd->ane.loaded_mode = FSR4_ANE_MODE_HYBRID_TILE;
     dd->ane.loaded_grid_w = 960U;
     dd->ane.loaded_grid_h = 124U;
     dd->ane.loaded_ane_in_c = 16U;
     dd->ane.loaded_ane_out_c = 16U;
 
-    unsetenv("AURORA_FSR4_ANE_MODE");
+    /* At 1080p, AUTO prefers fast GPU_FP16; explicit HYBRID_TILE uses the 1080p tile .hwx */
+    setenv("AURORA_FSR4_ANE_MODE", "tile", 1);
     CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
     record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 1920U, 1080U,
                                  stride_4k, res1_fp8, 4U,
@@ -4602,6 +4608,7 @@ static void test_scratch_post_stem_routes_and_submits(void) {
     CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
     CHECK(cb->sentinel_route.ane_geom.ane_in_channels == 16U);
     CHECK(cb->sentinel_route.ane_geom.ane_out_channels == 16U);
+    unsetenv("AURORA_FSR4_ANE_MODE");
 
     g_rm.submit_v2_calls = 0U;
     g_rm.timeline_exec_calls = 0U;
@@ -5035,6 +5042,9 @@ static void test_p3_micro_cleanups(void) {
     const uint32_t res1_fp8 = fsr4_ane_pack_scratch_reserved1(1U, 1U, FSR4_ANE_SCRATCH_FMT_FP8_E4M3FN);
     const VkDeviceSize slice_bytes = (VkDeviceSize)stride_4k * 543ULL;
 
+    dd->ane_info.timeline_multibank_supported = true;
+    dd->opaque_timeline_supported = true;
+    setenv("AURORA_FSR4_ANE_MODE", "tile", 1);
     CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
     record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 1920U, 1080U,
                                  stride_4k, res1_fp8, 42U,
@@ -5042,6 +5052,7 @@ static void test_p3_micro_cleanups(void) {
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
     TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
     CHECK(cb && cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
+    unsetenv("AURORA_FSR4_ANE_MODE");
 
     /* Submit 4 frames with NON-NULL caller_fence so slot 0 wraps around and recycles via tl_slot_done */
     VkCommandBufferSubmitInfo cbsi = {
@@ -6681,7 +6692,10 @@ static void test_odd_dim_1728x1117_ane_tile(void) {
     };
     VkFence caller_fence = (VkFence)(uintptr_t)0xFA10ULL;
 
-    /* 3. 1728x1117 @ 0.80 AUTO + postpass BDA: unlocks ANE HYBRID_TILE 864x128 with exact s1_h=559 bounds */
+    /* 3. 1728x1117 @ 0.80 explicit HYBRID_TILE + postpass BDA: unlocks ANE HYBRID_TILE 864x128 with exact s1_h=559 bounds */
+    dd->ane_info.timeline_multibank_supported = true;
+    dd->opaque_timeline_supported = true;
+    setenv("AURORA_FSR4_ANE_MODE", "tile", 1);
     g_rm.timeline_exec_calls = 0U;
     g_rm.head_bda_gpu_count = 0U;
     g_rm.head_bda_ane_count = 0U;
@@ -6900,6 +6914,7 @@ static void test_odd_dim_1728x1117_ane_tile(void) {
     }
 
     pfn_dp(dev, orig_pp_pipe, NULL);
+    unsetenv("AURORA_FSR4_ANE_MODE");
     unsetenv("AURORA_FSR4_ANE_GPU_FRACTION");
     unsetenv("AURORA_FSR4_ANE_CACHE_DIR");
     pfn_dd(dev, NULL);
@@ -6908,6 +6923,321 @@ static void test_odd_dim_1728x1117_ane_tile(void) {
     unlink(ps_864x128);
     unlink(ps_864x184);
     unlink(img_864x128);
+    rmdir(dir);
+}
+
+static void write_u16_le_test(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+static void write_u32_le_test(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static void write_u64_le_test(uint8_t *p, uint64_t v) {
+    write_u32_le_test(p, (uint32_t)(v & 0xFFFFFFFFULL));
+    write_u32_le_test(p + 4, (uint32_t)(v >> 32));
+}
+
+static void write_f32_le_test(uint8_t *p, float v) {
+    uint32_t u = 0U;
+    memcpy(&u, &v, sizeof(u));
+    write_u32_le_test(p, u);
+}
+
+/* Build a minimal valid PE32+ DLL image containing a 6-preset switch in .text
+ * and a valid 131072-byte FP8 InitializerBuffer in .rdata. */
+static bool create_synthetic_fsr4_dll(const char *path) {
+    const uint32_t hdr_size   = 0x0400U;
+    const uint32_t text_off   = 0x0400U;
+    const uint32_t text_rva   = 0x1000U;
+    const uint32_t text_size  = 0x0200U;
+    const uint32_t rdata_off  = 0x0600U;
+    const uint32_t rdata_rva  = 0x2000U;
+    const uint32_t blob_size  = 131072U;
+    const uint32_t rdata_size = 0x0100U + blob_size;
+    const size_t total_size   = (size_t)rdata_off + (size_t)rdata_size;
+
+    uint8_t *buf = (uint8_t *)calloc(1U, total_size);
+    if (!buf) {
+        return false;
+    }
+
+    /* DOS header -> PE header at 0x80 */
+    buf[0] = 'M';
+    buf[1] = 'Z';
+    write_u32_le_test(buf + 0x3C, 0x80U);
+
+    uint8_t *pe = buf + 0x80U;
+    pe[0] = 'P'; pe[1] = 'E'; pe[2] = 0; pe[3] = 0;
+    write_u16_le_test(pe + 4, 0x8664U); /* AMD64 */
+    write_u16_le_test(pe + 6, 2U);      /* 2 sections */
+    write_u16_le_test(pe + 20, 0xF0U);  /* Optional header size */
+
+    uint8_t *opt = pe + 24U;
+    write_u16_le_test(opt + 0, 0x020BU);                 /* PE32+ */
+    write_u64_le_test(opt + 24, 0x180000000ULL);         /* ImageBase */
+    write_u32_le_test(opt + 56, 0x30000U);               /* SizeOfImage */
+    write_u32_le_test(opt + 60, hdr_size);
+
+    /* Section 0: .text (executable) */
+    uint8_t *s0 = opt + 0xF0U;
+    memcpy(s0, ".text", 5U);
+    write_u32_le_test(s0 + 8, text_size);
+    write_u32_le_test(s0 + 12, text_rva);
+    write_u32_le_test(s0 + 16, text_size);
+    write_u32_le_test(s0 + 20, text_off);
+    write_u32_le_test(s0 + 36, 0x60000020U);
+
+    /* Section 1: .rdata (read-only data) */
+    uint8_t *s1 = s0 + 40U;
+    memcpy(s1, ".rdata", 6U);
+    write_u32_le_test(s1 + 8, rdata_size);
+    write_u32_le_test(s1 + 12, rdata_rva);
+    write_u32_le_test(s1 + 16, rdata_size);
+    write_u32_le_test(s1 + 20, rdata_off);
+    write_u32_le_test(s1 + 36, 0x40000040U);
+
+    /* .text: 6-preset switch at text_off + 0:
+     *   0x00: 83 F8 05              cmp eax, 5
+     *   0x03: 8B 84 82 <jt_rva>     mov eax, [rdx + rax*4 + jt_rva]
+     *   0x0A: 48 01 D0              add rax, rdx
+     *   0x0D: FF E0                 jmp rax
+     *   case i at text_off + 0x20 + i*0x10:
+     *     48 8D 05 <rel32_to_blob>  lea rax, [rip + rel32]
+     *     BA 00 00 02 00            mov edx, 131072
+     *     C3                        ret
+     */
+    uint8_t *code = buf + text_off;
+    const uint32_t jt_rva = rdata_rva;
+    const uint32_t blob_rva = rdata_rva + 0x0100U;
+    code[0] = 0x83U; code[1] = 0xF8U; code[2] = 0x05U;
+    code[3] = 0x8BU; code[4] = 0x84U; code[5] = 0x82U;
+    write_u32_le_test(code + 6, jt_rva);
+    code[10] = 0x48U; code[11] = 0x01U; code[12] = 0xD0U;
+    code[13] = 0xFFU; code[14] = 0xE0U;
+
+    for (uint32_t i = 0U; i < 6U; ++i) {
+        uint32_t case_off_in_sec = 0x20U + i * 0x10U;
+        uint32_t case_rva = text_rva + case_off_in_sec;
+        write_u32_le_test(buf + rdata_off + i * 4U, case_rva);
+        uint8_t *c = code + case_off_in_sec;
+        int32_t rel = (int32_t)((int64_t)blob_rva - (int64_t)(case_rva + 7U));
+        c[0] = 0x48U; c[1] = 0x8DU; c[2] = 0x05U;
+        write_u32_le_test(c + 3, (uint32_t)rel);
+        c[7] = 0xBAU;
+        write_u32_le_test(c + 8, blob_size);
+        c[12] = 0xC3U;
+    }
+
+    /* .rdata blob at rdata_off + 0x0100: valid FP8 InitializerBuffer signature */
+    uint8_t *blob = buf + rdata_off + 0x0100U;
+    /* Stem FP16 weights [0..1024): finite non-zero values (0x3800 = 0.5f) */
+    for (uint32_t i = 0U; i < 512U; ++i) {
+        write_u16_le_test(blob + i * 2U, (i % 8U < 7U) ? 0x3800U : 0x0000U);
+    }
+    /* Stem FP32 bias [1024..1088): 0.25f -> FP16 0x3400 */
+    for (uint32_t i = 0U; i < 16U; ++i) {
+        write_f32_le_test(blob + 1024U + i * 4U, 0.25f);
+    }
+    /* Enc1 b0 c3x3 FP32 bias [3456..3520): finite non-zero FP32 (0.125f = 0x3E000000 > 1e6 as int32) */
+    for (uint32_t i = 0U; i < 16U; ++i) {
+        write_f32_le_test(blob + 3456U + i * 4U, 0.125f);
+    }
+    /* Fill a few FP8 weight bytes (0x38 = 1.0 in E4M3FN) */
+    blob[1152U] = 0x38U;
+
+    FILE *fp = fopen(path, "wb");
+    bool ok = fp && (fwrite(buf, 1U, total_size, fp) == total_size);
+    if (fp) {
+        fclose(fp);
+    }
+    free(buf);
+    return ok;
+}
+
+static void test_abi_v32_gate_and_auto_route_order(void) {
+    const char *tmp_base = getenv("TMPDIR");
+    if (!tmp_base || tmp_base[0] == '\0') tmp_base = "/tmp";
+    char dir[256];
+    snprintf(dir, sizeof(dir), "%s/fsr4_v32gate_XXXXXX", tmp_base);
+    CHECK(mkdtemp(dir) != NULL);
+
+    char wpath[384], ps_1080_tile[384], ps_3456_tile[384], ps_3456_pro[384], ps_1080_pure[384];
+    snprintf(wpath, sizeof(wpath), "%s/fsr4_default.fsr4w", dir);
+    snprintf(ps_1080_tile, sizeof(ps_1080_tile), "%s/fsr4_default_h16_post_stem_tile_960x124.hwx", dir);
+    snprintf(ps_3456_tile, sizeof(ps_3456_tile), "%s/fsr4_default_h16_post_stem_tile_1728x240.hwx", dir);
+    snprintf(ps_3456_pro, sizeof(ps_3456_pro), "%s/fsr4_default_h16_post_stem_tile_1728x576.hwx", dir);
+    snprintf(ps_1080_pure, sizeof(ps_1080_pure), "%s/fsr4_default_h16_post_stem_960x540.hwx", dir);
+    {
+        fsr4_hybrid_weights_t syn;
+        CHECK(fsr4_hybrid_weights_init_synthetic(256U, &syn));
+        CHECK(fsr4_hybrid_save_weights_cache(&syn, wpath));
+        fsr4_hybrid_weights_free(&syn);
+    }
+    create_dummy_file(ps_1080_tile);
+    create_dummy_file(ps_3456_tile);
+    create_dummy_file(ps_3456_pro);
+    create_dummy_file(ps_1080_pure);
+
+    setenv("AURORA_FSR4_ANE_CACHE_DIR", dir, 1);
+    unsetenv("AURORA_FSR4_ANE_MODE");
+    unsetenv("AURORA_FSR4_ANE_GPU_FRACTION");
+    unsetenv("AURORA_FSR4_ANE_WSPLIT");
+
+    VkInstance inst = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue q = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    DeviceData *dd = setup_rich_mock_device(true, 6U, &inst, &dev, &q, &pool);
+    CHECK(dd != NULL);
+    dd->ane_info.chip_family = DRM_ANE_CHIP_H16;
+    dd->gpu_fp16_supported = true;
+    dd->gpu_cmat_f16_8x8 = true;
+    dd->bda_supported = true;
+    dd->shader_int64_supported = true;
+    dd->interop_ready = true;
+    dd->ane.program_loaded = true;
+    dd->ane.loaded_mode = FSR4_ANE_MODE_HYBRID_TILE;
+    dd->ane.loaded_grid_w = 1728U;
+    dd->ane.loaded_grid_h = 240U;
+    dd->ane.loaded_ane_in_c = 16U;
+    dd->ane.loaded_ane_out_c = 16U;
+    dd->ane.loaded_model_hash = 0ULL;
+
+    PFN_vkAllocateCommandBuffers pfn_acb = (PFN_vkAllocateCommandBuffers)vkGetDeviceProcAddr(dev, "vkAllocateCommandBuffers");
+    PFN_vkBeginCommandBuffer pfn_bcb = (PFN_vkBeginCommandBuffer)vkGetDeviceProcAddr(dev, "vkBeginCommandBuffer");
+    PFN_vkEndCommandBuffer pfn_ecb = (PFN_vkEndCommandBuffer)vkGetDeviceProcAddr(dev, "vkEndCommandBuffer");
+    PFN_vkDestroyDevice pfn_dd = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(dev, "vkDestroyDevice");
+    PFN_vkDestroyInstance pfn_di = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(inst, "vkDestroyInstance");
+
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1U,
+    };
+    CHECK(pfn_acb(dev, &cbai, &cmd) == VK_SUCCESS);
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkBuffer scratch_buf = (VkBuffer)(uintptr_t)0xC001ULL;
+    VkBuffer status_buf = (VkBuffer)(uintptr_t)0xC002ULL;
+    const uint32_t stride_4k = 30752U;
+    const uint32_t res1_fp8 = fsr4_ane_pack_scratch_reserved1(1U, 1U, FSR4_ANE_SCRATCH_FMT_FP8_E4M3FN);
+    const VkDeviceSize slice_bytes = (VkDeviceSize)stride_4k * 1120ULL;
+
+    /* 1. ABI v3.2 (timeline_multibank_supported=false) at 3456x2234 AUTO -> MUST NOT pick HYBRID_TILE (picks GPU_FP16) */
+    dd->gpu_cores = 32U;
+    dd->ane_info.timeline_multibank_supported = false;
+    dd->opaque_timeline_supported = false;
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 3456U, 2234U,
+                                 stride_4k, res1_fp8, 1U,
+                                 scratch_buf, 0ULL, slice_bytes, 66547328ULL, slice_bytes, status_buf);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+    TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
+    CHECK(cb && cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
+
+    /* 2. ABI v3.2 explicit HYBRID_TILE -> safely falls back to GPU_FP16 instead of hanging */
+    setenv("AURORA_FSR4_ANE_MODE", "tile", 1);
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 3456U, 2234U,
+                                 stride_4k, res1_fp8, 2U,
+                                 scratch_buf, 0ULL, slice_bytes, 66547328ULL, slice_bytes, status_buf);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+    CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
+    unsetenv("AURORA_FSR4_ANE_MODE");
+
+    /* 3. ABI v3.3 at 1920x1080 AUTO with cmat-8x8 -> picks faster GPU_FP16 (not HYBRID_TILE, not PURE_ANE) */
+    dd->ane_info.timeline_multibank_supported = true;
+    dd->opaque_timeline_supported = true;
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 1920U, 1080U,
+                                 stride_4k, res1_fp8, 3U,
+                                 scratch_buf, 0ULL, slice_bytes, 66547328ULL, slice_bytes, status_buf);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+    CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
+
+    /* 4. ABI v3.3 at 3456x2234 AUTO on 32c Max -> picks HYBRID_TILE @ 0.80 */
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 3456U, 2234U,
+                                 stride_4k, res1_fp8, 4U,
+                                 scratch_buf, 0ULL, slice_bytes, 66547328ULL, slice_bytes, status_buf);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+    CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
+    CHECK(cb->sentinel_route.tile_plan.split_y == 1792U);
+
+    /* 5. ABI v3.3 at 3456x2234 AUTO on 16c Pro -> core-scales HYBRID_TILE to 0.50 */
+    dd->gpu_cores = 16U;
+    dd->ane.loaded_grid_h = 576U;
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 3456U, 2234U,
+                                 stride_4k, res1_fp8, 5U,
+                                 scratch_buf, 0ULL, slice_bytes, 66547328ULL, slice_bytes, status_buf);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+    CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
+    CHECK(cb->sentinel_route.tile_plan.split_y == 1120U);
+
+    unsetenv("AURORA_FSR4_ANE_CACHE_DIR");
+    pfn_dd(dev, NULL);
+    pfn_di(inst, NULL);
+    unlink(wpath);
+    unlink(ps_1080_tile);
+    unlink(ps_3456_tile);
+    unlink(ps_3456_pro);
+    unlink(ps_1080_pure);
+    rmdir(dir);
+}
+
+static void test_dll_auto_extract_fsr4w(void) {
+    const char *tmp_base = getenv("TMPDIR");
+    if (!tmp_base || tmp_base[0] == '\0') tmp_base = "/tmp";
+    char dir[256];
+    snprintf(dir, sizeof(dir), "%s/fsr4_dllextract_XXXXXX", tmp_base);
+    CHECK(mkdtemp(dir) != NULL);
+
+    char dll_path[384], resolved[512];
+    snprintf(dll_path, sizeof(dll_path), "%s/amdxcffx64.dll", dir);
+    CHECK(create_synthetic_fsr4_dll(dll_path));
+
+    fsr4_dll_extract_reset_cache();
+    setenv("AURORA_FSR4_DLL", dll_path, 1);
+    unsetenv("AURORA_FSR4_ANE_WEIGHTS");
+
+    /* Resolve into an EMPTY cache dir -> must auto-extract fsr4_default_p1.fsr4w! */
+    bool used_fb = false;
+    int err = vk_hybrid_resolve_weights_path_preset(
+        dir, 0ULL, true, 1U, &used_fb, resolved, sizeof(resolved));
+    CHECK(err == 0);
+    CHECK(used_fb == false);
+    CHECK(strstr(resolved, "fsr4_default_p1.fsr4w") != NULL);
+
+    /* Validate extracted .fsr4w loads cleanly with exact 39 layers & FNV-1a checksum */
+    fsr4_hybrid_weights_t w;
+    CHECK(fsr4_hybrid_load_weights_dir(resolved, &w));
+    CHECK(w.blob != NULL && w.blob_bytes >= 125040U * 2U && w.from_real_weights);
+    uint16_t stem_w0 = 0U, stem_b0 = 0U;
+    memcpy(&stem_w0, w.blob + w.layers[0].w_off, sizeof(stem_w0));
+    memcpy(&stem_b0, w.blob + w.layers[0].b_off, sizeof(stem_b0));
+    CHECK(stem_w0 == 0x3800U); /* 0.5f FP16 stem weight round-trip */
+    CHECK(stem_b0 == 0x3400U); /* 0.25f FP16 stem bias round-trip */
+    fsr4_hybrid_weights_free(&w);
+
+    /* Negative-cache check when AURORA_FSR4_DLL points at nonexistent file */
+    fsr4_dll_extract_reset_cache();
+    setenv("AURORA_FSR4_DLL", "/nonexistent/amdxcffx64.dll", 1);
+    unlink(resolved);
+    err = vk_hybrid_resolve_weights_path_preset(
+        dir, 0ULL, true, 5U, &used_fb, resolved, sizeof(resolved));
+    CHECK(err == -ENOENT);
+
+    unsetenv("AURORA_FSR4_DLL");
+    fsr4_dll_extract_reset_cache();
+    unlink(dll_path);
     rmdir(dir);
 }
 
@@ -6949,6 +7279,8 @@ int main(void) {
     RUN_TEST(test_postpass_spirv_patcher_and_guards);
     RUN_TEST(test_postpass_cmat_layer_e2e_routes);
     RUN_TEST(test_odd_dim_1728x1117_ane_tile);
+    RUN_TEST(test_abi_v32_gate_and_auto_route_order);
+    RUN_TEST(test_dll_auto_extract_fsr4w);
 
     printf("\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

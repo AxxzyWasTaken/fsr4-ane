@@ -99,6 +99,9 @@ typedef struct VkHybridRouteCache {
     bool              output_is_buffer;
     bool              quarantined;
     bool              interop_ready;
+    bool              can_parallel_ane;
+    uint32_t          gpu_cores;
+    bool              gpu_cmat_f16_8x8;
     uint64_t          ane_program_gen;
     bool              ane_program_loaded;
     uint16_t          ane_loaded_mode;

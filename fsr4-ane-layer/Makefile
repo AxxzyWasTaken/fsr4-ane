@@ -43,6 +43,7 @@ E2E_SPV_HEADERS := $(E2E_GEN_DIR)/e2e_pre_marker_spv.h \
                    $(E2E_GEN_DIR)/e2e_scratch_post_marker_spv.h
 
 LAYER_SRCS    := src/ane_h16_runtime.c \
+                 src/fsr4_dll_extract.c \
                  src/vk_dispatch.c \
                  src/vk_ane_interop.c \
                  src/vk_hybrid_exec.c \
@@ -154,6 +155,7 @@ $(E2E_GEN_DIR)/%_spv.h: $(E2E_GEN_DIR)/%.spv shaders/spv_to_c.py
 LAYER_HDRS    := include/fsr4_ane_protocol.h \
                  include/ane_accel_uapi.h \
                  src/ane_h16_runtime.h \
+                 src/fsr4_dll_extract.h \
                  src/vk_hybrid_exec.h \
                  src/vk_postpass_spirv.h \
                  src/layer_internal.h
