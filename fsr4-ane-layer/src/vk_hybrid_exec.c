@@ -2630,6 +2630,25 @@ static bool try_setup_gpu_fp16(
     return true;
 }
 
+static float default_tile_gpu_fraction_for_cores(uint32_t gpu_cores) {
+    /*
+     * H16 ANE throughput is fixed across base/Pro/Max SKUs while Borealis GPU
+     * throughput scales with core count. Calibrated on M4 Max (32c -> 0.80);
+     * scale down on Pro/base GPUs so the slower GPU does not stay bottlenecked
+     * while the ANE sits underloaded.
+     */
+    if (gpu_cores >= 30U) {
+        return 0.80f;
+    }
+    if (gpu_cores >= 24U) {
+        return 0.70f;
+    }
+    if (gpu_cores >= 16U) {
+        return 0.50f;
+    }
+    return 0.35f;
+}
+
 static bool vk_hybrid_prepare_route_uncached(
     DeviceData *dev,
     const Fsr4AneSentinelHeader *hdr,
@@ -2670,11 +2689,13 @@ static bool vk_hybrid_prepare_route_uncached(
         fsr4_hybrid_policy_decision_t dec = fsr4_hybrid_select_mode(
             hdr->width, hdr->height, dev->gpu_cores, has_ane, &cfg);
 
-        float tile_frac = (dec.gpu_fraction > 0.0f && dec.gpu_fraction < 1.0f)
-                              ? dec.gpu_fraction
-                              : ((cfg.gpu_fraction_override > 0.0f && cfg.gpu_fraction_override < 1.0f)
-                                     ? cfg.gpu_fraction_override
-                                     : 0.80f);
+        float default_tile_frac = default_tile_gpu_fraction_for_cores(dev->gpu_cores);
+        float tile_frac = (cfg.gpu_fraction_override > 0.0f && cfg.gpu_fraction_override < 1.0f)
+                              ? cfg.gpu_fraction_override
+                              : ((dec.gpu_fraction > 0.0f && dec.gpu_fraction < 1.0f &&
+                                  dev->gpu_cores >= 30U)
+                                     ? dec.gpu_fraction
+                                     : default_tile_frac);
         uint32_t halo_px = dec.halo_px ? dec.halo_px : FSR4_TILE_DEFAULT_HALO_PX;
         bool can_gpu = dev->gpu_fp16_supported &&
                        hdr->in_channels == 16U &&
@@ -2737,7 +2758,12 @@ static bool vk_hybrid_prepare_route_uncached(
                            (pixels >= (1280ULL * 720ULL));
         if (prefer_tile &&
             try_setup_scratch_hybrid_tile(dev, hdr, tile_frac, halo_px, out_plan)) {
-            out_plan->reason = "AUTO scratch post-stem: concurrent HYBRID_TILE (80% GPU || 20% ANE)";
+            out_plan->reason = "AUTO scratch post-stem: concurrent HYBRID_TILE (core-scaled GPU || ANE)";
+            return true;
+        }
+        if (has_ane && dev->gpu_cores < 16U &&
+            try_setup_scratch_pure_ane(dev, hdr, geom, out_plan)) {
+            out_plan->reason = "AUTO scratch post-stem: base GPU (<16c) -> PURE_ANE";
             return true;
         }
         if (can_gpu && (dev->gpu_cores >= 16U || dev->gpu_cmat_f16_8x8 || !has_ane)) {
@@ -2796,11 +2822,13 @@ static bool vk_hybrid_prepare_route_uncached(
     fsr4_hybrid_policy_decision_t dec = fsr4_hybrid_select_mode(
         hdr->width, hdr->height, dev->gpu_cores, has_ane, &cfg);
 
-    float tile_frac = (dec.gpu_fraction > 0.0f && dec.gpu_fraction < 1.0f)
-                          ? dec.gpu_fraction
-                          : ((cfg.gpu_fraction_override > 0.0f && cfg.gpu_fraction_override < 1.0f)
-                                 ? cfg.gpu_fraction_override
-                                 : 0.80f);
+    float default_tile_frac = default_tile_gpu_fraction_for_cores(dev->gpu_cores);
+    float tile_frac = (cfg.gpu_fraction_override > 0.0f && cfg.gpu_fraction_override < 1.0f)
+                          ? cfg.gpu_fraction_override
+                          : ((dec.gpu_fraction > 0.0f && dec.gpu_fraction < 1.0f &&
+                              dev->gpu_cores >= 30U)
+                                 ? dec.gpu_fraction
+                                 : default_tile_frac);
     uint32_t halo_px = dec.halo_px ? dec.halo_px : FSR4_TILE_DEFAULT_HALO_PX;
 
     bool can_gpu = dev->gpu_fp16_supported &&
