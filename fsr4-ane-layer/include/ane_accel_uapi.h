@@ -92,7 +92,8 @@ struct aurora_drm_version {
 #define DRM_ANE_H16_RESOURCE_KERNEL             1007U
 
 #define DRM_ANE_H16_SURFACES                    4U
-#define DRM_ANE_H16_MAX_BANKS                   4U
+#define DRM_ANE_H16_MIN_MULTIBANK_MAX           4U
+#define DRM_ANE_H16_MAX_BANKS                   6U
 #define DRM_ANE_H16_SURFACE_DIR_INPUT           1U
 #define DRM_ANE_H16_SURFACE_DIR_OUTPUT          2U
 

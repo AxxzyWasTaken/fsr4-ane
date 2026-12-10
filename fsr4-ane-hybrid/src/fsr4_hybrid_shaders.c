@@ -35,6 +35,13 @@
 #include "gpu_unet_up2x2_ane_spv.h"
 #include "gpu_unet_up2x2_ane_cmat_spv.h"
 #include "gpu_unet_head_d2s_spv.h"
+#include "gpu_unet_s1_block_cmat_bda_spv.h"
+#include "gpu_unet_s1_block_down_cmat_bda_spv.h"
+#include "gpu_unet_s2_block_cmat_bda_spv.h"
+#include "gpu_unet_s2_block_down_cmat_bda_spv.h"
+#include "gpu_unet_s2_block_up_cmat_bda_spv.h"
+#include "gpu_unet_s3_block_cmat_bda_spv.h"
+#include "gpu_unet_s3_block_up_cmat_bda_spv.h"
 
 _Static_assert(sizeof(fsr4_pc_scale1_stem_enc_t) == 64u, "scale1_stem_enc PC must be 64B");
 _Static_assert(sizeof(fsr4_pc_scale1_dec_head_t) == 64u, "scale1_dec_head PC must be 64B");
@@ -56,6 +63,9 @@ _Static_assert(sizeof(fsr4_pc_up2x2_packed_t)    == 32u, "up2x2_packed PC must b
 _Static_assert(sizeof(fsr4_pc_up2x2_ane_t)       == 48u, "up2x2_ane PC must be 48B");
 _Static_assert(sizeof(fsr4_pc_head_d2s_t)        == 32u, "head_d2s PC must be 32B");
 _Static_assert(sizeof(fsr4_pc_s1_block_head_t)   == 48u, "s1_block_head PC must be 48B");
+_Static_assert(sizeof(fsr4_pc_fused_block_bda_t) == 40u, "fused_block_bda PC must be 40B");
+_Static_assert(sizeof(fsr4_pc_block_down_bda_t)  == 72u, "block_down_bda PC must be 72B");
+_Static_assert(sizeof(fsr4_pc_block_up_bda_t)    == 72u, "block_up_bda PC must be 72B");
 
 typedef struct fsr4_shader_entry {
     const char *name;
@@ -223,6 +233,41 @@ static const fsr4_shader_entry_t k_shaders[FSR4_SHADER_COUNT] = {
         "gpu_unet_s2_block_up_cmat",
         fsr4_spv_gpu_unet_s2_block_up_cmat_words,
         sizeof(fsr4_spv_gpu_unet_s2_block_up_cmat_words) / sizeof(uint32_t),
+    },
+    [FSR4_SHADER_GPU_UNET_S1_BLOCK_CMAT_BDA] = {
+        "gpu_unet_s1_block_cmat_bda",
+        fsr4_spv_gpu_unet_s1_block_cmat_bda_words,
+        sizeof(fsr4_spv_gpu_unet_s1_block_cmat_bda_words) / sizeof(uint32_t),
+    },
+    [FSR4_SHADER_GPU_UNET_S1_BLOCK_DOWN_CMAT_BDA] = {
+        "gpu_unet_s1_block_down_cmat_bda",
+        fsr4_spv_gpu_unet_s1_block_down_cmat_bda_words,
+        sizeof(fsr4_spv_gpu_unet_s1_block_down_cmat_bda_words) / sizeof(uint32_t),
+    },
+    [FSR4_SHADER_GPU_UNET_S2_BLOCK_CMAT_BDA] = {
+        "gpu_unet_s2_block_cmat_bda",
+        fsr4_spv_gpu_unet_s2_block_cmat_bda_words,
+        sizeof(fsr4_spv_gpu_unet_s2_block_cmat_bda_words) / sizeof(uint32_t),
+    },
+    [FSR4_SHADER_GPU_UNET_S2_BLOCK_DOWN_CMAT_BDA] = {
+        "gpu_unet_s2_block_down_cmat_bda",
+        fsr4_spv_gpu_unet_s2_block_down_cmat_bda_words,
+        sizeof(fsr4_spv_gpu_unet_s2_block_down_cmat_bda_words) / sizeof(uint32_t),
+    },
+    [FSR4_SHADER_GPU_UNET_S2_BLOCK_UP_CMAT_BDA] = {
+        "gpu_unet_s2_block_up_cmat_bda",
+        fsr4_spv_gpu_unet_s2_block_up_cmat_bda_words,
+        sizeof(fsr4_spv_gpu_unet_s2_block_up_cmat_bda_words) / sizeof(uint32_t),
+    },
+    [FSR4_SHADER_GPU_UNET_S3_BLOCK_CMAT_BDA] = {
+        "gpu_unet_s3_block_cmat_bda",
+        fsr4_spv_gpu_unet_s3_block_cmat_bda_words,
+        sizeof(fsr4_spv_gpu_unet_s3_block_cmat_bda_words) / sizeof(uint32_t),
+    },
+    [FSR4_SHADER_GPU_UNET_S3_BLOCK_UP_CMAT_BDA] = {
+        "gpu_unet_s3_block_up_cmat_bda",
+        fsr4_spv_gpu_unet_s3_block_up_cmat_bda_words,
+        sizeof(fsr4_spv_gpu_unet_s3_block_up_cmat_bda_words) / sizeof(uint32_t),
     },
 };
 
@@ -460,7 +505,7 @@ fsr4_dispatch_dims_t fsr4_dispatch_cmat_16x16(uint32_t width, uint32_t height)
 {
     fsr4_dispatch_dims_t d;
     d.local_x = 32u;
-    d.local_y = 4u;
+    d.local_y = 8u;
     d.local_z = 1u;
     d.groups_x = fsr4_div_ceil_u32(width, 16u);
     d.groups_y = fsr4_div_ceil_u32(height, 16u);
@@ -472,7 +517,7 @@ fsr4_dispatch_dims_t fsr4_dispatch_s3_block_cmat(uint32_t width, uint32_t height
 {
     fsr4_dispatch_dims_t d;
     d.local_x = 32u;
-    d.local_y = 4u;
+    d.local_y = 8u;
     d.local_z = 1u;
     d.groups_x = fsr4_div_ceil_u32(width, 8u);
     d.groups_y = fsr4_div_ceil_u32(height, 8u);

@@ -56,8 +56,8 @@ python3 tools/fsr4_extract.py extract \
 - **`tools/bench_fsr4_vane.sh`** — One-command synthetic VANE graph/ONNX generator and compiler benchmark wrapper.
 - **`tools/fsr4_pack_weights.py`** — Packs an extracted `graph/` directory into the compact `.fsr4w` (`FSR4W001`) local cache format.
 - **`tools/install-fsr4-ane.sh`** — Local layer installer and `.fsr4w`/`.hwx` cache builder (takes your local `--dll /path/to/amdxcffx64.dll`).
-- **`fsr4-ane-hybrid/`** — Borealis GPU FP16 U-Net (`VK_KHR_cooperative_matrix` 8×8 `f16matmad8x8` fused blocks + scalar-2×2 fallback), tile planner, policy engine, and `fsr4-hybrid-bench`.
-- **`fsr4-ane-layer/`** — ARM64 Vulkan implicit layer (`VK_LAYER_AURORA_fsr4_ane`) with transparent mid-command-buffer splitting, 4-bank dual horizontal-half (W-split) H16/H17 ANE dispatch (`/dev/accel/accel0`), hybrid GPU∥ANE execution, and `fsr4-layer-e2e` live verifier.
+- **`fsr4-ane-hybrid/`** — Borealis GPU FP16 U-Net (`VK_KHR_cooperative_matrix` 8×8 `f16matmad8x8` Wave-4 W=8 TG-cached fused blocks with zero-binding `PhysicalStorageBuffer64` BDA fast paths and scalar-2×2 fallback), odd-dimension-capable tile planner, policy engine, and `fsr4-hybrid-bench`.
+- **`fsr4-ane-layer/`** — ARM64 Vulkan implicit layer (`VK_LAYER_AURORA_fsr4_ane`) with transparent mid-command-buffer splitting, native FP16 `cmat-8x8` Postpass v2 BDA bypass (`vk_postpass_spirv`: 32 B/S1-px packed activations, 5,760 B TG occupancy, sunk unpacks), 6-bank (auto-fallback to 4-bank) dual horizontal-half (W-split) H16/H17 ANE dispatch (`/dev/accel/accel0`), odd-dimension (`1728×1117`) & `>=1280×720` `HYBRID_TILE` ANE unlock, and `fsr4-layer-e2e` live verifier.
 - **`optiscaler-patch/`** — Source-only OptiScaler integration patch and DX12 sentinel bridge (`ID3D12DXVKInteropDevice1`).
 
 ## Building the Vulkan Layer & Hybrid Library

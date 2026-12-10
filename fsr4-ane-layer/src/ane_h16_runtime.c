@@ -1299,10 +1299,22 @@ int ane_h16_load_hwx_buffer_banks(
     load.sections_ptr = (uint64_t)(uintptr_t)ksecs;
     load.section_count = DRM_ANE_H16_SECTIONS;
     load.flags = 0;
-    /* Minor 2 expects bank_count == 0 (old pad); minor 3 accepts 2..4 */
+    /* Minor 2 expects bank_count == 0 (old pad); minor 3 accepts 2..DRM_ANE_H16_MAX_BANKS */
     load.bank_count = (bank_count > 1U) ? (uint8_t)bank_count : 0U;
 
     err = ioctl_retry(fd, DRM_IOCTL_ANE_H16_LOAD, &load);
+    if (err == -EINVAL && bank_count > DRM_ANE_H16_MIN_MULTIBANK_MAX) {
+        /* Graceful fallback for ABI v3.3 kernels capped at 4 surface banks */
+        bank_count = DRM_ANE_H16_MIN_MULTIBANK_MAX;
+        memset(&load, 0, sizeof(load));
+        load.hwx_ptr = (uint64_t)(uintptr_t)hwx;
+        load.hwx_size = (uint64_t)hwx_size;
+        load.sections_ptr = (uint64_t)(uintptr_t)ksecs;
+        load.section_count = DRM_ANE_H16_SECTIONS;
+        load.flags = 0;
+        load.bank_count = (uint8_t)bank_count;
+        err = ioctl_retry(fd, DRM_IOCTL_ANE_H16_LOAD, &load);
+    }
     if (err != 0) {
         ane_hwx_sections_free(&sec);
         close(fd);

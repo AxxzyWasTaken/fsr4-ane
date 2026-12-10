@@ -32,7 +32,7 @@ static void fsr4_desc_finalize(fsr4_hybrid_ane_descriptor_t *desc)
 
 static bool fsr4_compute_strip_layouts(uint32_t out_w, fsr4_tile_strip_t *strip)
 {
-    uint32_t w1 = out_w / 2u;
+    uint32_t w1 = (out_w + 1u) / 2u;
     uint32_t w2 = fsr4_align_up_u32(out_w, 4u) / 4u;
     uint32_t w3 = fsr4_align_up_u32(out_w, 8u) / 8u;
 
@@ -102,9 +102,6 @@ bool fsr4_tile_plan_compute(
     }
     if (out_w < FSR4_TILE_MIN_DIM_PX || out_h < FSR4_TILE_MIN_DIM_PX ||
         out_w > FSR4_TILE_MAX_DIM_PX || out_h > FSR4_TILE_MAX_DIM_PX) {
-        return false;
-    }
-    if ((out_w & 1u) != 0u || (out_h & 1u) != 0u) {
         return false;
     }
     if (isnan(gpu_fraction) || isinf(gpu_fraction) ||
@@ -198,9 +195,6 @@ bool fsr4_tile_plan_validate(const fsr4_tile_plan_t *plan)
     }
     if (plan->out_w < FSR4_TILE_MIN_DIM_PX || plan->out_h < FSR4_TILE_MIN_DIM_PX ||
         plan->out_w > FSR4_TILE_MAX_DIM_PX || plan->out_h > FSR4_TILE_MAX_DIM_PX) {
-        return false;
-    }
-    if ((plan->out_w & 1u) != 0u || (plan->out_h & 1u) != 0u) {
         return false;
     }
     if (plan->halo_px < FSR4_TILE_MIN_HALO_PX || (plan->halo_px % FSR4_TILE_ALIGN_PX) != 0u) {

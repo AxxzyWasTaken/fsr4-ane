@@ -1015,6 +1015,10 @@ bool vk_ane_ensure_program_banks(
         return false;
     }
 
+    if (st->kernel_max_banks != 0U && want_banks > st->kernel_max_banks) {
+        want_banks = st->kernel_max_banks;
+    }
+
     if (!ensure_pipelines_locked(dev)) {
         pthread_mutex_unlock(&dev->ane_lock);
         layer_log_err("Failed to initialize internal Vulkan compute pipelines");
@@ -1116,6 +1120,12 @@ bool vk_ane_ensure_program_banks(
 
     st->prog = new_prog;
     st->bank_count = actual_banks;
+    if (actual_banks < want_banks &&
+        (st->kernel_max_banks == 0U || actual_banks < st->kernel_max_banks)) {
+        st->kernel_max_banks = actual_banks;
+        layer_log_info("Kernel ANE ABI capped surface banks at %u (requested %u)",
+                       actual_banks, want_banks);
+    }
     st->next_bank = 0U;
     for (uint32_t b = 0; b < actual_banks; ++b) {
         st->banks[b] = new_banks[b];

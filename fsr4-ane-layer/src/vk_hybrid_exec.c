@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 
 #include "layer_internal.h"
+#include "vk_postpass_spirv.h"
 
 #include "fsr4_stem_s2d_sampled_spv.h"
 #include "fsr4_tile_pack_sampled_spv.h"
@@ -9,6 +10,12 @@
 #include "fsr4_scratch_pack_spv.h"
 #include "gpu_unet_s1_block_scratch_in_cmat_spv.h"
 #include "gpu_unet_s1_block_scratch_out_cmat_spv.h"
+#include "gpu_unet_s1_block_head_bda_gpu_cmat_spv.h"
+#include "gpu_unet_s1_block_head_bda_ane_cmat_spv.h"
+#include "gpu_unet_s1_block_scratch_in_cmat_bda_spv.h"
+#include "gpu_unet_s1_block_scratch_out_cmat_bda_spv.h"
+#include "gpu_unet_s1_block_head_bda_gpu_cmat_bda_spv.h"
+#include "gpu_unet_s1_block_head_bda_ane_cmat_bda_spv.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -63,6 +70,27 @@ typedef struct Fsr4ScratchPackPC {
 } Fsr4ScratchPackPC;
 
 _Static_assert(sizeof(Fsr4ScratchUnpackPC) == 64U, "Fsr4ScratchUnpackPC must be 64 bytes");
+
+typedef struct Fsr4S1BlockHeadBdaPC {
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t src_x_off;
+    uint32_t src_y_off;
+    uint32_t dst_x_off;
+    uint32_t dst_y_off;
+    uint32_t write_w;
+    uint32_t write_h;
+    uint32_t full_s1_w;
+    uint32_t full_s1_h;
+    uint32_t dst_s1_stride;
+    uint32_t src_mode;
+    uint32_t src_row_stride_f16;
+    uint32_t src_plane_stride_f16;
+    uint32_t act_type;
+    uint32_t flags;
+} Fsr4S1BlockHeadBdaPC;
+
+_Static_assert(sizeof(Fsr4S1BlockHeadBdaPC) == 64U, "Fsr4S1BlockHeadBdaPC must be 64 bytes");
 _Static_assert(sizeof(Fsr4ScratchPackPC) == 88U, "Fsr4ScratchPackPC must be 88 bytes");
 
 typedef struct Fsr4S1ScratchInPC {
@@ -101,6 +129,70 @@ typedef struct Fsr4S1ScratchOutPC {
 
 _Static_assert(sizeof(Fsr4S1ScratchInPC) == 48U, "Fsr4S1ScratchInPC must be 48 bytes");
 _Static_assert(sizeof(Fsr4S1ScratchOutPC) == 64U, "Fsr4S1ScratchOutPC must be 64 bytes");
+
+typedef struct Fsr4S1BlockHeadBda2PC {
+    uint64_t src_bda;
+    uint64_t w_bda;
+    uint64_t dst_bda;
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t src_x_off;
+    uint32_t src_y_off;
+    uint32_t dst_x_off;
+    uint32_t dst_y_off;
+    uint32_t write_w;
+    uint32_t write_h;
+    uint32_t full_s1_w;
+    uint32_t full_s1_h;
+    uint32_t dst_s1_stride;
+    uint32_t src_mode;
+    uint32_t src_row_stride_f16;
+    uint32_t src_plane_stride_f16;
+    uint32_t act_type;
+    uint32_t flags;
+} Fsr4S1BlockHeadBda2PC;
+
+typedef struct Fsr4S1ScratchInBdaPC {
+    uint64_t w_bda;
+    uint64_t dst_bda;
+    uint32_t w1;
+    uint32_t h1;
+    uint32_t s1_w;
+    uint32_t s1_h;
+    uint32_t strip_y0;
+    uint32_t pad_x;
+    uint32_t pad_y;
+    uint32_t src_row_stride_u32;
+    uint32_t src_base_u32;
+    uint32_t elem_fmt;
+    uint32_t act_type;
+    uint32_t flags;
+} Fsr4S1ScratchInBdaPC;
+
+typedef struct Fsr4S1ScratchOutBdaPC {
+    uint64_t src_bda;
+    uint64_t w_bda;
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t s1_w;
+    uint32_t write_y_end;
+    uint32_t by_start;
+    uint32_t by_end;
+    uint32_t bx_end;
+    uint32_t pad_x;
+    uint32_t pad_y;
+    uint32_t dst_row_stride_u32;
+    uint32_t dst_base_u32;
+    uint32_t elem_fmt;
+    uint32_t act_type;
+    uint32_t flags;
+    uint32_t _pad0;
+    uint32_t _pad1;
+} Fsr4S1ScratchOutBdaPC;
+
+_Static_assert(sizeof(Fsr4S1BlockHeadBda2PC) == 88U, "Fsr4S1BlockHeadBda2PC must be 88 bytes");
+_Static_assert(sizeof(Fsr4S1ScratchInBdaPC) == 64U, "Fsr4S1ScratchInBdaPC must be 64 bytes");
+_Static_assert(sizeof(Fsr4S1ScratchOutBdaPC) == 80U, "Fsr4S1ScratchOutBdaPC must be 80 bytes");
 
 /* -------------------------------------------------------------------------
  * Helpers: string matching, GPU core estimation, mode & weights resolution
@@ -425,6 +517,113 @@ static bool hybrid_buf_create(
     return true;
 }
 
+static bool hybrid_buf_create_bda(
+    DeviceData *dev,
+    VkDeviceSize size,
+    VkBufferUsageFlags usage,
+    VkMemoryPropertyFlags preferred,
+    VkMemoryPropertyFlags required,
+    VkHybridBuffer *out,
+    uint64_t *out_bda)
+{
+    memset(out, 0, sizeof(*out));
+    if (out_bda) {
+        *out_bda = 0ULL;
+    }
+    if (size < 64U) {
+        size = 64U;
+    }
+    if (!dev->bda_supported || !dev->vt.GetBufferDeviceAddress ||
+        !dev->vt.CreateBuffer || !dev->vt.GetBufferMemoryRequirements ||
+        !dev->vt.AllocateMemory || !dev->vt.BindBufferMemory) {
+        return false;
+    }
+
+    VkBufferCreateInfo bci;
+    memset(&bci, 0, sizeof(bci));
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = size;
+    bci.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    if (dev->vt.CreateBuffer(dev->device, &bci, NULL, &out->buffer) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkMemoryRequirements req;
+    memset(&req, 0, sizeof(req));
+    dev->vt.GetBufferMemoryRequirements(dev->device, out->buffer, &req);
+    if (req.size < size) {
+        req.size = size;
+    }
+
+    uint32_t mt = pick_mem_type(dev, req.memoryTypeBits, preferred, required);
+    if (mt == UINT32_MAX) {
+        dev->vt.DestroyBuffer(dev->device, out->buffer, NULL);
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+
+    VkMemoryAllocateFlagsInfo mafi;
+    memset(&mafi, 0, sizeof(mafi));
+    mafi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    mafi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
+    VkMemoryAllocateInfo mai;
+    memset(&mai, 0, sizeof(mai));
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = &mafi;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = mt;
+
+    if (dev->vt.AllocateMemory(dev->device, &mai, NULL, &out->memory) != VK_SUCCESS) {
+        dev->vt.DestroyBuffer(dev->device, out->buffer, NULL);
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+
+    if (dev->vt.BindBufferMemory(dev->device, out->buffer, out->memory, 0) != VK_SUCCESS) {
+        dev->vt.FreeMemory(dev->device, out->memory, NULL);
+        dev->vt.DestroyBuffer(dev->device, out->buffer, NULL);
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+
+    VkBufferDeviceAddressInfo bdai;
+    memset(&bdai, 0, sizeof(bdai));
+    bdai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    bdai.buffer = out->buffer;
+    VkDeviceAddress bda = dev->vt.GetBufferDeviceAddress(dev->device, &bdai);
+    if (bda == 0ULL) {
+        dev->vt.FreeMemory(dev->device, out->memory, NULL);
+        dev->vt.DestroyBuffer(dev->device, out->buffer, NULL);
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+
+    out->size = size;
+    out->bda = (uint64_t)bda;
+    out->valid = true;
+    if (out_bda) {
+        *out_bda = (uint64_t)bda;
+    }
+    return true;
+}
+
+static bool hybrid_buf_create_auto(
+    DeviceData *dev,
+    VkDeviceSize size,
+    VkBufferUsageFlags usage,
+    VkMemoryPropertyFlags preferred,
+    VkMemoryPropertyFlags required,
+    VkHybridBuffer *out)
+{
+    if (dev->bda_supported) {
+        return hybrid_buf_create_bda(dev, size, usage, preferred, required, out, &out->bda);
+    }
+    return hybrid_buf_create(dev, size, usage, preferred, required, out);
+}
+
 static void hybrid_buf_destroy(DeviceData *dev, VkHybridBuffer *b) {
     if (!b || !b->valid) {
         return;
@@ -467,13 +666,17 @@ static bool hybrid_pipe_create_words_spec(
         bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
 
-    VkDescriptorSetLayoutCreateInfo dsl_ci;
-    memset(&dsl_ci, 0, sizeof(dsl_ci));
-    dsl_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dsl_ci.bindingCount = binding_cnt;
-    dsl_ci.pBindings = bindings;
-    if (dev->vt.CreateDescriptorSetLayout(dev->device, &dsl_ci, NULL, &out->dsl) != VK_SUCCESS) {
-        return false;
+    if (binding_cnt > 0U) {
+        VkDescriptorSetLayoutCreateInfo dsl_ci;
+        memset(&dsl_ci, 0, sizeof(dsl_ci));
+        dsl_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dsl_ci.bindingCount = binding_cnt;
+        dsl_ci.pBindings = bindings;
+        if (dev->vt.CreateDescriptorSetLayout(dev->device, &dsl_ci, NULL, &out->dsl) != VK_SUCCESS) {
+            return false;
+        }
+    } else {
+        out->dsl = VK_NULL_HANDLE;
     }
 
     VkPushConstantRange pcr;
@@ -484,12 +687,14 @@ static bool hybrid_pipe_create_words_spec(
     VkPipelineLayoutCreateInfo pl_ci;
     memset(&pl_ci, 0, sizeof(pl_ci));
     pl_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    pl_ci.setLayoutCount = 1U;
-    pl_ci.pSetLayouts = &out->dsl;
+    pl_ci.setLayoutCount = (binding_cnt > 0U) ? 1U : 0U;
+    pl_ci.pSetLayouts = (binding_cnt > 0U) ? &out->dsl : NULL;
     pl_ci.pushConstantRangeCount = pc_size ? 1U : 0U;
     pl_ci.pPushConstantRanges = pc_size ? &pcr : NULL;
     if (dev->vt.CreatePipelineLayout(dev->device, &pl_ci, NULL, &out->pl) != VK_SUCCESS) {
-        dev->vt.DestroyDescriptorSetLayout(dev->device, out->dsl, NULL);
+        if (out->dsl != VK_NULL_HANDLE) {
+            dev->vt.DestroyDescriptorSetLayout(dev->device, out->dsl, NULL);
+        }
         memset(out, 0, sizeof(*out));
         return false;
     }
@@ -503,7 +708,9 @@ static bool hybrid_pipe_create_words_spec(
     VkShaderModule sm = VK_NULL_HANDLE;
     if (dev->vt.CreateShaderModule(dev->device, &sm_ci, NULL, &sm) != VK_SUCCESS) {
         dev->vt.DestroyPipelineLayout(dev->device, out->pl, NULL);
-        dev->vt.DestroyDescriptorSetLayout(dev->device, out->dsl, NULL);
+        if (out->dsl != VK_NULL_HANDLE) {
+            dev->vt.DestroyDescriptorSetLayout(dev->device, out->dsl, NULL);
+        }
         memset(out, 0, sizeof(*out));
         return false;
     }
@@ -511,6 +718,18 @@ static bool hybrid_pipe_create_words_spec(
     VkComputePipelineCreateInfo cp_ci;
     memset(&cp_ci, 0, sizeof(cp_ci));
     cp_ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+#ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
+    VkPipelineRobustnessCreateInfoEXT pr_ci;
+    if (dev->pipeline_robustness_supported) {
+        memset(&pr_ci, 0, sizeof(pr_ci));
+        pr_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT;
+        pr_ci.storageBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+        pr_ci.uniformBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+        pr_ci.vertexInputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+        pr_ci.images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
+        cp_ci.pNext = &pr_ci;
+    }
+#endif
     cp_ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     cp_ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cp_ci.stage.module = sm;
@@ -522,7 +741,9 @@ static bool hybrid_pipe_create_words_spec(
     dev->vt.DestroyShaderModule(dev->device, sm, NULL);
     if (res != VK_SUCCESS) {
         dev->vt.DestroyPipelineLayout(dev->device, out->pl, NULL);
-        dev->vt.DestroyDescriptorSetLayout(dev->device, out->dsl, NULL);
+        if (out->dsl != VK_NULL_HANDLE) {
+            dev->vt.DestroyDescriptorSetLayout(dev->device, out->dsl, NULL);
+        }
         memset(out, 0, sizeof(*out));
         return false;
     }
@@ -850,6 +1071,9 @@ static bool ensure_hybrid_pipelines_locked(DeviceData *dev) {
     }
 
     hs->use_cmat = dev->gpu_cmat_f16_8x8;
+    const char *disable_bda = getenv("AURORA_FSR4_ANE_DISABLE_BDA");
+    bool bda_disabled = (disable_bda && disable_bda[0] == '1');
+    hs->use_cmat_bda = hs->use_cmat && dev->bda_supported && dev->shader_int64_supported && !bda_disabled;
 
     static const VkDescriptorType t_stem_sampled[4] = {
         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -865,6 +1089,9 @@ static bool ensure_hybrid_pipelines_locked(DeviceData *dev) {
     };
     static const VkDescriptorType t_pack_storage[3] = {
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    };
+    static const VkDescriptorType t_1ssbo[1] = {
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
     };
     static const VkDescriptorType t_3ssbo[3] = {
@@ -890,14 +1117,20 @@ static bool ensure_hybrid_pipelines_locked(DeviceData *dev) {
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
     };
 
-    fsr4_hybrid_shader_id_t sh_s1 =
-        hs->use_cmat ? FSR4_SHADER_GPU_UNET_S1_BLOCK_CMAT : FSR4_SHADER_GPU_UNET_S1_BLOCK;
+    fsr4_hybrid_shader_id_t sh_s1 = hs->use_cmat_bda
+                                        ? FSR4_SHADER_GPU_UNET_S1_BLOCK_CMAT_BDA
+                                        : (hs->use_cmat ? FSR4_SHADER_GPU_UNET_S1_BLOCK_CMAT
+                                                        : FSR4_SHADER_GPU_UNET_S1_BLOCK);
     fsr4_hybrid_shader_id_t sh_s1_head =
         hs->use_cmat ? FSR4_SHADER_GPU_UNET_S1_BLOCK_HEAD_CMAT : FSR4_SHADER_GPU_UNET_S1_BLOCK_HEAD;
-    fsr4_hybrid_shader_id_t sh_s2 =
-        hs->use_cmat ? FSR4_SHADER_GPU_UNET_S2_BLOCK_CMAT : FSR4_SHADER_GPU_UNET_S2_BLOCK;
-    fsr4_hybrid_shader_id_t sh_s3 =
-        hs->use_cmat ? FSR4_SHADER_GPU_UNET_S3_BLOCK_CMAT : FSR4_SHADER_GPU_UNET_S3_BLOCK;
+    fsr4_hybrid_shader_id_t sh_s2 = hs->use_cmat_bda
+                                        ? FSR4_SHADER_GPU_UNET_S2_BLOCK_CMAT_BDA
+                                        : (hs->use_cmat ? FSR4_SHADER_GPU_UNET_S2_BLOCK_CMAT
+                                                        : FSR4_SHADER_GPU_UNET_S2_BLOCK);
+    fsr4_hybrid_shader_id_t sh_s3 = hs->use_cmat_bda
+                                        ? FSR4_SHADER_GPU_UNET_S3_BLOCK_CMAT_BDA
+                                        : (hs->use_cmat ? FSR4_SHADER_GPU_UNET_S3_BLOCK_CMAT
+                                                        : FSR4_SHADER_GPU_UNET_S3_BLOCK);
     fsr4_hybrid_shader_id_t sh_down =
         hs->use_cmat ? FSR4_SHADER_GPU_UNET_DOWN2X2_PACKED_CMAT : FSR4_SHADER_GPU_UNET_DOWN2X2_PACKED;
     fsr4_hybrid_shader_id_t sh_up =
@@ -907,82 +1140,150 @@ static bool ensure_hybrid_pipelines_locked(DeviceData *dev) {
     fsr4_hybrid_shader_id_t sh_up_ane =
         hs->use_cmat ? FSR4_SHADER_GPU_UNET_UP2X2_ANE_CMAT : FSR4_SHADER_GPU_UNET_UP2X2_ANE;
 
-    /* Specialize act_type for cmat shaders: ReLU (blocks), None (down/up), ReLU+None (s1_head) */
-    static const uint32_t kCmatSpecVals[2] = { FSR4_ACT_RELU, FSR4_ACT_NONE };
+    /* Specialize act_type, residual, down/up act, skip_mode, and elem_fmt for Wave-4 cmat shaders. */
+    static const uint32_t kSpecBlockVals[2]   = { FSR4_ACT_RELU, 1U };
+    static const uint32_t kSpecHeadImgVals[2] = { FSR4_ACT_RELU, FSR4_ACT_NONE };
+    static const uint32_t kSpecDownVals[3]    = { FSR4_ACT_RELU, FSR4_ACT_NONE, 1U };
+    static const uint32_t kSpecUpVals[4]      = { FSR4_ACT_RELU, FSR4_ACT_NONE, 1U, FSR4_UP_SKIP_ADD };
+    static const uint32_t kSpecScratchVals[3][3] = {
+        { FSR4_ACT_RELU, 0U, 1U },
+        { FSR4_ACT_RELU, 1U, 1U },
+        { FSR4_ACT_RELU, 2U, 1U },
+    };
     static const uint32_t kCmatSpecNoneVal = FSR4_ACT_NONE;
-    static const VkSpecializationMapEntry kCmatSpecMap1[1] = {
-        { 0U, 0U, sizeof(uint32_t) },
+    static const VkSpecializationMapEntry kSpecMap4[4] = {
+        { 0U, 0U * sizeof(uint32_t), sizeof(uint32_t) },
+        { 1U, 1U * sizeof(uint32_t), sizeof(uint32_t) },
+        { 2U, 2U * sizeof(uint32_t), sizeof(uint32_t) },
+        { 3U, 3U * sizeof(uint32_t), sizeof(uint32_t) },
     };
-    static const VkSpecializationMapEntry kCmatSpecMap2[2] = {
-        { 0U, 0U, sizeof(uint32_t) },
-        { 1U, sizeof(uint32_t), sizeof(uint32_t) },
+    const VkSpecializationInfo cmat_spec_block   = { 2U, kSpecMap4, sizeof(kSpecBlockVals), kSpecBlockVals };
+    const VkSpecializationInfo cmat_spec_headimg = { 2U, kSpecMap4, sizeof(kSpecHeadImgVals), kSpecHeadImgVals };
+    const VkSpecializationInfo cmat_spec_down    = { 3U, kSpecMap4, sizeof(kSpecDownVals), kSpecDownVals };
+    const VkSpecializationInfo cmat_spec_up      = { 4U, kSpecMap4, sizeof(kSpecUpVals), kSpecUpVals };
+    const VkSpecializationInfo cmat_spec_none    = { 1U, kSpecMap4, sizeof(uint32_t), &kCmatSpecNoneVal };
+    const VkSpecializationInfo cmat_spec_scratch[3] = {
+        { 3U, kSpecMap4, sizeof(kSpecScratchVals[0]), kSpecScratchVals[0] },
+        { 3U, kSpecMap4, sizeof(kSpecScratchVals[1]), kSpecScratchVals[1] },
+        { 3U, kSpecMap4, sizeof(kSpecScratchVals[2]), kSpecScratchVals[2] },
     };
-    const VkSpecializationInfo cmat_spec1 = {
-        1U, kCmatSpecMap1, sizeof(uint32_t), &kCmatSpecVals[0]
-    };
-    const VkSpecializationInfo cmat_spec2 = {
-        2U, kCmatSpecMap2, sizeof(kCmatSpecVals), kCmatSpecVals
-    };
-    const VkSpecializationInfo cmat_spec_none = {
-        1U, kCmatSpecMap1, sizeof(uint32_t), &kCmatSpecNoneVal
-    };
-    const VkSpecializationInfo *p_cmat_spec1 = hs->use_cmat ? &cmat_spec1 : NULL;
-    const VkSpecializationInfo *p_cmat_spec2 = hs->use_cmat ? &cmat_spec2 : NULL;
+    const VkSpecializationInfo *p_cmat_spec_blk  = hs->use_cmat ? &cmat_spec_block : NULL;
+    const VkSpecializationInfo *p_cmat_spec_himg = hs->use_cmat ? &cmat_spec_headimg : NULL;
     const VkSpecializationInfo *p_cmat_spec_none = hs->use_cmat ? &cmat_spec_none : NULL;
 
-    if (!hybrid_pipe_create_words(dev, fsr4_stem_s2d_sampled_spv_words,
-                                  fsr4_stem_s2d_sampled_spv_size / sizeof(uint32_t),
-                                  t_stem_sampled, 4U, sizeof(fsr4_pc_stem_s2d_t), &hs->p_stem_sampled) ||
-        !hybrid_pipe_create_id(dev, FSR4_SHADER_GPU_UNET_STEM_S2D,
-                               t_stem_storage, 4U, sizeof(fsr4_pc_stem_s2d_t), &hs->p_stem_storage) ||
-        !hybrid_pipe_create_words(dev, fsr4_tile_pack_sampled_spv_words,
-                                  fsr4_tile_pack_sampled_spv_size / sizeof(uint32_t),
-                                  t_pack_sampled, 3U, sizeof(fsr4_pc_tile_pack_s2d_t), &hs->p_tile_pack_sampled) ||
-        !hybrid_pipe_create_id(dev, FSR4_SHADER_TILE_PACK_S2D,
-                               t_pack_storage, 3U, sizeof(fsr4_pc_tile_pack_s2d_t), &hs->p_tile_pack_storage) ||
-        !hybrid_pipe_create_id_spec(dev, sh_s1, t_3ssbo, 3U, sizeof(fsr4_pc_fused_block_t), p_cmat_spec1, &hs->p_s1) ||
-        !hybrid_pipe_create_id_spec(dev, sh_s1_head, t_head, 5U, sizeof(fsr4_pc_s1_block_head_t), p_cmat_spec2, &hs->p_s1_head) ||
-        !hybrid_pipe_create_id_spec(dev, sh_s2, t_3ssbo, 3U, sizeof(fsr4_pc_fused_block_t), p_cmat_spec1, &hs->p_s2) ||
-        !hybrid_pipe_create_id_spec(dev, sh_s3, t_3ssbo, 3U, sizeof(fsr4_pc_fused_block_t), p_cmat_spec1, &hs->p_s3) ||
-        !hybrid_pipe_create_id_spec(dev, sh_down,
-                                    t_3ssbo, 3U, sizeof(fsr4_pc_down2x2_packed_t), p_cmat_spec_none, &hs->p_down) ||
-        !hybrid_pipe_create_id_spec(dev, sh_up,
-                                    t_4ssbo, 4U, sizeof(fsr4_pc_up2x2_packed_t), p_cmat_spec_none, &hs->p_up) ||
-        !hybrid_pipe_create_id_spec(dev, sh_down_ane,
-                                    t_3ssbo, 3U, sizeof(fsr4_pc_down2x2_ane_t), p_cmat_spec_none, &hs->p_down_ane) ||
-        !hybrid_pipe_create_id_spec(dev, sh_up_ane,
-                                    t_4ssbo, 4U, sizeof(fsr4_pc_up2x2_ane_t), p_cmat_spec_none, &hs->p_up_ane) ||
-        !hybrid_pipe_create_id(dev, FSR4_SHADER_TILE_STITCH,
-                               t_stitch, 4U, sizeof(fsr4_pc_tile_stitch_t), &hs->p_stitch) ||
-        !hybrid_pipe_create_words(dev, fsr4_scratch_unpack_spv_words,
-                                  fsr4_scratch_unpack_spv_size / sizeof(uint32_t),
-                                  t_3ssbo, 3U, sizeof(Fsr4ScratchUnpackPC), &hs->p_scratch_unpack) ||
-        !hybrid_pipe_create_words(dev, fsr4_scratch_pack_spv_words,
-                                  fsr4_scratch_pack_spv_size / sizeof(uint32_t),
-                                  t_3ssbo, 3U, sizeof(Fsr4ScratchPackPC), &hs->p_scratch_pack) ||
-        (hs->use_cmat &&
-         (!hybrid_pipe_create_words_spec(dev, gpu_unet_s1_block_scratch_in_cmat_spv_words,
-                                         gpu_unet_s1_block_scratch_in_cmat_spv_size / sizeof(uint32_t),
-                                         t_3ssbo, 3U, sizeof(Fsr4S1ScratchInPC), p_cmat_spec1,
-                                         &hs->p_s1_scratch_in) ||
-          !hybrid_pipe_create_words_spec(dev, gpu_unet_s1_block_scratch_out_cmat_spv_words,
-                                         gpu_unet_s1_block_scratch_out_cmat_spv_size / sizeof(uint32_t),
-                                         t_3ssbo, 3U, sizeof(Fsr4S1ScratchOutPC), p_cmat_spec1,
-                                         &hs->p_s1_scratch_out) ||
-          !hybrid_pipe_create_id_spec(dev, FSR4_SHADER_GPU_UNET_S1_BLOCK_DOWN_CMAT,
-                                      t_5ssbo, 5U, sizeof(fsr4_pc_block_down_t), p_cmat_spec2,
-                                      &hs->p_s1_down) ||
-          !hybrid_pipe_create_id_spec(dev, FSR4_SHADER_GPU_UNET_S2_BLOCK_DOWN_CMAT,
-                                      t_5ssbo, 5U, sizeof(fsr4_pc_block_down_t), p_cmat_spec2,
-                                      &hs->p_s2_down) ||
-          !hybrid_pipe_create_id_spec(dev, FSR4_SHADER_GPU_UNET_S3_BLOCK_UP_CMAT,
-                                      t_5ssbo, 5U, sizeof(fsr4_pc_block_up_t), p_cmat_spec2,
-                                      &hs->p_s3_up) ||
-          !hybrid_pipe_create_id_spec(dev, FSR4_SHADER_GPU_UNET_S2_BLOCK_UP_CMAT,
-                                      t_5ssbo, 5U, sizeof(fsr4_pc_block_up_t), p_cmat_spec2,
-                                      &hs->p_s2_up)))) {
-        layer_log_err("Failed to build Borealis FP16 hybrid compute pipelines (cmat=%d)",
-                      (int)hs->use_cmat);
+    uint32_t blk_binds   = hs->use_cmat_bda ? 0U : 3U;
+    uint32_t blk_pc_sz   = hs->use_cmat_bda ? (uint32_t)sizeof(fsr4_pc_fused_block_bda_t)
+                                            : (uint32_t)sizeof(fsr4_pc_fused_block_t);
+    uint32_t fused_binds = hs->use_cmat_bda ? 0U : 5U;
+    uint32_t dn_pc_sz    = hs->use_cmat_bda ? (uint32_t)sizeof(fsr4_pc_block_down_bda_t)
+                                            : (uint32_t)sizeof(fsr4_pc_block_down_t);
+    uint32_t up_pc_sz    = hs->use_cmat_bda ? (uint32_t)sizeof(fsr4_pc_block_up_bda_t)
+                                            : (uint32_t)sizeof(fsr4_pc_block_up_t);
+
+    bool ok_pipes =
+        hybrid_pipe_create_words(dev, fsr4_stem_s2d_sampled_spv_words,
+                                 fsr4_stem_s2d_sampled_spv_size / sizeof(uint32_t),
+                                 t_stem_sampled, 4U, sizeof(fsr4_pc_stem_s2d_t), &hs->p_stem_sampled) &&
+        hybrid_pipe_create_id(dev, FSR4_SHADER_GPU_UNET_STEM_S2D,
+                              t_stem_storage, 4U, sizeof(fsr4_pc_stem_s2d_t), &hs->p_stem_storage) &&
+        hybrid_pipe_create_words(dev, fsr4_tile_pack_sampled_spv_words,
+                                 fsr4_tile_pack_sampled_spv_size / sizeof(uint32_t),
+                                 t_pack_sampled, 3U, sizeof(fsr4_pc_tile_pack_s2d_t), &hs->p_tile_pack_sampled) &&
+        hybrid_pipe_create_id(dev, FSR4_SHADER_TILE_PACK_S2D,
+                              t_pack_storage, 3U, sizeof(fsr4_pc_tile_pack_s2d_t), &hs->p_tile_pack_storage) &&
+        hybrid_pipe_create_id_spec(dev, sh_s1, t_3ssbo, blk_binds, blk_pc_sz, p_cmat_spec_blk, &hs->p_s1) &&
+        hybrid_pipe_create_id_spec(dev, sh_s1_head, t_head, 5U, sizeof(fsr4_pc_s1_block_head_t), p_cmat_spec_himg, &hs->p_s1_head) &&
+        hybrid_pipe_create_id_spec(dev, sh_s2, t_3ssbo, blk_binds, blk_pc_sz, p_cmat_spec_blk, &hs->p_s2) &&
+        hybrid_pipe_create_id_spec(dev, sh_s3, t_3ssbo, blk_binds, blk_pc_sz, p_cmat_spec_blk, &hs->p_s3) &&
+        hybrid_pipe_create_id_spec(dev, sh_down,
+                                   t_3ssbo, 3U, sizeof(fsr4_pc_down2x2_packed_t), p_cmat_spec_none, &hs->p_down) &&
+        hybrid_pipe_create_id_spec(dev, sh_up,
+                                   t_4ssbo, 4U, sizeof(fsr4_pc_up2x2_packed_t), p_cmat_spec_none, &hs->p_up) &&
+        hybrid_pipe_create_id_spec(dev, sh_down_ane,
+                                   t_3ssbo, 3U, sizeof(fsr4_pc_down2x2_ane_t), p_cmat_spec_none, &hs->p_down_ane) &&
+        hybrid_pipe_create_id_spec(dev, sh_up_ane,
+                                   t_4ssbo, 4U, sizeof(fsr4_pc_up2x2_ane_t), p_cmat_spec_none, &hs->p_up_ane) &&
+        hybrid_pipe_create_id(dev, FSR4_SHADER_TILE_STITCH,
+                              t_stitch, 4U, sizeof(fsr4_pc_tile_stitch_t), &hs->p_stitch) &&
+        hybrid_pipe_create_words(dev, fsr4_scratch_unpack_spv_words,
+                                 fsr4_scratch_unpack_spv_size / sizeof(uint32_t),
+                                 t_3ssbo, 3U, sizeof(Fsr4ScratchUnpackPC), &hs->p_scratch_unpack) &&
+        hybrid_pipe_create_words(dev, fsr4_scratch_pack_spv_words,
+                                 fsr4_scratch_pack_spv_size / sizeof(uint32_t),
+                                 t_3ssbo, 3U, sizeof(Fsr4ScratchPackPC), &hs->p_scratch_pack);
+
+    if (ok_pipes && hs->use_cmat) {
+        const uint32_t *sin_words = hs->use_cmat_bda
+                                        ? gpu_unet_s1_block_scratch_in_cmat_bda_spv_words
+                                        : gpu_unet_s1_block_scratch_in_cmat_spv_words;
+        size_t sin_cnt = (hs->use_cmat_bda ? gpu_unet_s1_block_scratch_in_cmat_bda_spv_size
+                                           : gpu_unet_s1_block_scratch_in_cmat_spv_size) / sizeof(uint32_t);
+        const uint32_t *sout_words = hs->use_cmat_bda
+                                         ? gpu_unet_s1_block_scratch_out_cmat_bda_spv_words
+                                         : gpu_unet_s1_block_scratch_out_cmat_spv_words;
+        size_t sout_cnt = (hs->use_cmat_bda ? gpu_unet_s1_block_scratch_out_cmat_bda_spv_size
+                                            : gpu_unet_s1_block_scratch_out_cmat_spv_size) / sizeof(uint32_t);
+        const uint32_t *hgpu_words = hs->use_cmat_bda
+                                         ? gpu_unet_s1_block_head_bda_gpu_cmat_bda_spv_words
+                                         : gpu_unet_s1_block_head_bda_gpu_cmat_spv_words;
+        size_t hgpu_cnt = (hs->use_cmat_bda ? gpu_unet_s1_block_head_bda_gpu_cmat_bda_spv_size
+                                            : gpu_unet_s1_block_head_bda_gpu_cmat_spv_size) / sizeof(uint32_t);
+        const uint32_t *hane_words = hs->use_cmat_bda
+                                         ? gpu_unet_s1_block_head_bda_ane_cmat_bda_spv_words
+                                         : gpu_unet_s1_block_head_bda_ane_cmat_spv_words;
+        size_t hane_cnt = (hs->use_cmat_bda ? gpu_unet_s1_block_head_bda_ane_cmat_bda_spv_size
+                                            : gpu_unet_s1_block_head_bda_ane_cmat_spv_size) / sizeof(uint32_t);
+
+        for (uint32_t ef = 0U; ef < 3U && ok_pipes; ++ef) {
+            ok_pipes =
+                hybrid_pipe_create_words_spec(
+                    dev, sin_words, sin_cnt,
+                    hs->use_cmat_bda ? t_1ssbo : t_3ssbo,
+                    hs->use_cmat_bda ? 1U : 3U,
+                    hs->use_cmat_bda ? (uint32_t)sizeof(Fsr4S1ScratchInBdaPC) : (uint32_t)sizeof(Fsr4S1ScratchInPC),
+                    &cmat_spec_scratch[ef], &hs->p_s1_scratch_in_fmt[ef]) &&
+                hybrid_pipe_create_words_spec(
+                    dev, sout_words, sout_cnt,
+                    hs->use_cmat_bda ? t_1ssbo : t_3ssbo,
+                    hs->use_cmat_bda ? 1U : 3U,
+                    hs->use_cmat_bda ? (uint32_t)sizeof(Fsr4S1ScratchOutBdaPC) : (uint32_t)sizeof(Fsr4S1ScratchOutPC),
+                    &cmat_spec_scratch[ef], &hs->p_s1_scratch_out_fmt[ef]);
+        }
+        if (ok_pipes) {
+            ok_pipes =
+                hybrid_pipe_create_words_spec(
+                    dev, hgpu_words, hgpu_cnt,
+                    t_4ssbo, hs->use_cmat_bda ? 0U : 4U,
+                    hs->use_cmat_bda ? (uint32_t)sizeof(Fsr4S1BlockHeadBda2PC) : (uint32_t)sizeof(Fsr4S1BlockHeadBdaPC),
+                    &cmat_spec_block, &hs->p_s1_head_bda_gpu) &&
+                hybrid_pipe_create_words_spec(
+                    dev, hane_words, hane_cnt,
+                    hs->use_cmat_bda ? t_1ssbo : t_4ssbo,
+                    hs->use_cmat_bda ? 1U : 4U,
+                    hs->use_cmat_bda ? (uint32_t)sizeof(Fsr4S1BlockHeadBda2PC) : (uint32_t)sizeof(Fsr4S1BlockHeadBdaPC),
+                    &cmat_spec_block, &hs->p_s1_head_bda_ane) &&
+                hybrid_pipe_create_id_spec(
+                    dev, hs->use_cmat_bda ? FSR4_SHADER_GPU_UNET_S1_BLOCK_DOWN_CMAT_BDA
+                                          : FSR4_SHADER_GPU_UNET_S1_BLOCK_DOWN_CMAT,
+                    t_5ssbo, fused_binds, dn_pc_sz, &cmat_spec_down, &hs->p_s1_down) &&
+                hybrid_pipe_create_id_spec(
+                    dev, hs->use_cmat_bda ? FSR4_SHADER_GPU_UNET_S2_BLOCK_DOWN_CMAT_BDA
+                                          : FSR4_SHADER_GPU_UNET_S2_BLOCK_DOWN_CMAT,
+                    t_5ssbo, fused_binds, dn_pc_sz, &cmat_spec_down, &hs->p_s2_down) &&
+                hybrid_pipe_create_id_spec(
+                    dev, hs->use_cmat_bda ? FSR4_SHADER_GPU_UNET_S3_BLOCK_UP_CMAT_BDA
+                                          : FSR4_SHADER_GPU_UNET_S3_BLOCK_UP_CMAT,
+                    t_5ssbo, fused_binds, up_pc_sz, &cmat_spec_up, &hs->p_s3_up) &&
+                hybrid_pipe_create_id_spec(
+                    dev, hs->use_cmat_bda ? FSR4_SHADER_GPU_UNET_S2_BLOCK_UP_CMAT_BDA
+                                          : FSR4_SHADER_GPU_UNET_S2_BLOCK_UP_CMAT,
+                    t_5ssbo, fused_binds, up_pc_sz, &cmat_spec_up, &hs->p_s2_up);
+        }
+    }
+
+    if (!ok_pipes) {
+        layer_log_err("Failed to build Borealis FP16 hybrid compute pipelines (cmat=%d bda=%d)",
+                      (int)hs->use_cmat, (int)hs->use_cmat_bda);
         return false;
     }
 
@@ -1000,12 +1301,12 @@ static bool ensure_hybrid_pipelines_locked(DeviceData *dev) {
     dps[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     dps[1].descriptorCount = 12U * HYBRID_FRAME_SLOTS;
     dps[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    dps[2].descriptorCount = 96U + 72U * HYBRID_FRAME_SLOTS;
+    dps[2].descriptorCount = 96U + 96U * HYBRID_FRAME_SLOTS;
 
     VkDescriptorPoolCreateInfo dp_ci;
     memset(&dp_ci, 0, sizeof(dp_ci));
     dp_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dp_ci.maxSets = 24U + 24U * HYBRID_FRAME_SLOTS;
+    dp_ci.maxSets = 24U + 28U * HYBRID_FRAME_SLOTS;
     dp_ci.poolSizeCount = 3U;
     dp_ci.pPoolSizes = dps;
 
@@ -1013,50 +1314,53 @@ static bool ensure_hybrid_pipelines_locked(DeviceData *dev) {
         return false;
     }
 
-    /* Allocate 14 static descriptor sets */
-    hs->ds_e1_b0  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1.dsl);
-    hs->ds_e1_b1  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1.dsl);
+    /* Allocate static descriptor sets (zero-binding BDA pipelines skip DS allocation) */
     hs->ds_down12 = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_down.dsl);
-    hs->ds_e2_b0  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s2.dsl);
-    hs->ds_e2_b1  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s2.dsl);
     hs->ds_down23 = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_down.dsl);
-    hs->ds_b3_b0  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s3.dsl);
-    hs->ds_b3_b1  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s3.dsl);
-    hs->ds_b3_b2  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s3.dsl);
     hs->ds_up32   = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_up.dsl);
-    hs->ds_d2_b0  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s2.dsl);
-    hs->ds_d2_b1  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s2.dsl);
     hs->ds_up21   = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_up.dsl);
-    hs->ds_d1_b0  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1.dsl);
-    if (hs->use_cmat) {
-        hs->ds_e1_b1_down12 = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1_down.dsl);
-        hs->ds_e2_b1_down23 = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s2_down.dsl);
-        hs->ds_b3_b2_up32   = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s3_up.dsl);
-        hs->ds_d2_b1_up21   = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s2_up.dsl);
+    if (!hs->use_cmat_bda) {
+        hs->ds_e1_b0  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1.dsl);
+        hs->ds_e1_b1  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1.dsl);
+        hs->ds_e2_b0  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s2.dsl);
+        hs->ds_e2_b1  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s2.dsl);
+        hs->ds_b3_b0  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s3.dsl);
+        hs->ds_b3_b1  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s3.dsl);
+        hs->ds_b3_b2  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s3.dsl);
+        hs->ds_d2_b0  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s2.dsl);
+        hs->ds_d2_b1  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s2.dsl);
+        hs->ds_d1_b0  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1.dsl);
+        if (hs->use_cmat) {
+            hs->ds_e1_b1_down12 = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1_down.dsl);
+            hs->ds_e2_b1_down23 = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s2_down.dsl);
+            hs->ds_b3_b2_up32   = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s3_up.dsl);
+            hs->ds_d2_b1_up21   = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s2_up.dsl);
+        }
     }
 
-    if (!hs->ds_e1_b0 || !hs->ds_e1_b1 || !hs->ds_down12 ||
-        !hs->ds_e2_b0 || !hs->ds_e2_b1 || !hs->ds_down23 ||
-        !hs->ds_b3_b0 || !hs->ds_b3_b1 || !hs->ds_b3_b2 ||
-        !hs->ds_up32  || !hs->ds_d2_b0 || !hs->ds_d2_b1 ||
-        !hs->ds_up21  || !hs->ds_d1_b0 ||
-        (hs->use_cmat && (!hs->ds_e1_b1_down12 || !hs->ds_e2_b1_down23 ||
-                          !hs->ds_b3_b2_up32   || !hs->ds_d2_b1_up21))) {
+    if (!hs->ds_down12 || !hs->ds_down23 || !hs->ds_up32 || !hs->ds_up21 ||
+        (!hs->use_cmat_bda &&
+         (!hs->ds_e1_b0 || !hs->ds_e1_b1 || !hs->ds_e2_b0 || !hs->ds_e2_b1 ||
+          !hs->ds_b3_b0 || !hs->ds_b3_b1 || !hs->ds_b3_b2 ||
+          !hs->ds_d2_b0 || !hs->ds_d2_b1 || !hs->ds_d1_b0 ||
+          (hs->use_cmat && (!hs->ds_e1_b1_down12 || !hs->ds_e2_b1_down23 ||
+                            !hs->ds_b3_b2_up32   || !hs->ds_d2_b1_up21))))) {
         return false;
     }
 
     /* Allocate per-in-flight-frame descriptor sets and fences */
     for (uint32_t i = 0; i < HYBRID_FRAME_SLOTS; ++i) {
         VkHybridFrameSlot *sl = &hs->slots[i];
-        sl->ds_stem_sampled      = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_stem_sampled.dsl);
-        sl->ds_stem_storage      = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_stem_storage.dsl);
-        sl->ds_tile_pack_sampled = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_tile_pack_sampled.dsl);
-        sl->ds_tile_pack_storage = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_tile_pack_storage.dsl);
-        sl->ds_s1_head           = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1_head.dsl);
-        sl->ds_tile_stitch       = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_stitch.dsl);
-        sl->ds_s1_enc_b1         = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1.dsl);
-        sl->ds_s1_down_ane       = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_down_ane.dsl);
-        sl->ds_s1_up_ane         = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_up_ane.dsl);
+        sl->ds_stem_sampled         = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_stem_sampled.dsl);
+        sl->ds_stem_storage         = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_stem_storage.dsl);
+        sl->ds_tile_pack_sampled    = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_tile_pack_sampled.dsl);
+        sl->ds_tile_pack_storage    = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_tile_pack_storage.dsl);
+        sl->ds_s1_head              = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1_head.dsl);
+        sl->ds_tile_stitch          = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_stitch.dsl);
+        sl->ds_s1_enc_b1            = hs->use_cmat_bda ? VK_NULL_HANDLE
+                                                       : hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1.dsl);
+        sl->ds_s1_down_ane          = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_down_ane.dsl);
+        sl->ds_s1_up_ane            = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_up_ane.dsl);
         sl->ds_scratch_unpack_gpu   = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_scratch_unpack.dsl);
         sl->ds_scratch_unpack_ane   = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_scratch_unpack.dsl);
         sl->ds_scratch_unpack_ane_r = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_scratch_unpack.dsl);
@@ -1064,17 +1368,24 @@ static bool ensure_hybrid_pipelines_locked(DeviceData *dev) {
         sl->ds_scratch_pack_ane     = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_scratch_pack.dsl);
         sl->ds_scratch_pack_ane_r   = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_scratch_pack.dsl);
         if (hs->use_cmat) {
-            sl->ds_s1_scratch_in  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1_scratch_in.dsl);
-            sl->ds_s1_scratch_out = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1_scratch_out.dsl);
+            sl->ds_s1_scratch_in    = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1_scratch_in_fmt[0].dsl);
+            sl->ds_s1_scratch_out   = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1_scratch_out_fmt[0].dsl);
+            sl->ds_s1_head_bda_gpu  = hs->use_cmat_bda ? VK_NULL_HANDLE
+                                                       : hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1_head_bda_gpu.dsl);
+            sl->ds_s1_head_bda_ane  = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1_head_bda_ane.dsl);
+            sl->ds_s1_head_bda_ane_r = hybrid_alloc_ds(dev, hs->desc_pool, hs->p_s1_head_bda_ane.dsl);
         }
 
         if (!sl->ds_stem_sampled || !sl->ds_stem_storage ||
             !sl->ds_tile_pack_sampled || !sl->ds_tile_pack_storage ||
             !sl->ds_s1_head || !sl->ds_tile_stitch ||
-            !sl->ds_s1_enc_b1 || !sl->ds_s1_down_ane || !sl->ds_s1_up_ane ||
+            (!hs->use_cmat_bda && !sl->ds_s1_enc_b1) ||
+            !sl->ds_s1_down_ane || !sl->ds_s1_up_ane ||
             !sl->ds_scratch_unpack_gpu || !sl->ds_scratch_unpack_ane || !sl->ds_scratch_unpack_ane_r ||
             !sl->ds_scratch_pack_gpu || !sl->ds_scratch_pack_ane || !sl->ds_scratch_pack_ane_r ||
-            (hs->use_cmat && (!sl->ds_s1_scratch_in || !sl->ds_s1_scratch_out))) {
+            (hs->use_cmat && (!sl->ds_s1_scratch_in || !sl->ds_s1_scratch_out ||
+                              (!hs->use_cmat_bda && !sl->ds_s1_head_bda_gpu) ||
+                              !sl->ds_s1_head_bda_ane || !sl->ds_s1_head_bda_ane_r))) {
             return false;
         }
 
@@ -1103,8 +1414,9 @@ static bool ensure_hybrid_pipelines_locked(DeviceData *dev) {
     }
 
     hs->pipelines_ready = true;
-    layer_log_info("Initialized Borealis FP16 hybrid pipelines (path=%s)",
-                   hs->use_cmat ? "cmat-8x8" : "scalar-2x2");
+    layer_log_info("Initialized Borealis FP16 hybrid pipelines (path=%s, robust_dis=%d)",
+                   hs->use_cmat_bda ? "cmat-8x8-bda" : (hs->use_cmat ? "cmat-8x8" : "scalar-2x2"),
+                   (int)dev->pipeline_robustness_supported);
     return true;
 }
 
@@ -1186,6 +1498,9 @@ static void update_static_descriptors_locked(DeviceData *dev) {
     };
 
     for (size_t i = 0; i < 12U; ++i) {
+        if (s3_binds[i].ds == VK_NULL_HANDLE) {
+            continue;
+        }
         int sid = s3_binds[i].sid;
         VkDescriptorBufferInfo bi[3] = {
             { s3_binds[i].src, 0U, VK_WHOLE_SIZE },
@@ -1211,7 +1526,7 @@ static void update_static_descriptors_locked(DeviceData *dev) {
     };
     write_ds_ssbos(dev, hs->ds_up21, up21, 4U);
 
-    if (hs->use_cmat) {
+    if (hs->use_cmat && !hs->use_cmat_bda) {
         VkDescriptorBufferInfo e1_down12[5] = {
             { hs->b_s1_b.buffer, 0U, VK_WHOLE_SIZE },
             { hs->b_weights.buffer, hs->slices[FSR4_GPU_SLICE_E1_B1].off, hs->slices[FSR4_GPU_SLICE_E1_B1].bytes },
@@ -1410,7 +1725,7 @@ static bool ensure_weights_loaded(
                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     VkMemoryPropertyFlags req  = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    if (!hybrid_buf_create(dev, gw.blob_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, pref, req, &new_wbuf)) {
+    if (!hybrid_buf_create_auto(dev, gw.blob_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, pref, req, &new_wbuf)) {
         fsr4_hybrid_gpu_weights_free(&gw);
         layer_log_err("Failed to allocate GPU weight buffer (%zu B)", gw.blob_bytes);
         return false;
@@ -1446,6 +1761,9 @@ static bool ensure_weights_loaded(
     for (uint32_t i = 0; i < HYBRID_FRAME_SLOTS; ++i) {
         hs->slots[i].ds_s1_scratch_in_cache.valid = false;
         hs->slots[i].ds_s1_scratch_out_cache.valid = false;
+        hs->slots[i].ds_s1_head_bda_gpu_cache.valid = false;
+        hs->slots[i].ds_s1_head_bda_ane_cache.valid = false;
+        hs->slots[i].ds_s1_head_bda_ane_r_cache.valid = false;
     }
     update_static_descriptors_locked(dev);
     pthread_mutex_unlock(&hs->lock);
@@ -1514,16 +1832,16 @@ static bool ensure_scratch_buffers(
     memset(&nb_s3_b, 0, sizeof(nb_s3_b));
 
     bool ok =
-        hybrid_buf_create(dev, req_s1, su, dl, 0U, &nb_s1_a) &&
-        hybrid_buf_create(dev, req_s1, su, dl, 0U, &nb_s1_b) &&
-        hybrid_buf_create(dev, req_s1, su, dl, 0U, &nb_s1_skip_u) &&
-        hybrid_buf_create(dev, req_s2, su, dl, 0U, &nb_s2_a) &&
-        hybrid_buf_create(dev, req_s2, su, dl, 0U, &nb_s2_b) &&
-        hybrid_buf_create(dev, req_s2, su, dl, 0U, &nb_s2_skip) &&
-        hybrid_buf_create(dev, req_s3, su, dl, 0U, &nb_s3_a) &&
-        hybrid_buf_create(dev, req_s3, su, dl, 0U, &nb_s3_b);
+        hybrid_buf_create_auto(dev, req_s1, su, dl, 0U, &nb_s1_a) &&
+        hybrid_buf_create_auto(dev, req_s1, su, dl, 0U, &nb_s1_b) &&
+        hybrid_buf_create_auto(dev, req_s1, su, dl, 0U, &nb_s1_skip_u) &&
+        hybrid_buf_create_auto(dev, req_s2, su, dl, 0U, &nb_s2_a) &&
+        hybrid_buf_create_auto(dev, req_s2, su, dl, 0U, &nb_s2_b) &&
+        hybrid_buf_create_auto(dev, req_s2, su, dl, 0U, &nb_s2_skip) &&
+        hybrid_buf_create_auto(dev, req_s3, su, dl, 0U, &nb_s3_a) &&
+        hybrid_buf_create_auto(dev, req_s3, su, dl, 0U, &nb_s3_b);
     for (uint32_t b = 0; ok && b < HYBRID_MAX_BANKS; ++b) {
-        ok = hybrid_buf_create(dev, req_s1, su, dl, 0U, &nb_s1_skip_bk[b]);
+        ok = hybrid_buf_create_auto(dev, req_s1, su, dl, 0U, &nb_s1_skip_bk[b]);
     }
     if (!ok) {
         hybrid_buf_destroy(dev, &nb_s1_a);
@@ -1571,6 +1889,9 @@ static bool ensure_scratch_buffers(
         hs->slots[i].ds_scratch_pack_ane_r_cache.valid = false;
         hs->slots[i].ds_s1_scratch_in_cache.valid = false;
         hs->slots[i].ds_s1_scratch_out_cache.valid = false;
+        hs->slots[i].ds_s1_head_bda_gpu_cache.valid = false;
+        hs->slots[i].ds_s1_head_bda_ane_cache.valid = false;
+        hs->slots[i].ds_s1_head_bda_ane_r_cache.valid = false;
     }
     update_static_descriptors_locked(dev);
     if (out_gen) {
@@ -1618,6 +1939,16 @@ void vk_hybrid_exec_destroy(DeviceData *dev) {
     hybrid_buf_destroy(dev, &hs->b_s3_a);
     hybrid_buf_destroy(dev, &hs->b_s3_b);
     hybrid_buf_destroy(dev, &hs->b_dummy);
+    hybrid_buf_destroy(dev, &hs->b_head_meta);
+    hybrid_buf_destroy(dev, &hs->b_postpass_head);
+    hs->head_meta_bda = 0ULL;
+    hs->postpass_head_bda = 0ULL;
+    hs->cap_postpass_head_bytes = 0ULL;
+    hs->head_meta_cached = false;
+    hs->head_meta_cached_bda = 0ULL;
+    hs->head_meta_cached_stride = 0U;
+    hs->head_meta_cached_w_m1 = 0U;
+    hs->head_meta_cached_h_m1 = 0U;
 
     if (hs->cmd_pool != VK_NULL_HANDLE && dev->vt.DestroyCommandPool) {
         dev->vt.DestroyCommandPool(dev->device, hs->cmd_pool, NULL);
@@ -1636,6 +1967,9 @@ void vk_hybrid_exec_destroy(DeviceData *dev) {
         hs->slots[i].cmd_s1_dec = VK_NULL_HANDLE;
         hs->slots[i].recycle_fence_pending = false;
         hs->slots[i].slot_done_point = 0ULL;
+        hs->slots[i].ds_s1_head_bda_gpu_cache.valid = false;
+        hs->slots[i].ds_s1_head_bda_ane_cache.valid = false;
+        hs->slots[i].ds_s1_head_bda_ane_r_cache.valid = false;
     }
 
     if (hs->tl_slot_done != VK_NULL_HANDLE && dev->vt.DestroySemaphore) {
@@ -1668,8 +2002,12 @@ void vk_hybrid_exec_destroy(DeviceData *dev) {
     hybrid_pipe_destroy(dev, &hs->p_stitch);
     hybrid_pipe_destroy(dev, &hs->p_scratch_unpack);
     hybrid_pipe_destroy(dev, &hs->p_scratch_pack);
-    hybrid_pipe_destroy(dev, &hs->p_s1_scratch_in);
-    hybrid_pipe_destroy(dev, &hs->p_s1_scratch_out);
+    for (uint32_t ef = 0U; ef < 3U; ++ef) {
+        hybrid_pipe_destroy(dev, &hs->p_s1_scratch_in_fmt[ef]);
+        hybrid_pipe_destroy(dev, &hs->p_s1_scratch_out_fmt[ef]);
+    }
+    hybrid_pipe_destroy(dev, &hs->p_s1_head_bda_gpu);
+    hybrid_pipe_destroy(dev, &hs->p_s1_head_bda_ane);
 
     hs->pipelines_ready = false;
     hs->weights_loaded = false;
@@ -1678,6 +2016,102 @@ void vk_hybrid_exec_destroy(DeviceData *dev) {
     pthread_mutex_unlock(&hs->lock);
     pthread_mutex_destroy(&hs->lock);
     hs->lock_init = false;
+}
+
+uint64_t vk_hybrid_ensure_postpass_meta(DeviceData *dev) {
+    if (!dev || !dev->cmat_postpass_enabled || !dev->bda_supported || !dev->hybrid.lock_init) {
+        return 0ULL;
+    }
+    VkHybridExecState *hs = &dev->hybrid;
+    pthread_mutex_lock(&hs->lock);
+    if (!hs->b_head_meta.valid) {
+        if (!hybrid_buf_create_bda(
+                dev, sizeof(Fsr4PostpassHeadMeta),
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0U,
+                &hs->b_head_meta, &hs->head_meta_bda)) {
+            pthread_mutex_unlock(&hs->lock);
+            return 0ULL;
+        }
+        hs->head_meta_cached = false;
+    }
+    uint64_t bda = hs->head_meta_bda;
+    pthread_mutex_unlock(&hs->lock);
+    return bda;
+}
+
+bool vk_hybrid_ensure_postpass_head_ready(
+    DeviceData *dev,
+    const Fsr4AneSentinelHeader *hdr,
+    uint32_t s1_w,
+    uint32_t s1_h)
+{
+    if (!dev || !hdr || !dev->cmat_postpass_enabled || !dev->bda_supported ||
+        !dev->hybrid.lock_init || s1_w == 0U || s1_h == 0U) {
+        return false;
+    }
+
+    uint64_t hash64 = ((uint64_t)hdr->model_hash_hi << 32) | (uint64_t)hdr->model_hash_lo;
+    uint32_t preset = 0U;
+    bool has_preset = fsr4_ane_header_extract_preset(hdr, &preset);
+    if (!ensure_weights_loaded(dev, hash64, has_preset, preset)) {
+        return false;
+    }
+    if (vk_hybrid_ensure_postpass_meta(dev) == 0ULL) {
+        return false;
+    }
+
+    uint32_t alloc_w = fsr4_align_up_u32(s1_w, 16U);
+    uint32_t alloc_h = fsr4_align_up_u32(s1_h, 16U);
+    uint64_t need_bytes = (uint64_t)alloc_w * (uint64_t)alloc_h * 32ULL;
+
+    VkHybridExecState *hs = &dev->hybrid;
+    pthread_mutex_lock(&hs->lock);
+    if (!hs->pipelines_ready || !hs->use_cmat || !hs->weights_loaded ||
+        hs->p_s1_head_bda_gpu.pipe == VK_NULL_HANDLE ||
+        hs->p_s1_head_bda_ane.pipe == VK_NULL_HANDLE ||
+        !hs->b_head_meta.valid) {
+        pthread_mutex_unlock(&hs->lock);
+        return false;
+    }
+    if (hs->b_postpass_head.valid && hs->cap_postpass_head_bytes >= need_bytes) {
+        pthread_mutex_unlock(&hs->lock);
+        return true;
+    }
+    pthread_mutex_unlock(&hs->lock);
+
+    /* Drain any in-flight GPU work before growing the BDA head buffer */
+    drain_all_gpu_slots_unlocked(dev);
+
+    pthread_mutex_lock(&hs->lock);
+    if (!hs->b_postpass_head.valid || hs->cap_postpass_head_bytes < need_bytes) {
+        hybrid_buf_destroy(dev, &hs->b_postpass_head);
+        hs->postpass_head_bda = 0ULL;
+        hs->cap_postpass_head_bytes = 0ULL;
+        hs->head_meta_cached = false;
+        for (uint32_t i = 0; i < HYBRID_FRAME_SLOTS; ++i) {
+            hs->slots[i].ds_s1_head_bda_gpu_cache.valid = false;
+            hs->slots[i].ds_s1_head_bda_ane_cache.valid = false;
+            hs->slots[i].ds_s1_head_bda_ane_r_cache.valid = false;
+        }
+        if (!hybrid_buf_create_bda(
+                dev, need_bytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0U,
+                &hs->b_postpass_head, &hs->postpass_head_bda)) {
+            pthread_mutex_unlock(&hs->lock);
+            layer_log_err("Failed to allocate cmat-8x8 v2 postpass BDA head buffer (%llu bytes)",
+                          (unsigned long long)need_bytes);
+            return false;
+        }
+        hs->cap_postpass_head_bytes = need_bytes;
+        layer_log_info("Allocated cmat-8x8 v2 postpass BDA head buffer %ux%u (%llu KB, 32 B/px, bda=0x%llx)",
+                       alloc_w, alloc_h, (unsigned long long)(need_bytes / 1024ULL),
+                       (unsigned long long)hs->postpass_head_bda);
+    }
+    bool ready = hs->b_postpass_head.valid && hs->postpass_head_bda != 0ULL;
+    pthread_mutex_unlock(&hs->lock);
+    return ready;
 }
 
 bool vk_hybrid_can_run_gpu_only(DeviceData *dev, const Fsr4AneSentinelHeader *hdr) {
@@ -1780,64 +2214,71 @@ static bool try_setup_hybrid_tile(
     VkHybridRoutePlan *out_plan)
 {
     uint64_t hash64 = ((uint64_t)hdr->model_hash_hi << 32) | (uint64_t)hdr->model_hash_lo;
-    fsr4_tile_plan_t plan;
-    if (!fsr4_tile_plan_compute(hdr->width, hdr->height, gpu_fraction, halo_px, &plan) ||
-        !plan.gpu_active || !plan.ane_active) {
-        return false;
+    uint32_t halo_candidates[2] = { halo_px, 64U };
+    uint32_t n_halos = (halo_px == 64U) ? 1U : 2U;
+
+    for (uint32_t hi = 0U; hi < n_halos; ++hi) {
+        fsr4_tile_plan_t plan;
+        if (!fsr4_tile_plan_compute(hdr->width, hdr->height, gpu_fraction, halo_candidates[hi], &plan) ||
+            !plan.gpu_active || !plan.ane_active) {
+            continue;
+        }
+
+        /* Build synthetic ANE header for the bottom 20% strip */
+        Fsr4AneSentinelHeader ane_hdr = *hdr;
+        ane_hdr.mode = FSR4_ANE_MODE_HYBRID_TILE;
+        ane_hdr.tile_x = 0U;
+        ane_hdr.tile_y = (uint16_t)plan.ane.in_y;
+        ane_hdr.tile_w = (uint16_t)plan.out_w;
+        ane_hdr.tile_h = (uint16_t)plan.ane.padded_h;
+        fsr4_ane_header_finalize(&ane_hdr);
+
+        Fsr4AneGeometry ane_geom;
+        memset(&ane_geom, 0, sizeof(ane_geom));
+        ane_geom.grid_w = (plan.out_w + 1U) / 2U;
+        ane_geom.grid_h = plan.ane.padded_h / 2U;
+        ane_geom.ane_in_channels = 28U;
+        ane_geom.ane_out_channels = 32U;
+        ane_geom.row_stride_bytes = plan.ane.s2d_in.row_stride_bytes;
+        ane_geom.row_stride_u32 = ane_geom.row_stride_bytes / 4U;
+        ane_geom.plane_stride_bytes = plan.ane.s2d_in.plane_stride_bytes;
+        ane_geom.in_surface_bytes = plan.ane.s2d_in.total_bytes;
+        ane_geom.out_surface_bytes = plan.ane.pre_d2s_out.total_bytes;
+        ane_geom.s2d_factor = 2U;
+
+        /* Verify a matching tile .hwx exists before uploading weights */
+        char hwx_probe[512];
+        if (ane_cache_resolve_hwx(NULL, dev->ane_info.chip_family, &ane_hdr, &ane_geom,
+                                  hwx_probe, sizeof(hwx_probe)) != 0) {
+            continue;
+        }
+
+        uint32_t preset = 0U;
+        bool has_preset = fsr4_ane_header_extract_preset(hdr, &preset);
+        if (!ensure_weights_loaded(dev, hash64, has_preset, preset)) {
+            return false;
+        }
+
+        uint64_t hgen = 0ULL;
+        if (!ensure_scratch_buffers(dev, hdr->width, plan.gpu.padded_h, &hgen)) {
+            return false;
+        }
+
+        uint64_t agen = 0ULL;
+        if (!vk_ane_ensure_program_banks(dev, &ane_hdr, &ane_geom, ANE_FRAME_SLOTS, &agen)) {
+            return false;
+        }
+
+        out_plan->route = VK_HYBRID_ROUTE_HYBRID_TILE;
+        out_plan->ane_program_gen = agen;
+        out_plan->hybrid_state_gen = hgen;
+        out_plan->ane_hdr = ane_hdr;
+        out_plan->ane_geom = ane_geom;
+        out_plan->tile_plan = plan;
+        return true;
     }
 
-    /* Build synthetic ANE header for the bottom 20% strip */
-    Fsr4AneSentinelHeader ane_hdr = *hdr;
-    ane_hdr.mode = FSR4_ANE_MODE_HYBRID_TILE;
-    ane_hdr.tile_x = 0U;
-    ane_hdr.tile_y = (uint16_t)plan.ane.in_y;
-    ane_hdr.tile_w = (uint16_t)plan.out_w;
-    ane_hdr.tile_h = (uint16_t)plan.ane.padded_h;
-    fsr4_ane_header_finalize(&ane_hdr);
-
-    Fsr4AneGeometry ane_geom;
-    memset(&ane_geom, 0, sizeof(ane_geom));
-    ane_geom.grid_w = plan.out_w / 2U;
-    ane_geom.grid_h = plan.ane.padded_h / 2U;
-    ane_geom.ane_in_channels = 28U;
-    ane_geom.ane_out_channels = 32U;
-    ane_geom.row_stride_bytes = plan.ane.s2d_in.row_stride_bytes;
-    ane_geom.row_stride_u32 = ane_geom.row_stride_bytes / 4U;
-    ane_geom.plane_stride_bytes = plan.ane.s2d_in.plane_stride_bytes;
-    ane_geom.in_surface_bytes = plan.ane.s2d_in.total_bytes;
-    ane_geom.out_surface_bytes = plan.ane.pre_d2s_out.total_bytes;
-    ane_geom.s2d_factor = 2U;
-
-    /* Verify a matching tile .hwx exists before uploading weights */
-    char hwx_probe[512];
-    if (ane_cache_resolve_hwx(NULL, dev->ane_info.chip_family, &ane_hdr, &ane_geom,
-                              hwx_probe, sizeof(hwx_probe)) != 0) {
-        return false;
-    }
-
-    uint32_t preset = 0U;
-    bool has_preset = fsr4_ane_header_extract_preset(hdr, &preset);
-    if (!ensure_weights_loaded(dev, hash64, has_preset, preset)) {
-        return false;
-    }
-
-    uint64_t hgen = 0ULL;
-    if (!ensure_scratch_buffers(dev, hdr->width, plan.gpu.padded_h, &hgen)) {
-        return false;
-    }
-
-    uint64_t agen = 0ULL;
-    if (!vk_ane_ensure_program(dev, &ane_hdr, &ane_geom, &agen)) {
-        return false;
-    }
-
-    out_plan->route = VK_HYBRID_ROUTE_HYBRID_TILE;
-    out_plan->ane_program_gen = agen;
-    out_plan->hybrid_state_gen = hgen;
-    out_plan->ane_hdr = ane_hdr;
-    out_plan->ane_geom = ane_geom;
-    out_plan->tile_plan = plan;
-    return true;
+    return false;
 }
 
 static bool try_setup_scratch_hybrid_tile(
@@ -1848,159 +2289,168 @@ static bool try_setup_scratch_hybrid_tile(
     VkHybridRoutePlan *out_plan)
 {
     uint64_t hash64 = ((uint64_t)hdr->model_hash_hi << 32) | (uint64_t)hdr->model_hash_lo;
-    fsr4_tile_plan_t plan;
-    if (!fsr4_tile_plan_compute(hdr->width, hdr->height, gpu_fraction, halo_px, &plan) ||
-        !plan.gpu_active || !plan.ane_active) {
-        return false;
-    }
-
     uint32_t preset = 0U;
     bool has_preset = fsr4_ane_header_extract_preset(hdr, &preset);
 
-    /*
-     * Optional Dual Horizontal-Half (W-Split) ANE Dispatch (e.g. 2 x 896xH for s1_w=1728):
-     *   - Cuts H16 ANE DRAM R+W by ~32-39% by keeping intermediate feature maps in L2.
-     *   - Requires ABI v3.3 timeline multi-bank (bank_count = 4: 2 halves x 2 frames in flight).
-     *   - Controlled by AURORA_FSR4_ANE_WSPLIT (default 1 = auto; 0 = single full-width tile).
-     */
-    int wsplit_env = parse_wsplit_env();
-    const char *explicit_hwx = getenv("AURORA_FSR4_ANE_HWX");
-    bool allow_wsplit =
-        (wsplit_env > 0) &&
-        dev->ane_info.timeline_multibank_supported &&
-        dev->opaque_timeline_supported &&
-        ((plan.out_w / 2U) > 1024U) &&
-        !(explicit_hwx && explicit_hwx[0] != '\0' && wsplit_env != 2);
+    uint32_t halo_candidates[2] = { halo_px, 64U };
+    uint32_t n_halos = (halo_px == 64U) ? 1U : 2U;
 
-    if (allow_wsplit) {
-        uint32_t s1_w = plan.out_w / 2U;
-        uint32_t grid_h = plan.ane.padded_h / 2U;
-        uint32_t mid_x = s1_w / 2U;
-        uint32_t right_w = s1_w - mid_x;
-        uint32_t max_half = (mid_x >= right_w) ? mid_x : right_w;
-        uint32_t half_w = fsr4_align_up_u32(max_half + 32U, 32U);
-        if (half_w < s1_w && (s1_w - half_w) <= mid_x) {
-            uint32_t right_in_x0 = s1_w - half_w;
-            uint32_t right_src_x = mid_x - right_in_x0;
+    for (uint32_t hi = 0U; hi < n_halos; ++hi) {
+        fsr4_tile_plan_t plan;
+        if (!fsr4_tile_plan_compute(hdr->width, hdr->height, gpu_fraction, halo_candidates[hi], &plan) ||
+            !plan.gpu_active || !plan.ane_active) {
+            continue;
+        }
 
-            fsr4_surface_layout_t ws_lay;
-            fsr4_surface_layout_compute(16U, grid_h, half_w, &ws_lay);
+        /*
+         * Optional Dual Horizontal-Half (W-Split) ANE Dispatch (e.g. 2 x 896xH for s1_w=1728):
+         *   - Cuts H16 ANE DRAM R+W by ~32-39% by keeping intermediate feature maps in L2.
+         *   - Requires ABI v3.3 timeline multi-bank (bank_count = 4..6: 2 halves x 2..3 frames in flight).
+         *   - Controlled by AURORA_FSR4_ANE_WSPLIT (default 1 = auto; 0 = single full-width tile).
+         */
+        int wsplit_env = parse_wsplit_env();
+        const char *explicit_hwx = getenv("AURORA_FSR4_ANE_HWX");
+        bool allow_wsplit =
+            (wsplit_env > 0) &&
+            dev->ane_info.timeline_multibank_supported &&
+            dev->opaque_timeline_supported &&
+            (((plan.out_w + 1U) / 2U) > 1024U) &&
+            !(explicit_hwx && explicit_hwx[0] != '\0' && wsplit_env != 2);
 
-            Fsr4AneSentinelHeader ws_hdr = *hdr;
-            ws_hdr.mode = FSR4_ANE_MODE_HYBRID_TILE;
-            ws_hdr.flags |= FSR4_ANE_FLAG_SCRATCH_POST_STEM |
-                            FSR4_ANE_FLAG_INPUT_IS_BUFFER |
-                            FSR4_ANE_FLAG_OUTPUT_IS_BUFFER;
-            ws_hdr.in_channels = 16U;
-            ws_hdr.out_channels = 16U;
-            ws_hdr.tile_x = 0U;
-            ws_hdr.tile_y = (uint16_t)plan.ane.in_y;
-            ws_hdr.tile_w = (uint16_t)(half_w * 2U);
-            ws_hdr.tile_h = (uint16_t)plan.ane.padded_h;
-            fsr4_ane_header_finalize(&ws_hdr);
+        if (allow_wsplit) {
+            uint32_t s1_w = (plan.out_w + 1U) / 2U;
+            uint32_t grid_h = plan.ane.padded_h / 2U;
+            uint32_t mid_x = s1_w / 2U;
+            uint32_t right_w = s1_w - mid_x;
+            uint32_t max_half = (mid_x >= right_w) ? mid_x : right_w;
+            uint32_t half_w = fsr4_align_up_u32(max_half + 32U, 32U);
+            if (half_w < s1_w && (s1_w - half_w) <= mid_x) {
+                uint32_t right_in_x0 = s1_w - half_w;
+                uint32_t right_src_x = mid_x - right_in_x0;
 
-            Fsr4AneGeometry ws_geom;
-            memset(&ws_geom, 0, sizeof(ws_geom));
-            ws_geom.grid_w = half_w;
-            ws_geom.grid_h = grid_h;
-            ws_geom.ane_in_channels = 16U;
-            ws_geom.ane_out_channels = 16U;
-            ws_geom.row_stride_bytes = ws_lay.row_stride_bytes;
-            ws_geom.row_stride_u32 = ws_geom.row_stride_bytes / 4U;
-            ws_geom.plane_stride_bytes = ws_lay.plane_stride_bytes;
-            ws_geom.in_surface_bytes = ws_lay.total_bytes;
-            ws_geom.out_surface_bytes = ws_lay.total_bytes;
-            ws_geom.s2d_factor = 1U;
+                fsr4_surface_layout_t ws_lay;
+                fsr4_surface_layout_compute(16U, grid_h, half_w, &ws_lay);
 
-            char ws_probe[512];
-            if (ane_cache_resolve_hwx(NULL, dev->ane_info.chip_family, &ws_hdr, &ws_geom,
-                                      ws_probe, sizeof(ws_probe)) == 0) {
-                uint64_t hgen = 0ULL;
-                uint64_t agen = 0ULL;
-                if (ensure_weights_loaded(dev, hash64, has_preset, preset) &&
-                    ensure_scratch_buffers(dev, hdr->width, plan.gpu.padded_h, &hgen) &&
-                    vk_ane_ensure_program_banks(dev, &ws_hdr, &ws_geom, 4U, &agen)) {
-                    bool ws_ready = false;
-                    pthread_mutex_lock(&dev->ane_lock);
-                    ws_ready = dev->ane.program_loaded &&
-                               dev->ane.use_timeline &&
-                               dev->ane.bank_count >= 4U;
-                    pthread_mutex_unlock(&dev->ane_lock);
-                    if (ws_ready) {
-                        out_plan->route = VK_HYBRID_ROUTE_HYBRID_TILE;
-                        out_plan->ane_program_gen = agen;
-                        out_plan->hybrid_state_gen = hgen;
-                        out_plan->ane_hdr = ws_hdr;
-                        out_plan->ane_geom = ws_geom;
-                        out_plan->tile_plan = plan;
-                        out_plan->wsplit = true;
-                        out_plan->wsplit_mid_x = mid_x;
-                        out_plan->wsplit_half_w = half_w;
-                        out_plan->wsplit_right_in_x0 = right_in_x0;
-                        out_plan->wsplit_right_src_x = right_src_x;
-                        layer_log_info("Enabled W-Split ANE tile: 2 x %ux%u (s1_w=%u mid=%u right_x0=%u crop=%u)",
-                                       half_w, grid_h, s1_w, mid_x, right_in_x0, right_src_x);
-                        return true;
+                Fsr4AneSentinelHeader ws_hdr = *hdr;
+                ws_hdr.mode = FSR4_ANE_MODE_HYBRID_TILE;
+                ws_hdr.flags |= FSR4_ANE_FLAG_SCRATCH_POST_STEM |
+                                FSR4_ANE_FLAG_INPUT_IS_BUFFER |
+                                FSR4_ANE_FLAG_OUTPUT_IS_BUFFER;
+                ws_hdr.in_channels = 16U;
+                ws_hdr.out_channels = 16U;
+                ws_hdr.tile_x = 0U;
+                ws_hdr.tile_y = (uint16_t)plan.ane.in_y;
+                ws_hdr.tile_w = (uint16_t)(half_w * 2U);
+                ws_hdr.tile_h = (uint16_t)plan.ane.padded_h;
+                fsr4_ane_header_finalize(&ws_hdr);
+
+                Fsr4AneGeometry ws_geom;
+                memset(&ws_geom, 0, sizeof(ws_geom));
+                ws_geom.grid_w = half_w;
+                ws_geom.grid_h = grid_h;
+                ws_geom.ane_in_channels = 16U;
+                ws_geom.ane_out_channels = 16U;
+                ws_geom.row_stride_bytes = ws_lay.row_stride_bytes;
+                ws_geom.row_stride_u32 = ws_geom.row_stride_bytes / 4U;
+                ws_geom.plane_stride_bytes = ws_lay.plane_stride_bytes;
+                ws_geom.in_surface_bytes = ws_lay.total_bytes;
+                ws_geom.out_surface_bytes = ws_lay.total_bytes;
+                ws_geom.s2d_factor = 1U;
+
+                char ws_probe[512];
+                if (ane_cache_resolve_hwx(NULL, dev->ane_info.chip_family, &ws_hdr, &ws_geom,
+                                          ws_probe, sizeof(ws_probe)) == 0) {
+                    uint64_t hgen = 0ULL;
+                    uint64_t agen = 0ULL;
+                    if (ensure_weights_loaded(dev, hash64, has_preset, preset) &&
+                        ensure_scratch_buffers(dev, hdr->width, plan.gpu.padded_h, &hgen) &&
+                        vk_ane_ensure_program_banks(dev, &ws_hdr, &ws_geom, ANE_MAX_BANKS, &agen)) {
+                        bool ws_ready = false;
+                        uint32_t ws_banks = 0U;
+                        pthread_mutex_lock(&dev->ane_lock);
+                        ws_banks = dev->ane.bank_count;
+                        ws_ready = dev->ane.program_loaded &&
+                                   dev->ane.use_timeline &&
+                                   ws_banks >= 4U;
+                        pthread_mutex_unlock(&dev->ane_lock);
+                        if (ws_ready) {
+                            out_plan->route = VK_HYBRID_ROUTE_HYBRID_TILE;
+                            out_plan->ane_program_gen = agen;
+                            out_plan->hybrid_state_gen = hgen;
+                            out_plan->ane_hdr = ws_hdr;
+                            out_plan->ane_geom = ws_geom;
+                            out_plan->tile_plan = plan;
+                            out_plan->wsplit = true;
+                            out_plan->wsplit_mid_x = mid_x;
+                            out_plan->wsplit_half_w = half_w;
+                            out_plan->wsplit_right_in_x0 = right_in_x0;
+                            out_plan->wsplit_right_src_x = right_src_x;
+                            layer_log_info("Enabled W-Split ANE tile: 2 x %ux%u (s1_w=%u mid=%u right_x0=%u crop=%u banks=%u)",
+                                           half_w, grid_h, s1_w, mid_x, right_in_x0, right_src_x, ws_banks);
+                            return true;
+                        }
                     }
                 }
             }
         }
+
+        /* Build synthetic post-stem ANE header for the bottom 20% strip (16 -> 16 @ H/2 x W/2) */
+        Fsr4AneSentinelHeader ane_hdr = *hdr;
+        ane_hdr.mode = FSR4_ANE_MODE_HYBRID_TILE;
+        ane_hdr.flags |= FSR4_ANE_FLAG_SCRATCH_POST_STEM |
+                         FSR4_ANE_FLAG_INPUT_IS_BUFFER |
+                         FSR4_ANE_FLAG_OUTPUT_IS_BUFFER;
+        ane_hdr.in_channels = 16U;
+        ane_hdr.out_channels = 16U;
+        ane_hdr.tile_x = 0U;
+        ane_hdr.tile_y = (uint16_t)plan.ane.in_y;
+        ane_hdr.tile_w = (uint16_t)plan.out_w;
+        ane_hdr.tile_h = (uint16_t)plan.ane.padded_h;
+        fsr4_ane_header_finalize(&ane_hdr);
+
+        Fsr4AneGeometry ane_geom;
+        memset(&ane_geom, 0, sizeof(ane_geom));
+        ane_geom.grid_w = (plan.out_w + 1U) / 2U;
+        ane_geom.grid_h = plan.ane.padded_h / 2U;
+        ane_geom.ane_in_channels = 16U;
+        ane_geom.ane_out_channels = 16U;
+        ane_geom.row_stride_bytes = plan.ane.scale1.row_stride_bytes;
+        ane_geom.row_stride_u32 = ane_geom.row_stride_bytes / 4U;
+        ane_geom.plane_stride_bytes = plan.ane.scale1.plane_stride_bytes;
+        ane_geom.in_surface_bytes = plan.ane.scale1.total_bytes;
+        ane_geom.out_surface_bytes = plan.ane.scale1.total_bytes;
+        ane_geom.s2d_factor = 1U;
+
+        char hwx_probe[512];
+        if (ane_cache_resolve_hwx(NULL, dev->ane_info.chip_family, &ane_hdr, &ane_geom,
+                                  hwx_probe, sizeof(hwx_probe)) != 0) {
+            continue;
+        }
+
+        if (!ensure_weights_loaded(dev, hash64, has_preset, preset)) {
+            return false;
+        }
+
+        uint64_t hgen = 0ULL;
+        if (!ensure_scratch_buffers(dev, hdr->width, plan.gpu.padded_h, &hgen)) {
+            return false;
+        }
+
+        uint64_t agen = 0ULL;
+        if (!vk_ane_ensure_program_banks(dev, &ane_hdr, &ane_geom, ANE_FRAME_SLOTS, &agen)) {
+            return false;
+        }
+
+        out_plan->route = VK_HYBRID_ROUTE_HYBRID_TILE;
+        out_plan->ane_program_gen = agen;
+        out_plan->hybrid_state_gen = hgen;
+        out_plan->ane_hdr = ane_hdr;
+        out_plan->ane_geom = ane_geom;
+        out_plan->tile_plan = plan;
+        return true;
     }
 
-    /* Build synthetic post-stem ANE header for the bottom 20% strip (16 -> 16 @ H/2 x W/2) */
-    Fsr4AneSentinelHeader ane_hdr = *hdr;
-    ane_hdr.mode = FSR4_ANE_MODE_HYBRID_TILE;
-    ane_hdr.flags |= FSR4_ANE_FLAG_SCRATCH_POST_STEM |
-                     FSR4_ANE_FLAG_INPUT_IS_BUFFER |
-                     FSR4_ANE_FLAG_OUTPUT_IS_BUFFER;
-    ane_hdr.in_channels = 16U;
-    ane_hdr.out_channels = 16U;
-    ane_hdr.tile_x = 0U;
-    ane_hdr.tile_y = (uint16_t)plan.ane.in_y;
-    ane_hdr.tile_w = (uint16_t)plan.out_w;
-    ane_hdr.tile_h = (uint16_t)plan.ane.padded_h;
-    fsr4_ane_header_finalize(&ane_hdr);
-
-    Fsr4AneGeometry ane_geom;
-    memset(&ane_geom, 0, sizeof(ane_geom));
-    ane_geom.grid_w = plan.out_w / 2U;
-    ane_geom.grid_h = plan.ane.padded_h / 2U;
-    ane_geom.ane_in_channels = 16U;
-    ane_geom.ane_out_channels = 16U;
-    ane_geom.row_stride_bytes = plan.ane.scale1.row_stride_bytes;
-    ane_geom.row_stride_u32 = ane_geom.row_stride_bytes / 4U;
-    ane_geom.plane_stride_bytes = plan.ane.scale1.plane_stride_bytes;
-    ane_geom.in_surface_bytes = plan.ane.scale1.total_bytes;
-    ane_geom.out_surface_bytes = plan.ane.scale1.total_bytes;
-    ane_geom.s2d_factor = 1U;
-
-    char hwx_probe[512];
-    if (ane_cache_resolve_hwx(NULL, dev->ane_info.chip_family, &ane_hdr, &ane_geom,
-                              hwx_probe, sizeof(hwx_probe)) != 0) {
-        return false;
-    }
-
-    if (!ensure_weights_loaded(dev, hash64, has_preset, preset)) {
-        return false;
-    }
-
-    uint64_t hgen = 0ULL;
-    if (!ensure_scratch_buffers(dev, hdr->width, plan.gpu.padded_h, &hgen)) {
-        return false;
-    }
-
-    uint64_t agen = 0ULL;
-    if (!vk_ane_ensure_program(dev, &ane_hdr, &ane_geom, &agen)) {
-        return false;
-    }
-
-    out_plan->route = VK_HYBRID_ROUTE_HYBRID_TILE;
-    out_plan->ane_program_gen = agen;
-    out_plan->hybrid_state_gen = hgen;
-    out_plan->ane_hdr = ane_hdr;
-    out_plan->ane_geom = ane_geom;
-    out_plan->tile_plan = plan;
-    return true;
+    return false;
 }
 
 static bool try_setup_scratch_pure_ane(
@@ -2125,6 +2575,9 @@ static bool try_setup_pure_ane(
     const Fsr4AneGeometry *geom,
     VkHybridRoutePlan *out_plan)
 {
+    if ((hdr->width & 1U) != 0U || (hdr->height & 1U) != 0U) {
+        return false;
+    }
     Fsr4AneSentinelHeader ane_hdr = *hdr;
     if (ane_hdr.mode == FSR4_ANE_MODE_AUTO) {
         ane_hdr.mode = FSR4_ANE_MODE_PURE_ANE;
@@ -2281,7 +2734,7 @@ static bool vk_hybrid_prepare_route_uncached(
         uint64_t pixels = (uint64_t)hdr->width * (uint64_t)hdr->height;
         bool prefer_tile = has_ane && can_gpu &&
                            (dev->gpu_cores >= 16U) &&
-                           (pixels >= (1920ULL * 1080ULL));
+                           (pixels >= (1280ULL * 720ULL));
         if (prefer_tile &&
             try_setup_scratch_hybrid_tile(dev, hdr, tile_frac, halo_px, out_plan)) {
             out_plan->reason = "AUTO scratch post-stem: concurrent HYBRID_TILE (80% GPU || 20% ANE)";
@@ -2410,7 +2863,7 @@ static bool vk_hybrid_prepare_route_uncached(
     }
 
     uint64_t pixels = (uint64_t)hdr->width * (uint64_t)hdr->height;
-    bool prefer_tile = can_gpu && (dev->gpu_cores >= 16U) && (pixels >= (1920ULL * 1080ULL));
+    bool prefer_tile = can_gpu && (dev->gpu_cores >= 16U) && (pixels >= (1280ULL * 720ULL));
 
     if (prefer_tile) {
         if (try_setup_hybrid_tile(dev, hdr, tile_frac, halo_px, out_plan)) {
@@ -2584,45 +3037,72 @@ bool vk_hybrid_prepare_route(
 
 static void rec_s1_blk(
     DeviceData *dev, VkCommandBuffer cmd, const VkHybridExecState *hs,
-    VkDescriptorSet ds, uint32_t w1, uint32_t h1)
+    VkDescriptorSet ds, uint64_t src_bda, int w_sid, uint64_t dst_bda,
+    uint32_t w1, uint32_t h1)
 {
-    fsr4_pc_fused_block_t pc = { w1, h1, FSR4_ACT_RELU, 1U };
     fsr4_dispatch_dims_t d = hs->use_cmat
-                                 ? fsr4_dispatch_cmat_16x8(w1, h1)
+                                 ? fsr4_dispatch_cmat_16x16(w1, h1)
                                  : fsr4_dispatch_fused_16x16(w1, h1, 1U);
     dev->vt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s1.pipe);
-    dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s1.pl, 0U, 1U, &ds, 0U, NULL);
-    dev->vt.CmdPushConstants(cmd, hs->p_s1.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    if (hs->use_cmat_bda) {
+        fsr4_pc_fused_block_bda_t pc = {
+            src_bda, hs->b_weights.bda + hs->slices[w_sid].off, dst_bda,
+            w1, h1, FSR4_ACT_RELU, 1U
+        };
+        dev->vt.CmdPushConstants(cmd, hs->p_s1.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    } else {
+        fsr4_pc_fused_block_t pc = { w1, h1, FSR4_ACT_RELU, 1U };
+        dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s1.pl, 0U, 1U, &ds, 0U, NULL);
+        dev->vt.CmdPushConstants(cmd, hs->p_s1.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    }
     dev->vt.CmdDispatch(cmd, d.groups_x, d.groups_y, d.groups_z);
     emit_compute_barrier(dev, cmd);
 }
 
 static void rec_s2_blk(
     DeviceData *dev, VkCommandBuffer cmd, const VkHybridExecState *hs,
-    VkDescriptorSet ds, uint32_t w2, uint32_t h2)
+    VkDescriptorSet ds, uint64_t src_bda, int w_sid, uint64_t dst_bda,
+    uint32_t w2, uint32_t h2)
 {
-    fsr4_pc_fused_block_t pc = { w2, h2, FSR4_ACT_RELU, 1U };
     fsr4_dispatch_dims_t d = hs->use_cmat
-                                 ? fsr4_dispatch_cmat_16x8(w2, h2)
+                                 ? fsr4_dispatch_cmat_16x16(w2, h2)
                                  : fsr4_dispatch_s2_block(w2, h2);
     dev->vt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s2.pipe);
-    dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s2.pl, 0U, 1U, &ds, 0U, NULL);
-    dev->vt.CmdPushConstants(cmd, hs->p_s2.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    if (hs->use_cmat_bda) {
+        fsr4_pc_fused_block_bda_t pc = {
+            src_bda, hs->b_weights.bda + hs->slices[w_sid].off, dst_bda,
+            w2, h2, FSR4_ACT_RELU, 1U
+        };
+        dev->vt.CmdPushConstants(cmd, hs->p_s2.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    } else {
+        fsr4_pc_fused_block_t pc = { w2, h2, FSR4_ACT_RELU, 1U };
+        dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s2.pl, 0U, 1U, &ds, 0U, NULL);
+        dev->vt.CmdPushConstants(cmd, hs->p_s2.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    }
     dev->vt.CmdDispatch(cmd, d.groups_x, d.groups_y, d.groups_z);
     emit_compute_barrier(dev, cmd);
 }
 
 static void rec_s3_blk(
     DeviceData *dev, VkCommandBuffer cmd, const VkHybridExecState *hs,
-    VkDescriptorSet ds, uint32_t w3, uint32_t h3)
+    VkDescriptorSet ds, uint64_t src_bda, int w_sid, uint64_t dst_bda,
+    uint32_t w3, uint32_t h3)
 {
-    fsr4_pc_fused_block_t pc = { w3, h3, FSR4_ACT_RELU, 1U };
     fsr4_dispatch_dims_t d = hs->use_cmat
                                  ? fsr4_dispatch_s3_block_cmat(w3, h3)
                                  : fsr4_dispatch_s3_block(w3, h3);
     dev->vt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s3.pipe);
-    dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s3.pl, 0U, 1U, &ds, 0U, NULL);
-    dev->vt.CmdPushConstants(cmd, hs->p_s3.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    if (hs->use_cmat_bda) {
+        fsr4_pc_fused_block_bda_t pc = {
+            src_bda, hs->b_weights.bda + hs->slices[w_sid].off, dst_bda,
+            w3, h3, FSR4_ACT_RELU, 1U
+        };
+        dev->vt.CmdPushConstants(cmd, hs->p_s3.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    } else {
+        fsr4_pc_fused_block_t pc = { w3, h3, FSR4_ACT_RELU, 1U };
+        dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s3.pl, 0U, 1U, &ds, 0U, NULL);
+        dev->vt.CmdPushConstants(cmd, hs->p_s3.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    }
     dev->vt.CmdDispatch(cmd, d.groups_x, d.groups_y, d.groups_z);
     emit_compute_barrier(dev, cmd);
 }
@@ -2663,11 +3143,23 @@ static void rec_s1_blk_down(
     DeviceData *dev, VkCommandBuffer cmd, const VkHybridExecState *hs,
     VkDescriptorSet ds, uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2)
 {
-    fsr4_pc_block_down_t pc = { w1, h1, w2, h2, FSR4_ACT_RELU, 1U, FSR4_ACT_NONE, 0U };
-    fsr4_dispatch_dims_t d = fsr4_dispatch_cmat_16x8(w1, h1);
+    fsr4_dispatch_dims_t d = fsr4_dispatch_cmat_16x16(w1, h1);
     dev->vt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s1_down.pipe);
-    dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s1_down.pl, 0U, 1U, &ds, 0U, NULL);
-    dev->vt.CmdPushConstants(cmd, hs->p_s1_down.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    if (hs->use_cmat_bda) {
+        fsr4_pc_block_down_bda_t pc = {
+            hs->b_s1_b.bda,
+            hs->b_weights.bda + hs->slices[FSR4_GPU_SLICE_E1_B1].off,
+            hs->b_weights.bda + hs->slices[FSR4_GPU_SLICE_DOWN12].off,
+            hs->b_s1_skip_unet.bda,
+            hs->b_s2_a.bda,
+            w1, h1, w2, h2, FSR4_ACT_RELU, 1U, FSR4_ACT_NONE, 0U
+        };
+        dev->vt.CmdPushConstants(cmd, hs->p_s1_down.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    } else {
+        fsr4_pc_block_down_t pc = { w1, h1, w2, h2, FSR4_ACT_RELU, 1U, FSR4_ACT_NONE, 0U };
+        dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s1_down.pl, 0U, 1U, &ds, 0U, NULL);
+        dev->vt.CmdPushConstants(cmd, hs->p_s1_down.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    }
     dev->vt.CmdDispatch(cmd, d.groups_x, d.groups_y, d.groups_z);
     emit_compute_barrier(dev, cmd);
 }
@@ -2676,11 +3168,23 @@ static void rec_s2_blk_down(
     DeviceData *dev, VkCommandBuffer cmd, const VkHybridExecState *hs,
     VkDescriptorSet ds, uint32_t w2, uint32_t h2, uint32_t w3, uint32_t h3)
 {
-    fsr4_pc_block_down_t pc = { w2, h2, w3, h3, FSR4_ACT_RELU, 1U, FSR4_ACT_NONE, 0U };
-    fsr4_dispatch_dims_t d = fsr4_dispatch_cmat_16x8(w2, h2);
+    fsr4_dispatch_dims_t d = fsr4_dispatch_cmat_16x16(w2, h2);
     dev->vt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s2_down.pipe);
-    dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s2_down.pl, 0U, 1U, &ds, 0U, NULL);
-    dev->vt.CmdPushConstants(cmd, hs->p_s2_down.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    if (hs->use_cmat_bda) {
+        fsr4_pc_block_down_bda_t pc = {
+            hs->b_s2_b.bda,
+            hs->b_weights.bda + hs->slices[FSR4_GPU_SLICE_E2_B1].off,
+            hs->b_weights.bda + hs->slices[FSR4_GPU_SLICE_DOWN23].off,
+            hs->b_s2_skip.bda,
+            hs->b_s3_a.bda,
+            w2, h2, w3, h3, FSR4_ACT_RELU, 1U, FSR4_ACT_NONE, 0U
+        };
+        dev->vt.CmdPushConstants(cmd, hs->p_s2_down.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    } else {
+        fsr4_pc_block_down_t pc = { w2, h2, w3, h3, FSR4_ACT_RELU, 1U, FSR4_ACT_NONE, 0U };
+        dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s2_down.pl, 0U, 1U, &ds, 0U, NULL);
+        dev->vt.CmdPushConstants(cmd, hs->p_s2_down.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    }
     dev->vt.CmdDispatch(cmd, d.groups_x, d.groups_y, d.groups_z);
     emit_compute_barrier(dev, cmd);
 }
@@ -2689,11 +3193,23 @@ static void rec_s3_blk_up(
     DeviceData *dev, VkCommandBuffer cmd, const VkHybridExecState *hs,
     VkDescriptorSet ds, uint32_t w3, uint32_t h3, uint32_t w2, uint32_t h2)
 {
-    fsr4_pc_block_up_t pc = { w3, h3, w2, h2, FSR4_ACT_RELU, 1U, FSR4_UP_SKIP_ADD, FSR4_ACT_NONE };
     fsr4_dispatch_dims_t d = fsr4_dispatch_s3_block_cmat(w3, h3);
     dev->vt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s3_up.pipe);
-    dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s3_up.pl, 0U, 1U, &ds, 0U, NULL);
-    dev->vt.CmdPushConstants(cmd, hs->p_s3_up.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    if (hs->use_cmat_bda) {
+        fsr4_pc_block_up_bda_t pc = {
+            hs->b_s3_a.bda,
+            hs->b_s2_skip.bda,
+            hs->b_weights.bda + hs->slices[FSR4_GPU_SLICE_B3_B2].off,
+            hs->b_weights.bda + hs->slices[FSR4_GPU_SLICE_UP32].off,
+            hs->b_s2_a.bda,
+            w3, h3, w2, h2, FSR4_ACT_RELU, 1U, FSR4_UP_SKIP_ADD, FSR4_ACT_NONE
+        };
+        dev->vt.CmdPushConstants(cmd, hs->p_s3_up.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    } else {
+        fsr4_pc_block_up_t pc = { w3, h3, w2, h2, FSR4_ACT_RELU, 1U, FSR4_UP_SKIP_ADD, FSR4_ACT_NONE };
+        dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s3_up.pl, 0U, 1U, &ds, 0U, NULL);
+        dev->vt.CmdPushConstants(cmd, hs->p_s3_up.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    }
     dev->vt.CmdDispatch(cmd, d.groups_x, d.groups_y, d.groups_z);
     emit_compute_barrier(dev, cmd);
 }
@@ -2702,11 +3218,23 @@ static void rec_s2_blk_up(
     DeviceData *dev, VkCommandBuffer cmd, const VkHybridExecState *hs,
     VkDescriptorSet ds, uint32_t w2, uint32_t h2, uint32_t w1, uint32_t h1)
 {
-    fsr4_pc_block_up_t pc = { w2, h2, w1, h1, FSR4_ACT_RELU, 1U, FSR4_UP_SKIP_ADD, FSR4_ACT_NONE };
-    fsr4_dispatch_dims_t d = fsr4_dispatch_cmat_16x8(w2, h2);
+    fsr4_dispatch_dims_t d = fsr4_dispatch_cmat_16x16(w2, h2);
     dev->vt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s2_up.pipe);
-    dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s2_up.pl, 0U, 1U, &ds, 0U, NULL);
-    dev->vt.CmdPushConstants(cmd, hs->p_s2_up.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    if (hs->use_cmat_bda) {
+        fsr4_pc_block_up_bda_t pc = {
+            hs->b_s2_b.bda,
+            hs->b_s1_skip_unet.bda,
+            hs->b_weights.bda + hs->slices[FSR4_GPU_SLICE_D2_B1].off,
+            hs->b_weights.bda + hs->slices[FSR4_GPU_SLICE_UP21].off,
+            hs->b_s1_a.bda,
+            w2, h2, w1, h1, FSR4_ACT_RELU, 1U, FSR4_UP_SKIP_ADD, FSR4_ACT_NONE
+        };
+        dev->vt.CmdPushConstants(cmd, hs->p_s2_up.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    } else {
+        fsr4_pc_block_up_t pc = { w2, h2, w1, h1, FSR4_ACT_RELU, 1U, FSR4_UP_SKIP_ADD, FSR4_ACT_NONE };
+        dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s2_up.pl, 0U, 1U, &ds, 0U, NULL);
+        dev->vt.CmdPushConstants(cmd, hs->p_s2_up.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    }
     dev->vt.CmdDispatch(cmd, d.groups_x, d.groups_y, d.groups_z);
     emit_compute_barrier(dev, cmd);
 }
@@ -2935,6 +3463,44 @@ static void compute_scratch_pack_bounds(
     *out_bx_end = bx_end;
 }
 
+static void write_ds_ssbo1_cached(
+    DeviceData *dev,
+    VkDescriptorSet ds,
+    VkHybridScratchDsCache *cache,
+    const VkDescriptorBufferInfo *bi)
+{
+    if (cache && cache->valid &&
+        cache->buf[0] == bi->buffer && cache->off[0] == bi->offset && cache->range[0] == bi->range) {
+        return;
+    }
+    write_ds_ssbos(dev, ds, bi, 1U);
+    if (cache) {
+        cache->valid = true;
+        cache->buf[0] = bi->buffer;
+        cache->off[0] = bi->offset;
+        cache->range[0] = bi->range;
+    }
+}
+
+static void write_ds_head1_cached(
+    DeviceData *dev,
+    VkDescriptorSet ds,
+    VkHybridHeadBdaDsCache *cache,
+    const VkDescriptorBufferInfo *bi)
+{
+    if (cache && cache->valid &&
+        cache->buf[0] == bi->buffer && cache->off[0] == bi->offset && cache->range[0] == bi->range) {
+        return;
+    }
+    write_ds_ssbos(dev, ds, bi, 1U);
+    if (cache) {
+        cache->valid = true;
+        cache->buf[0] = bi->buffer;
+        cache->off[0] = bi->offset;
+        cache->range[0] = bi->range;
+    }
+}
+
 static void write_ds_ssbos_cached(
     DeviceData *dev,
     VkDescriptorSet ds,
@@ -2956,6 +3522,36 @@ static void write_ds_ssbos_cached(
             cache->range[i] = bi[i].range;
         }
     }
+}
+
+static void write_ds_ssbos4_cached(
+    DeviceData *dev,
+    VkDescriptorSet ds,
+    VkHybridHeadBdaDsCache *cache,
+    const VkDescriptorBufferInfo bi[4])
+{
+    if (cache && cache->valid &&
+        cache->buf[0] == bi[0].buffer && cache->off[0] == bi[0].offset && cache->range[0] == bi[0].range &&
+        cache->buf[1] == bi[1].buffer && cache->off[1] == bi[1].offset && cache->range[1] == bi[1].range &&
+        cache->buf[2] == bi[2].buffer && cache->off[2] == bi[2].offset && cache->range[2] == bi[2].range &&
+        cache->buf[3] == bi[3].buffer && cache->off[3] == bi[3].offset && cache->range[3] == bi[3].range) {
+        return;
+    }
+    write_ds_ssbos(dev, ds, bi, 4U);
+    if (cache) {
+        cache->valid = true;
+        for (uint32_t i = 0; i < 4U; ++i) {
+            cache->buf[i] = bi[i].buffer;
+            cache->off[i] = bi[i].offset;
+            cache->range[i] = bi[i].range;
+        }
+    }
+}
+
+static inline uint32_t postpass_head_s1_stride(uint32_t s1_w)
+{
+    /* Align to 4 S1 pixels = 128-byte cache-line row alignment at 32 B/px */
+    return fsr4_align_up_u32(s1_w, 4U);
 }
 
 static bool rec_scratch_unpack_x(
@@ -3172,42 +3768,65 @@ static bool rec_s1_scratch_in(
     uint32_t h1)
 {
     Fsr4AneScratchLayout slay;
-    if (!fsr4_ane_decode_scratch_layout(hdr, &slay)) {
+    if (!fsr4_ane_decode_scratch_layout(hdr, &slay) || slay.elem_fmt > 2U) {
         return false;
     }
 
+    const VkHybridPipe *pipe = &hs->p_s1_scratch_in_fmt[slay.elem_fmt];
     VkDescriptorBufferInfo bi[3];
     uint32_t src_base_u32 = 0U;
     make_aligned_ssbo_binding(dev, res->in_buffer, res->in_offset, res->in_range, &bi[0], &src_base_u32);
-    bi[1].buffer = hs->b_weights.buffer;
-    bi[1].offset = hs->slices[FSR4_GPU_SLICE_E1_B0].off;
-    bi[1].range  = hs->slices[FSR4_GPU_SLICE_E1_B0].bytes;
-    bi[2].buffer = hs->b_s1_b.buffer;
-    bi[2].offset = 0U;
-    bi[2].range  = VK_WHOLE_SIZE;
-    write_ds_ssbos_cached(dev, ds, ds_cache, bi);
 
-    Fsr4S1ScratchInPC pc;
-    memset(&pc, 0, sizeof(pc));
-    pc.w1                 = w1;
-    pc.h1                 = h1;
-    pc.s1_w               = slay.s1_w;
-    pc.s1_h               = slay.s1_h;
-    pc.strip_y0           = strip_y0;
-    pc.pad_x              = slay.pad_x;
-    pc.pad_y              = slay.pad_y;
-    pc.src_row_stride_u32 = slay.row_stride_bytes / 4U;
-    pc.src_base_u32       = src_base_u32;
-    pc.elem_fmt           = slay.elem_fmt;
-    pc.act_type           = FSR4_ACT_RELU;
-    pc.flags              = 1U;
+    fsr4_dispatch_dims_t d = fsr4_dispatch_cmat_16x16(w1, h1);
+    dev->vt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->pipe);
+    if (hs->use_cmat_bda) {
+        write_ds_ssbo1_cached(dev, ds, ds_cache, &bi[0]);
+        Fsr4S1ScratchInBdaPC pc;
+        memset(&pc, 0, sizeof(pc));
+        pc.w_bda              = hs->b_weights.bda + hs->slices[FSR4_GPU_SLICE_E1_B0].off;
+        pc.dst_bda            = hs->b_s1_b.bda;
+        pc.w1                 = w1;
+        pc.h1                 = h1;
+        pc.s1_w               = slay.s1_w;
+        pc.s1_h               = slay.s1_h;
+        pc.strip_y0           = strip_y0;
+        pc.pad_x              = slay.pad_x;
+        pc.pad_y              = slay.pad_y;
+        pc.src_row_stride_u32 = slay.row_stride_bytes / 4U;
+        pc.src_base_u32       = src_base_u32;
+        pc.elem_fmt           = slay.elem_fmt;
+        pc.act_type           = FSR4_ACT_RELU;
+        pc.flags              = 1U;
+        dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->pl,
+                                      0U, 1U, &ds, 0U, NULL);
+        dev->vt.CmdPushConstants(cmd, pipe->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    } else {
+        bi[1].buffer = hs->b_weights.buffer;
+        bi[1].offset = hs->slices[FSR4_GPU_SLICE_E1_B0].off;
+        bi[1].range  = hs->slices[FSR4_GPU_SLICE_E1_B0].bytes;
+        bi[2].buffer = hs->b_s1_b.buffer;
+        bi[2].offset = 0U;
+        bi[2].range  = VK_WHOLE_SIZE;
+        write_ds_ssbos_cached(dev, ds, ds_cache, bi);
 
-    fsr4_dispatch_dims_t d = fsr4_dispatch_cmat_16x8(w1, h1);
-    dev->vt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s1_scratch_in.pipe);
-    dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s1_scratch_in.pl,
-                                  0U, 1U, &ds, 0U, NULL);
-    dev->vt.CmdPushConstants(cmd, hs->p_s1_scratch_in.pl, VK_SHADER_STAGE_COMPUTE_BIT,
-                             0U, sizeof(pc), &pc);
+        Fsr4S1ScratchInPC pc;
+        memset(&pc, 0, sizeof(pc));
+        pc.w1                 = w1;
+        pc.h1                 = h1;
+        pc.s1_w               = slay.s1_w;
+        pc.s1_h               = slay.s1_h;
+        pc.strip_y0           = strip_y0;
+        pc.pad_x              = slay.pad_x;
+        pc.pad_y              = slay.pad_y;
+        pc.src_row_stride_u32 = slay.row_stride_bytes / 4U;
+        pc.src_base_u32       = src_base_u32;
+        pc.elem_fmt           = slay.elem_fmt;
+        pc.act_type           = FSR4_ACT_RELU;
+        pc.flags              = 1U;
+        dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->pl,
+                                      0U, 1U, &ds, 0U, NULL);
+        dev->vt.CmdPushConstants(cmd, pipe->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    }
     dev->vt.CmdDispatch(cmd, d.groups_x, d.groups_y, d.groups_z);
     emit_compute_barrier(dev, cmd);
     return true;
@@ -3227,7 +3846,7 @@ static bool rec_s1_scratch_out(
     bool zero_bottom)
 {
     Fsr4AneScratchLayout slay;
-    if (!fsr4_ane_decode_scratch_layout(hdr, &slay)) {
+    if (!fsr4_ane_decode_scratch_layout(hdr, &slay) || slay.elem_fmt > 2U) {
         return false;
     }
 
@@ -3239,40 +3858,65 @@ static bool rec_s1_scratch_out(
         return false;
     }
 
+    const VkHybridPipe *pipe = &hs->p_s1_scratch_out_fmt[slay.elem_fmt];
     VkDescriptorBufferInfo bi[3];
     uint32_t dst_base_u32 = 0U;
-    bi[0].buffer = hs->b_s1_a.buffer;
-    bi[0].offset = 0U;
-    bi[0].range  = VK_WHOLE_SIZE;
-    bi[1].buffer = hs->b_weights.buffer;
-    bi[1].offset = hs->slices[FSR4_GPU_SLICE_D1_B0].off;
-    bi[1].range  = hs->slices[FSR4_GPU_SLICE_D1_B0].bytes;
     make_aligned_ssbo_binding(dev, res->out_buffer, res->out_offset, res->out_range, &bi[2], &dst_base_u32);
-    write_ds_ssbos_cached(dev, ds, ds_cache, bi);
 
-    Fsr4S1ScratchOutPC pc;
-    memset(&pc, 0, sizeof(pc));
-    pc.src_w              = src_w;
-    pc.src_h              = src_h;
-    pc.s1_w               = slay.s1_w;
-    pc.write_y_end        = write_y_end;
-    pc.by_start           = by_start;
-    pc.by_end             = by_end;
-    pc.bx_end             = bx_end;
-    pc.pad_x              = slay.pad_x;
-    pc.pad_y              = slay.pad_y;
-    pc.dst_row_stride_u32 = slay.row_stride_bytes / 4U;
-    pc.dst_base_u32       = dst_base_u32;
-    pc.elem_fmt           = slay.elem_fmt;
-    pc.act_type           = FSR4_ACT_RELU;
-    pc.flags              = 1U;
+    fsr4_dispatch_dims_t d = fsr4_dispatch_cmat_16x16(slay.s1_w, write_y_end);
+    dev->vt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->pipe);
+    if (hs->use_cmat_bda) {
+        write_ds_ssbo1_cached(dev, ds, ds_cache, &bi[2]);
+        Fsr4S1ScratchOutBdaPC pc;
+        memset(&pc, 0, sizeof(pc));
+        pc.src_bda            = hs->b_s1_a.bda;
+        pc.w_bda              = hs->b_weights.bda + hs->slices[FSR4_GPU_SLICE_D1_B0].off;
+        pc.src_w              = src_w;
+        pc.src_h              = src_h;
+        pc.s1_w               = slay.s1_w;
+        pc.write_y_end        = write_y_end;
+        pc.by_start           = by_start;
+        pc.by_end             = by_end;
+        pc.bx_end             = bx_end;
+        pc.pad_x              = slay.pad_x;
+        pc.pad_y              = slay.pad_y;
+        pc.dst_row_stride_u32 = slay.row_stride_bytes / 4U;
+        pc.dst_base_u32       = dst_base_u32;
+        pc.elem_fmt           = slay.elem_fmt;
+        pc.act_type           = FSR4_ACT_RELU;
+        pc.flags              = 1U;
+        dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->pl,
+                                      0U, 1U, &ds, 0U, NULL);
+        dev->vt.CmdPushConstants(cmd, pipe->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    } else {
+        bi[0].buffer = hs->b_s1_a.buffer;
+        bi[0].offset = 0U;
+        bi[0].range  = VK_WHOLE_SIZE;
+        bi[1].buffer = hs->b_weights.buffer;
+        bi[1].offset = hs->slices[FSR4_GPU_SLICE_D1_B0].off;
+        bi[1].range  = hs->slices[FSR4_GPU_SLICE_D1_B0].bytes;
+        write_ds_ssbos_cached(dev, ds, ds_cache, bi);
 
-    fsr4_dispatch_dims_t d = fsr4_dispatch_cmat_16x8(slay.s1_w, write_y_end);
-    dev->vt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s1_scratch_out.pipe);
-    dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s1_scratch_out.pl,
-                                  0U, 1U, &ds, 0U, NULL);
-    dev->vt.CmdPushConstants(cmd, hs->p_s1_scratch_out.pl, VK_SHADER_STAGE_COMPUTE_BIT,
-                             0U, sizeof(pc), &pc);
+        Fsr4S1ScratchOutPC pc;
+        memset(&pc, 0, sizeof(pc));
+        pc.src_w              = src_w;
+        pc.src_h              = src_h;
+        pc.s1_w               = slay.s1_w;
+        pc.write_y_end        = write_y_end;
+        pc.by_start           = by_start;
+        pc.by_end             = by_end;
+        pc.bx_end             = bx_end;
+        pc.pad_x              = slay.pad_x;
+        pc.pad_y              = slay.pad_y;
+        pc.dst_row_stride_u32 = slay.row_stride_bytes / 4U;
+        pc.dst_base_u32       = dst_base_u32;
+        pc.elem_fmt           = slay.elem_fmt;
+        pc.act_type           = FSR4_ACT_RELU;
+        pc.flags              = 1U;
+        dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->pl,
+                                      0U, 1U, &ds, 0U, NULL);
+        dev->vt.CmdPushConstants(cmd, pipe->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    }
     dev->vt.CmdDispatch(cmd, d.groups_x, d.groups_y, d.groups_z);
     return true;
 }
@@ -3280,6 +3924,137 @@ static bool rec_s1_scratch_out(
 /* -------------------------------------------------------------------------
  * 1. Full 16-dispatch GPU U-Net (GPU_FP16 full frame OR HYBRID_TILE 80% top)
  * ------------------------------------------------------------------------- */
+
+static bool rec_s1_head_bda(
+    DeviceData *dev,
+    VkCommandBuffer cmd,
+    const VkHybridExecState *hs,
+    VkDescriptorSet ds,
+    VkHybridHeadBdaDsCache *ds_cache,
+    uint32_t src_mode,
+    VkBuffer src_packed,
+    uint64_t src_packed_bda,
+    VkBuffer src_planar,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint32_t src_x_off,
+    uint32_t src_y_off,
+    uint32_t dst_x_off,
+    uint32_t dst_y_off,
+    uint32_t write_w,
+    uint32_t write_h,
+    uint32_t full_s1_w,
+    uint32_t full_s1_h,
+    uint32_t dst_s1_stride,
+    uint32_t src_row_stride_f16,
+    uint32_t src_plane_stride_f16)
+{
+    const VkHybridPipe *pipe = (src_mode == 0U) ? &hs->p_s1_head_bda_gpu : &hs->p_s1_head_bda_ane;
+    if (pipe->pipe == VK_NULL_HANDLE || !hs->b_postpass_head.valid || !hs->weights_loaded ||
+        write_w == 0U || write_h == 0U) {
+        return false;
+    }
+
+    fsr4_dispatch_dims_t d = fsr4_dispatch_cmat_16x16(write_w, write_h);
+    dev->vt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->pipe);
+    if (hs->use_cmat_bda) {
+        if (src_mode == 1U) {
+            VkDescriptorBufferInfo bi0 = {
+                (src_planar != VK_NULL_HANDLE) ? src_planar : hs->b_dummy.buffer, 0U, VK_WHOLE_SIZE
+            };
+            write_ds_head1_cached(dev, ds, ds_cache, &bi0);
+            dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->pl, 0U, 1U, &ds, 0U, NULL);
+        }
+        Fsr4S1BlockHeadBda2PC pc;
+        memset(&pc, 0, sizeof(pc));
+        pc.src_bda = (src_mode == 0U) ? src_packed_bda : 0ULL;
+        pc.w_bda   = hs->b_weights.bda + hs->slices[FSR4_GPU_SLICE_D1_B1_HEAD].off;
+        pc.dst_bda = hs->postpass_head_bda;
+        pc.src_w = src_w;
+        pc.src_h = src_h;
+        pc.src_x_off = src_x_off;
+        pc.src_y_off = src_y_off;
+        pc.dst_x_off = dst_x_off;
+        pc.dst_y_off = dst_y_off;
+        pc.write_w = write_w;
+        pc.write_h = write_h;
+        pc.full_s1_w = full_s1_w;
+        pc.full_s1_h = full_s1_h;
+        pc.dst_s1_stride = dst_s1_stride;
+        pc.src_mode = src_mode;
+        pc.src_row_stride_f16 = src_row_stride_f16;
+        pc.src_plane_stride_f16 = src_plane_stride_f16;
+        pc.act_type = FSR4_ACT_RELU;
+        pc.flags = 1U;
+        dev->vt.CmdPushConstants(cmd, pipe->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    } else {
+        VkDescriptorBufferInfo bi[4] = {
+            { (src_mode == 0U && src_packed != VK_NULL_HANDLE) ? src_packed : hs->b_dummy.buffer, 0U, VK_WHOLE_SIZE },
+            { hs->b_weights.buffer, hs->slices[FSR4_GPU_SLICE_D1_B1_HEAD].off, hs->slices[FSR4_GPU_SLICE_D1_B1_HEAD].bytes },
+            { hs->b_postpass_head.buffer, 0U, VK_WHOLE_SIZE },
+            { (src_mode == 1U && src_planar != VK_NULL_HANDLE) ? src_planar : hs->b_dummy.buffer, 0U, VK_WHOLE_SIZE },
+        };
+        write_ds_ssbos4_cached(dev, ds, ds_cache, bi);
+
+        Fsr4S1BlockHeadBdaPC pc;
+        memset(&pc, 0, sizeof(pc));
+        pc.src_w = src_w;
+        pc.src_h = src_h;
+        pc.src_x_off = src_x_off;
+        pc.src_y_off = src_y_off;
+        pc.dst_x_off = dst_x_off;
+        pc.dst_y_off = dst_y_off;
+        pc.write_w = write_w;
+        pc.write_h = write_h;
+        pc.full_s1_w = full_s1_w;
+        pc.full_s1_h = full_s1_h;
+        pc.dst_s1_stride = dst_s1_stride;
+        pc.src_mode = src_mode;
+        pc.src_row_stride_f16 = src_row_stride_f16;
+        pc.src_plane_stride_f16 = src_plane_stride_f16;
+        pc.act_type = FSR4_ACT_RELU;
+        pc.flags = 1U; /* residual */
+        dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->pl, 0U, 1U, &ds, 0U, NULL);
+        dev->vt.CmdPushConstants(cmd, pipe->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    }
+    dev->vt.CmdDispatch(cmd, d.groups_x, d.groups_y, d.groups_z);
+    return true;
+}
+
+static void emit_postpass_head_meta_update(
+    DeviceData *dev,
+    VkCommandBuffer cmd,
+    VkHybridExecState *hs,
+    uint32_t s1_w,
+    uint32_t s1_h)
+{
+    if (!hs->b_head_meta.valid || !dev->vt.CmdUpdateBuffer) {
+        return;
+    }
+    uint32_t stride = postpass_head_s1_stride(s1_w);
+    uint32_t w_m1 = (s1_w > 0U) ? (s1_w - 1U) : 0U;
+    uint32_t h_m1 = (s1_h > 0U) ? (s1_h - 1U) : 0U;
+    if (hs->head_meta_cached &&
+        hs->head_meta_cached_bda == hs->postpass_head_bda &&
+        hs->head_meta_cached_stride == stride &&
+        hs->head_meta_cached_w_m1 == w_m1 &&
+        hs->head_meta_cached_h_m1 == h_m1) {
+        return;
+    }
+    Fsr4PostpassHeadMeta meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.head_bda = hs->postpass_head_bda;
+    meta.s1_stride = stride;
+    meta.s1_w_m1 = w_m1;
+    meta.s1_h_m1 = h_m1;
+    meta.magic = FSR4_POSTPASS_HEAD_META_MAGIC;
+    dev->vt.CmdUpdateBuffer(cmd, hs->b_head_meta.buffer, 0U, sizeof(meta), &meta);
+    hs->head_meta_cached = true;
+    hs->head_meta_cached_bda = meta.head_bda;
+    hs->head_meta_cached_stride = stride;
+    hs->head_meta_cached_w_m1 = w_m1;
+    hs->head_meta_cached_h_m1 = h_m1;
+}
 
 bool vk_hybrid_record_gpu_unet_cmd(
     DeviceData *dev,
@@ -3290,6 +4065,7 @@ bool vk_hybrid_record_gpu_unet_cmd(
     uint32_t out_y_limit,
     bool write_status,
     bool skip_pre_barrier,
+    bool postpass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const Fsr4AneBoundResources *res,
     VkCommandBuffer *out_cmd)
@@ -3343,7 +4119,7 @@ bool vk_hybrid_record_gpu_unet_cmd(
             return false;
         }
         emit_compute_barrier(dev, cmd);
-        rec_s1_blk(dev, cmd, hs, hs->ds_e1_b0, w1, h1);
+        rec_s1_blk(dev, cmd, hs, hs->ds_e1_b0, hs->b_s1_a.bda, FSR4_GPU_SLICE_E1_B0, hs->b_s1_b.bda, w1, h1);
     } else {
         VkPipeline stem_pipe = VK_NULL_HANDLE;
         VkPipelineLayout stem_pl = VK_NULL_HANDLE;
@@ -3358,42 +4134,42 @@ bool vk_hybrid_record_gpu_unet_cmd(
             dev->vt.CmdDispatch(cmd, d.groups_x, d.groups_y, d.groups_z);
             emit_compute_barrier(dev, cmd);
         }
-        rec_s1_blk(dev, cmd, hs, hs->ds_e1_b0, w1, h1);
+        rec_s1_blk(dev, cmd, hs, hs->ds_e1_b0, hs->b_s1_a.bda, FSR4_GPU_SLICE_E1_B0, hs->b_s1_b.bda, w1, h1);
     }
 
     /* 3..4. Scale 1 Encoder b1 + Down 1->2 */
     if (hs->use_cmat) {
         rec_s1_blk_down(dev, cmd, hs, hs->ds_e1_b1_down12, w1, h1, w2, h2);
     } else {
-        rec_s1_blk(dev, cmd, hs, hs->ds_e1_b1, w1, h1);
+        rec_s1_blk(dev, cmd, hs, hs->ds_e1_b1, hs->b_s1_b.bda, FSR4_GPU_SLICE_E1_B1, hs->b_s1_skip_unet.bda, w1, h1);
         rec_down_packed(dev, cmd, hs, hs->ds_down12, w1, h1, w2, h2, 16U, 32U);
     }
 
     /* 5..7. Scale 2 Encoder b0, b1 + Down 2->3 */
-    rec_s2_blk(dev, cmd, hs, hs->ds_e2_b0, w2, h2);
+    rec_s2_blk(dev, cmd, hs, hs->ds_e2_b0, hs->b_s2_a.bda, FSR4_GPU_SLICE_E2_B0, hs->b_s2_b.bda, w2, h2);
     if (hs->use_cmat) {
         rec_s2_blk_down(dev, cmd, hs, hs->ds_e2_b1_down23, w2, h2, w3, h3);
     } else {
-        rec_s2_blk(dev, cmd, hs, hs->ds_e2_b1, w2, h2);
+        rec_s2_blk(dev, cmd, hs, hs->ds_e2_b1, hs->b_s2_b.bda, FSR4_GPU_SLICE_E2_B1, hs->b_s2_skip.bda, w2, h2);
         rec_down_packed(dev, cmd, hs, hs->ds_down23, w2, h2, w3, h3, 32U, 64U);
     }
 
     /* 8..11. Scale 3 Bottleneck b0, b1, b2 + Up 3->2 + Skip2 */
-    rec_s3_blk(dev, cmd, hs, hs->ds_b3_b0, w3, h3);
-    rec_s3_blk(dev, cmd, hs, hs->ds_b3_b1, w3, h3);
+    rec_s3_blk(dev, cmd, hs, hs->ds_b3_b0, hs->b_s3_a.bda, FSR4_GPU_SLICE_B3_B0, hs->b_s3_b.bda, w3, h3);
+    rec_s3_blk(dev, cmd, hs, hs->ds_b3_b1, hs->b_s3_b.bda, FSR4_GPU_SLICE_B3_B1, hs->b_s3_a.bda, w3, h3);
     if (hs->use_cmat) {
         rec_s3_blk_up(dev, cmd, hs, hs->ds_b3_b2_up32, w3, h3, w2, h2);
     } else {
-        rec_s3_blk(dev, cmd, hs, hs->ds_b3_b2, w3, h3);
+        rec_s3_blk(dev, cmd, hs, hs->ds_b3_b2, hs->b_s3_a.bda, FSR4_GPU_SLICE_B3_B2, hs->b_s3_b.bda, w3, h3);
         rec_up_packed(dev, cmd, hs, hs->ds_up32, w3, h3, w2, h2, 64U, 32U);
     }
 
     /* 12..14. Scale 2 Decoder b0, b1 + Up 2->1 + Skip1 */
-    rec_s2_blk(dev, cmd, hs, hs->ds_d2_b0, w2, h2);
+    rec_s2_blk(dev, cmd, hs, hs->ds_d2_b0, hs->b_s2_a.bda, FSR4_GPU_SLICE_D2_B0, hs->b_s2_b.bda, w2, h2);
     if (hs->use_cmat) {
         rec_s2_blk_up(dev, cmd, hs, hs->ds_d2_b1_up21, w2, h2, w1, h1);
     } else {
-        rec_s2_blk(dev, cmd, hs, hs->ds_d2_b1, w2, h2);
+        rec_s2_blk(dev, cmd, hs, hs->ds_d2_b1, hs->b_s2_b.bda, FSR4_GPU_SLICE_D2_B1, hs->b_s2_a.bda, w2, h2);
         rec_up_packed(dev, cmd, hs, hs->ds_up21, w2, h2, w1, h1, 32U, 16U);
     }
 
@@ -3402,24 +4178,38 @@ bool vk_hybrid_record_gpu_unet_cmd(
      *   - Scratch + scalar: d1_b0 -> standalone fsr4_scratch_pack
      *   - Image mode: d1_b0 -> Fused dec1_b1 + Head */
     if (is_scratch) {
-        uint32_t s1_h = hdr->height / 2U;
+        uint32_t s1_w = (hdr->width + 1U) / 2U;
+        uint32_t s1_h = (hdr->height + 1U) / 2U;
         uint32_t write_y_end = s1_h;
         bool zero_bottom = true;
         if (out_y_limit > 0U && out_y_limit < hdr->height) {
-            uint32_t lim_s1 = out_y_limit / 2U;
+            uint32_t lim_s1 = (out_y_limit + 1U) / 2U;
             if (lim_s1 < write_y_end) {
                 write_y_end = lim_s1;
                 zero_bottom = false;
             }
         }
-        if (hs->use_cmat) {
+        if (postpass_bda && hs->use_cmat) {
+            /* cmat-8x8 v2 postpass bypass: d1_b0 -> b_s1_b -> fused dec1_b1 + Head -> b_postpass_head (32 B/px) */
+            rec_s1_blk(dev, cmd, hs, hs->ds_d1_b0, hs->b_s1_a.bda, FSR4_GPU_SLICE_D1_B0, hs->b_s1_b.bda, w1, h1);
+            if (!rec_s1_head_bda(dev, cmd, hs, sl->ds_s1_head_bda_gpu, &sl->ds_s1_head_bda_gpu_cache, 0U,
+                                 hs->b_s1_b.buffer, hs->b_s1_b.bda, VK_NULL_HANDLE,
+                                 w1, h1, 0U, 0U, 0U, 0U,
+                                 s1_w, write_y_end, s1_w, s1_h, postpass_head_s1_stride(s1_w), 0U, 0U)) {
+                pthread_mutex_unlock(&hs->lock);
+                return false;
+            }
+            if (write_status) {
+                emit_postpass_head_meta_update(dev, cmd, hs, s1_w, s1_h);
+            }
+        } else if (hs->use_cmat) {
             if (!rec_s1_scratch_out(dev, cmd, hs, sl->ds_s1_scratch_out, &sl->ds_s1_scratch_out_cache,
                                     hdr, res, w1, h1, write_y_end, zero_bottom)) {
                 pthread_mutex_unlock(&hs->lock);
                 return false;
             }
         } else {
-            rec_s1_blk(dev, cmd, hs, hs->ds_d1_b0, w1, h1);
+            rec_s1_blk(dev, cmd, hs, hs->ds_d1_b0, hs->b_s1_a.bda, FSR4_GPU_SLICE_D1_B0, hs->b_s1_b.bda, w1, h1);
             if (!rec_scratch_pack(dev, cmd, hs, sl->ds_scratch_pack_gpu, &sl->ds_scratch_pack_gpu_cache,
                                   hdr, res, 0U, hs->b_s1_b.buffer, VK_NULL_HANDLE,
                                   w1, h1, 0U, 0U, write_y_end, true, zero_bottom, 0U, 0U)) {
@@ -3428,7 +4218,7 @@ bool vk_hybrid_record_gpu_unet_cmd(
             }
         }
     } else {
-        rec_s1_blk(dev, cmd, hs, hs->ds_d1_b0, w1, h1);
+        rec_s1_blk(dev, cmd, hs, hs->ds_d1_b0, hs->b_s1_a.bda, FSR4_GPU_SLICE_D1_B0, hs->b_s1_b.bda, w1, h1);
         update_head_ds(dev, hs, sl, res);
         {
             fsr4_pc_s1_block_head_t pc = {
@@ -3461,6 +4251,9 @@ bool vk_hybrid_record_gpu_unet_cmd(
     }
 
     bool ok = (dev->vt.EndCommandBuffer(cmd) == VK_SUCCESS);
+    if (!ok) {
+        hs->head_meta_cached = false;
+    }
     pthread_mutex_unlock(&hs->lock);
     if (ok) {
         *out_cmd = cmd;
@@ -3602,6 +4395,7 @@ bool vk_hybrid_record_tile_unpack_cmd(
     uint32_t slot_idx,
     const VkAneBankState *bank,
     uint32_t qf,
+    bool postpass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const Fsr4AneGeometry *ane_geom,
     const fsr4_tile_plan_t *plan,
@@ -3635,14 +4429,28 @@ bool vk_hybrid_record_tile_unpack_cmd(
         resolve_hwx_f16_strides(&dev->ane.prog, dev->ane.prog.out_surface_index,
                                 ane_geom->grid_w, ane_geom->grid_h,
                                 plan->ane.scale1.row_stride_f16, &out_row_f16, &out_plane_f16);
+        uint32_t s1_w = (hdr->width + 1U) / 2U;
         uint32_t split_s1 = plan->split_y / 2U;
-        uint32_t s1_h = plan->out_h / 2U;
+        uint32_t s1_h = (plan->out_h + 1U) / 2U;
         uint32_t crop_top_s1 = plan->ane.halo_top_px / 2U;
-        if (!rec_scratch_pack(dev, cmd, hs, sl->ds_scratch_pack_ane, &sl->ds_scratch_pack_ane_cache,
-                              hdr, res, 1U, VK_NULL_HANDLE, bank->out_gpu.buffer,
-                              ane_geom->grid_w, ane_geom->grid_h,
-                              crop_top_s1, split_s1, s1_h, false, true,
-                              out_row_f16, out_plane_f16)) {
+        if (postpass_bda && hs->use_cmat) {
+            if (!rec_s1_head_bda(dev, cmd, hs, sl->ds_s1_head_bda_ane, &sl->ds_s1_head_bda_ane_cache, 1U,
+                                 VK_NULL_HANDLE, 0ULL, bank->out_gpu.buffer,
+                                 ane_geom->grid_w, ane_geom->grid_h,
+                                 0U, crop_top_s1,
+                                 0U, split_s1,
+                                 s1_w, s1_h - split_s1,
+                                 s1_w, s1_h, postpass_head_s1_stride(s1_w),
+                                 out_row_f16, out_plane_f16)) {
+                pthread_mutex_unlock(&hs->lock);
+                return false;
+            }
+            emit_postpass_head_meta_update(dev, cmd, hs, s1_w, s1_h);
+        } else if (!rec_scratch_pack(dev, cmd, hs, sl->ds_scratch_pack_ane, &sl->ds_scratch_pack_ane_cache,
+                                     hdr, res, 1U, VK_NULL_HANDLE, bank->out_gpu.buffer,
+                                     ane_geom->grid_w, ane_geom->grid_h,
+                                     crop_top_s1, split_s1, s1_h, false, true,
+                                     out_row_f16, out_plane_f16)) {
             pthread_mutex_unlock(&hs->lock);
             return false;
         }
@@ -3708,6 +4516,9 @@ bool vk_hybrid_record_tile_unpack_cmd(
     emit_post_all_barrier(dev, cmd, is_scratch);
 
     bool ok = (dev->vt.EndCommandBuffer(cmd) == VK_SUCCESS);
+    if (!ok) {
+        hs->head_meta_cached = false;
+    }
     pthread_mutex_unlock(&hs->lock);
     if (ok) {
         *out_cmd = cmd;
@@ -3796,6 +4607,7 @@ bool vk_hybrid_record_tile_unpack_wsplit_cmd(
     const VkAneBankState *bank_left,
     const VkAneBankState *bank_right,
     uint32_t qf,
+    bool postpass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const VkHybridRoutePlan *route,
     const Fsr4AneBoundResources *res,
@@ -3836,31 +4648,60 @@ bool vk_hybrid_record_tile_unpack_wsplit_cmd(
                             out_row_f16, &out_row_f16, &out_plane_f16);
 
     uint32_t split_s1 = plan->split_y / 2U;
-    uint32_t s1_h = plan->out_h / 2U;
+    uint32_t s1_h = (plan->out_h + 1U) / 2U;
     uint32_t crop_top_s1 = plan->ane.halo_top_px / 2U;
     uint32_t mid_bx = slay.pad_x + route->wsplit_mid_x;
 
-    /* Left half: writes bx in [0, pad_x + mid_x), src_x [0, mid_x) -> dst_x [0, mid_x) + left/bottom borders */
-    bool ok = rec_scratch_pack_x(
-        dev, cmd, hs, sl->ds_scratch_pack_ane, &sl->ds_scratch_pack_ane_cache,
-        hdr, res, 1U, VK_NULL_HANDLE, bank_left->out_gpu.buffer,
-        route->wsplit_half_w, ane_geom->grid_h,
-        0U, crop_top_s1,
-        0U, route->wsplit_mid_x,
-        0U, mid_bx,
-        split_s1, s1_h, false, true,
-        out_row_f16, out_plane_f16);
-    /* Right half: writes bx in [pad_x + mid_x, full_bx_end), src_x [right_src_x, half_w) -> dst_x [mid_x, s1_w) + right/bottom borders */
-    if (ok) {
-        ok = rec_scratch_pack_x(
-            dev, cmd, hs, sl->ds_scratch_pack_ane_r, &sl->ds_scratch_pack_ane_r_cache,
-            hdr, res, 1U, VK_NULL_HANDLE, bank_right->out_gpu.buffer,
+    /* Left + Right ANE bottom-strip unpack */
+    bool ok = false;
+    if (postpass_bda && hs->use_cmat) {
+        uint32_t head_stride = postpass_head_s1_stride(slay.s1_w);
+        ok = rec_s1_head_bda(
+            dev, cmd, hs, sl->ds_s1_head_bda_ane, &sl->ds_s1_head_bda_ane_cache, 1U,
+            VK_NULL_HANDLE, 0ULL, bank_left->out_gpu.buffer,
             route->wsplit_half_w, ane_geom->grid_h,
-            route->wsplit_right_src_x, crop_top_s1,
-            route->wsplit_mid_x, slay.s1_w,
-            mid_bx, 0U,
+            0U, crop_top_s1,
+            0U, split_s1,
+            route->wsplit_mid_x, s1_h - split_s1,
+            slay.s1_w, s1_h, head_stride,
+            out_row_f16, out_plane_f16);
+        if (ok) {
+            ok = rec_s1_head_bda(
+                dev, cmd, hs, sl->ds_s1_head_bda_ane_r, &sl->ds_s1_head_bda_ane_r_cache, 1U,
+                VK_NULL_HANDLE, 0ULL, bank_right->out_gpu.buffer,
+                route->wsplit_half_w, ane_geom->grid_h,
+                route->wsplit_right_src_x, crop_top_s1,
+                route->wsplit_mid_x, split_s1,
+                slay.s1_w - route->wsplit_mid_x, s1_h - split_s1,
+                slay.s1_w, s1_h, head_stride,
+                out_row_f16, out_plane_f16);
+        }
+        if (ok) {
+            emit_postpass_head_meta_update(dev, cmd, hs, slay.s1_w, s1_h);
+        }
+    } else {
+        /* Left half: writes bx in [0, pad_x + mid_x), src_x [0, mid_x) -> dst_x [0, mid_x) + left/bottom borders */
+        ok = rec_scratch_pack_x(
+            dev, cmd, hs, sl->ds_scratch_pack_ane, &sl->ds_scratch_pack_ane_cache,
+            hdr, res, 1U, VK_NULL_HANDLE, bank_left->out_gpu.buffer,
+            route->wsplit_half_w, ane_geom->grid_h,
+            0U, crop_top_s1,
+            0U, route->wsplit_mid_x,
+            0U, mid_bx,
             split_s1, s1_h, false, true,
             out_row_f16, out_plane_f16);
+        /* Right half: writes bx in [pad_x + mid_x, full_bx_end), src_x [right_src_x, half_w) -> dst_x [mid_x, s1_w) + right/bottom borders */
+        if (ok) {
+            ok = rec_scratch_pack_x(
+                dev, cmd, hs, sl->ds_scratch_pack_ane_r, &sl->ds_scratch_pack_ane_r_cache,
+                hdr, res, 1U, VK_NULL_HANDLE, bank_right->out_gpu.buffer,
+                route->wsplit_half_w, ane_geom->grid_h,
+                route->wsplit_right_src_x, crop_top_s1,
+                route->wsplit_mid_x, slay.s1_w,
+                mid_bx, 0U,
+                split_s1, s1_h, false, true,
+                out_row_f16, out_plane_f16);
+        }
     }
     if (!ok) {
         pthread_mutex_unlock(&hs->lock);
@@ -3872,6 +4713,9 @@ bool vk_hybrid_record_tile_unpack_wsplit_cmd(
     emit_post_all_barrier(dev, cmd, true);
 
     ok = (dev->vt.EndCommandBuffer(cmd) == VK_SUCCESS);
+    if (!ok) {
+        hs->head_meta_cached = false;
+    }
     pthread_mutex_unlock(&hs->lock);
     if (ok) {
         *out_cmd = cmd;
@@ -3915,7 +4759,7 @@ bool vk_hybrid_record_scale1_enc_cmd(
         return false;
     }
 
-    uint32_t s1_w = hdr->width / 2U, s1_h = hdr->height / 2U;
+    uint32_t s1_w = (hdr->width + 1U) / 2U, s1_h = (hdr->height + 1U) / 2U;
     uint32_t s2_w = hdr->width / 4U, s2_h = hdr->height / 4U;
 
     bool is_scratch = (hdr->flags & FSR4_ANE_FLAG_SCRATCH_POST_STEM) != 0U;
@@ -3925,12 +4769,14 @@ bool vk_hybrid_record_scale1_enc_cmd(
     }
 
     /* Update per-slot descriptors for bank-specific skip buffer and ANE input dma-buf */
-    VkDescriptorBufferInfo bi_e1[3] = {
-        { hs->b_s1_b.buffer, 0U, VK_WHOLE_SIZE },
-        { hs->b_weights.buffer, hs->slices[FSR4_GPU_SLICE_E1_B1].off, hs->slices[FSR4_GPU_SLICE_E1_B1].bytes },
-        { hs->b_s1_skip_bank[bank_idx].buffer, 0U, VK_WHOLE_SIZE },
-    };
-    write_ds_ssbos(dev, sl->ds_s1_enc_b1, bi_e1, 3U);
+    if (!hs->use_cmat_bda) {
+        VkDescriptorBufferInfo bi_e1[3] = {
+            { hs->b_s1_b.buffer, 0U, VK_WHOLE_SIZE },
+            { hs->b_weights.buffer, hs->slices[FSR4_GPU_SLICE_E1_B1].off, hs->slices[FSR4_GPU_SLICE_E1_B1].bytes },
+            { hs->b_s1_skip_bank[bank_idx].buffer, 0U, VK_WHOLE_SIZE },
+        };
+        write_ds_ssbos(dev, sl->ds_s1_enc_b1, bi_e1, 3U);
+    }
 
     VkDescriptorBufferInfo bi_dn[3] = {
         { hs->b_s1_skip_bank[bank_idx].buffer, 0U, VK_WHOLE_SIZE },
@@ -3954,7 +4800,7 @@ bool vk_hybrid_record_scale1_enc_cmd(
             return false;
         }
         emit_compute_barrier(dev, cmd);
-        rec_s1_blk(dev, cmd, hs, hs->ds_e1_b0, s1_w, s1_h);
+        rec_s1_blk(dev, cmd, hs, hs->ds_e1_b0, hs->b_s1_a.bda, FSR4_GPU_SLICE_E1_B0, hs->b_s1_b.bda, s1_w, s1_h);
     } else {
         VkPipeline stem_pipe = VK_NULL_HANDLE;
         VkPipelineLayout stem_pl = VK_NULL_HANDLE;
@@ -3969,11 +4815,11 @@ bool vk_hybrid_record_scale1_enc_cmd(
             dev->vt.CmdDispatch(cmd, d.groups_x, d.groups_y, d.groups_z);
             emit_compute_barrier(dev, cmd);
         }
-        rec_s1_blk(dev, cmd, hs, hs->ds_e1_b0, s1_w, s1_h);
+        rec_s1_blk(dev, cmd, hs, hs->ds_e1_b0, hs->b_s1_a.bda, FSR4_GPU_SLICE_E1_B0, hs->b_s1_b.bda, s1_w, s1_h);
     }
 
     /* 3. S1 Enc b1 (writing bank-specific skip1) */
-    rec_s1_blk(dev, cmd, hs, sl->ds_s1_enc_b1, s1_w, s1_h);
+    rec_s1_blk(dev, cmd, hs, sl->ds_s1_enc_b1, hs->b_s1_b.bda, FSR4_GPU_SLICE_E1_B1, hs->b_s1_skip_bank[bank_idx].bda, s1_w, s1_h);
 
     /* 4. Down 1->2 writing directly to 64B-aligned planar ANE dma-buf */
     fsr4_surface_layout_t l_s2;
@@ -4010,6 +4856,7 @@ bool vk_hybrid_record_scale1_dec_cmd(
     uint32_t bank_idx,
     const VkAneBankState *bank,
     uint32_t qf,
+    bool postpass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const Fsr4AneGeometry *ane_geom,
     const Fsr4AneBoundResources *res,
@@ -4035,7 +4882,7 @@ bool vk_hybrid_record_scale1_dec_cmd(
         return false;
     }
 
-    uint32_t s1_w = hdr->width / 2U, s1_h = hdr->height / 2U;
+    uint32_t s1_w = (hdr->width + 1U) / 2U, s1_h = (hdr->height + 1U) / 2U;
     uint32_t s2_w = hdr->width / 4U, s2_h = hdr->height / 4U;
 
     /* Determine ANE Scale 2+3 output format (half-res P=2 16ch vs quarter-res 32ch vs quarter-res 16ch) */
@@ -4109,14 +4956,24 @@ bool vk_hybrid_record_scale1_dec_cmd(
     }
 
     /* 2..3. Scale 1 Decoder b0 + Exit */
-    if (is_scratch && hs->use_cmat) {
+    if (is_scratch && postpass_bda && hs->use_cmat) {
+        rec_s1_blk(dev, cmd, hs, hs->ds_d1_b0, hs->b_s1_a.bda, FSR4_GPU_SLICE_D1_B0, hs->b_s1_b.bda, s1_w, s1_h);
+        if (!rec_s1_head_bda(dev, cmd, hs, sl->ds_s1_head_bda_gpu, &sl->ds_s1_head_bda_gpu_cache, 0U,
+                             hs->b_s1_b.buffer, hs->b_s1_b.bda, VK_NULL_HANDLE,
+                             s1_w, s1_h, 0U, 0U, 0U, 0U,
+                             s1_w, s1_h, s1_w, s1_h, postpass_head_s1_stride(s1_w), 0U, 0U)) {
+            pthread_mutex_unlock(&hs->lock);
+            return false;
+        }
+        emit_postpass_head_meta_update(dev, cmd, hs, s1_w, s1_h);
+    } else if (is_scratch && hs->use_cmat) {
         if (!rec_s1_scratch_out(dev, cmd, hs, sl->ds_s1_scratch_out, &sl->ds_s1_scratch_out_cache,
                                 hdr, res, s1_w, s1_h, s1_h, true)) {
             pthread_mutex_unlock(&hs->lock);
             return false;
         }
     } else if (is_scratch) {
-        rec_s1_blk(dev, cmd, hs, hs->ds_d1_b0, s1_w, s1_h);
+        rec_s1_blk(dev, cmd, hs, hs->ds_d1_b0, hs->b_s1_a.bda, FSR4_GPU_SLICE_D1_B0, hs->b_s1_b.bda, s1_w, s1_h);
         if (!rec_scratch_pack(dev, cmd, hs, sl->ds_scratch_pack_gpu, &sl->ds_scratch_pack_gpu_cache,
                               hdr, res, 0U, hs->b_s1_b.buffer, VK_NULL_HANDLE,
                               s1_w, s1_h, 0U, 0U, s1_h, true, true, 0U, 0U)) {
@@ -4124,7 +4981,7 @@ bool vk_hybrid_record_scale1_dec_cmd(
             return false;
         }
     } else {
-        rec_s1_blk(dev, cmd, hs, hs->ds_d1_b0, s1_w, s1_h);
+        rec_s1_blk(dev, cmd, hs, hs->ds_d1_b0, hs->b_s1_a.bda, FSR4_GPU_SLICE_D1_B0, hs->b_s1_b.bda, s1_w, s1_h);
         update_head_ds(dev, hs, sl, res);
         {
             fsr4_pc_s1_block_head_t pc = {
@@ -4149,6 +5006,9 @@ bool vk_hybrid_record_scale1_dec_cmd(
     emit_post_all_barrier(dev, cmd, is_scratch);
 
     bool ok = (dev->vt.EndCommandBuffer(cmd) == VK_SUCCESS);
+    if (!ok) {
+        hs->head_meta_cached = false;
+    }
     pthread_mutex_unlock(&hs->lock);
     if (ok) {
         *out_cmd = cmd;
@@ -4222,6 +5082,7 @@ bool vk_hybrid_record_scratch_pure_unpack_cmd(
     uint32_t slot_idx,
     const VkAneBankState *bank,
     uint32_t qf,
+    bool postpass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const Fsr4AneGeometry *ane_geom,
     const Fsr4AneBoundResources *res,
@@ -4253,12 +5114,24 @@ bool vk_hybrid_record_scratch_pure_unpack_cmd(
                             ane_geom->grid_w, ane_geom->grid_h,
                             out_row_f16, &out_row_f16, &out_plane_f16);
 
-    uint32_t s1_h = hdr->height / 2U;
-    if (!rec_scratch_pack(dev, cmd, hs, sl->ds_scratch_pack_ane, &sl->ds_scratch_pack_ane_cache,
-                          hdr, res, 1U, VK_NULL_HANDLE, bank->out_gpu.buffer,
-                          ane_geom->grid_w, ane_geom->grid_h,
-                          0U, 0U, s1_h, true, true,
-                          out_row_f16, out_plane_f16)) {
+    uint32_t s1_w = (hdr->width + 1U) / 2U;
+    uint32_t s1_h = (hdr->height + 1U) / 2U;
+    if (postpass_bda && hs->use_cmat) {
+        if (!rec_s1_head_bda(dev, cmd, hs, sl->ds_s1_head_bda_ane, &sl->ds_s1_head_bda_ane_cache, 1U,
+                             VK_NULL_HANDLE, 0ULL, bank->out_gpu.buffer,
+                             ane_geom->grid_w, ane_geom->grid_h,
+                             0U, 0U, 0U, 0U,
+                             s1_w, s1_h, s1_w, s1_h, postpass_head_s1_stride(s1_w),
+                             out_row_f16, out_plane_f16)) {
+            pthread_mutex_unlock(&hs->lock);
+            return false;
+        }
+        emit_postpass_head_meta_update(dev, cmd, hs, s1_w, s1_h);
+    } else if (!rec_scratch_pack(dev, cmd, hs, sl->ds_scratch_pack_ane, &sl->ds_scratch_pack_ane_cache,
+                                 hdr, res, 1U, VK_NULL_HANDLE, bank->out_gpu.buffer,
+                                 ane_geom->grid_w, ane_geom->grid_h,
+                                 0U, 0U, s1_h, true, true,
+                                 out_row_f16, out_plane_f16)) {
         pthread_mutex_unlock(&hs->lock);
         return false;
     }
@@ -4268,6 +5141,9 @@ bool vk_hybrid_record_scratch_pure_unpack_cmd(
     emit_post_all_barrier(dev, cmd, true);
 
     bool ok = (dev->vt.EndCommandBuffer(cmd) == VK_SUCCESS);
+    if (!ok) {
+        hs->head_meta_cached = false;
+    }
     pthread_mutex_unlock(&hs->lock);
     if (ok) {
         *out_cmd = cmd;

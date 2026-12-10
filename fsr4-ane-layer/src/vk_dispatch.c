@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 
 #include "layer_internal.h"
+#include "vk_postpass_spirv.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -488,6 +489,7 @@ static void reset_cmd_buf_state(TrackedCommandBuffer *cb) {
     memset(cb->bound_sets, 0, sizeof(cb->bound_sets));
     memset(cb->push_bindings, 0, sizeof(cb->push_bindings));
     cb->has_sentinel = false;
+    cb->postpass_intercepted = false;
     cb->sentinel_program_gen = 0;
     memset(&cb->sentinel_route, 0, sizeof(cb->sentinel_route));
     memset(&cb->sentinel_hdr, 0, sizeof(cb->sentinel_hdr));
@@ -1129,6 +1131,10 @@ static const char *const kOptionalHybridDeviceExts[] = {
     VK_KHR_16BIT_STORAGE_EXTENSION_NAME,
     VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME,
     VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
+    VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
+#ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
+    VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME,
+#endif
 };
 
 static bool phys_dev_supports_cmat_f16_8x8(
@@ -1213,23 +1219,53 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
 
     bool phys_has_cmat_ext =
         avail_exts && phys_dev_supports_ext(avail_exts, avail_count, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+#ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
+    bool phys_has_pr_ext =
+        avail_exts && phys_dev_supports_ext(avail_exts, avail_count, VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
+#else
+    bool phys_has_pr_ext = false;
+#endif
 
-    /* Query physical device FP16 / 16-bit storage / Vulkan memory model / Timeline Semaphore / Cooperative Matrix support */
+    /* Query physical device FP16 / 16-bit storage / Vulkan memory model / Timeline Semaphore /
+     * Buffer Device Address / shaderInt64 / Cooperative Matrix / Pipeline Robustness support */
     bool phys_f16 = false;
     bool phys_16bit = false;
     bool phys_vmm = false;
     bool phys_timeline = false;
+    bool phys_bda = false;
+    bool phys_int64 = false;
     bool phys_cmat = false;
     bool phys_cmat_8x8 = false;
+    bool phys_pr = false;
     if (inst && inst->vt.GetPhysicalDeviceFeatures2) {
+#ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
+        VkPhysicalDevicePipelineRobustnessFeaturesEXT q_pr;
+        memset(&q_pr, 0, sizeof(q_pr));
+        q_pr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT;
+#endif
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR q_cmat;
         memset(&q_cmat, 0, sizeof(q_cmat));
         q_cmat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+#ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
+        q_cmat.pNext = phys_has_pr_ext ? (void *)&q_pr : NULL;
+#endif
+
+        VkPhysicalDeviceBufferDeviceAddressFeatures q_bda;
+        memset(&q_bda, 0, sizeof(q_bda));
+        q_bda.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+        if (phys_has_cmat_ext) {
+            q_bda.pNext = (void *)&q_cmat;
+        }
+#ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
+        else if (phys_has_pr_ext) {
+            q_bda.pNext = (void *)&q_pr;
+        }
+#endif
 
         VkPhysicalDeviceTimelineSemaphoreFeatures q_tl;
         memset(&q_tl, 0, sizeof(q_tl));
         q_tl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
-        q_tl.pNext = phys_has_cmat_ext ? (void *)&q_cmat : NULL;
+        q_tl.pNext = &q_bda;
 
         VkPhysicalDeviceVulkanMemoryModelFeatures q_vmm;
         memset(&q_vmm, 0, sizeof(q_vmm));
@@ -1257,10 +1293,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
         phys_vmm = (q_vmm.vulkanMemoryModel != VK_FALSE) &&
                    (q_vmm.vulkanMemoryModelDeviceScope != VK_FALSE);
         phys_timeline = (q_tl.timelineSemaphore != VK_FALSE);
+        phys_bda = (q_bda.bufferDeviceAddress != VK_FALSE);
+        phys_int64 = (q_f2.features.shaderInt64 != VK_FALSE);
         phys_cmat = phys_has_cmat_ext && (q_cmat.cooperativeMatrix != VK_FALSE);
         if (phys_cmat) {
             phys_cmat_8x8 = phys_dev_supports_cmat_f16_8x8(inst, physicalDevice);
         }
+#ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
+        phys_pr = phys_has_pr_ext && (q_pr.pipelineRobustness != VK_FALSE);
+#endif
     }
 
     VkDeviceCreateInfo mod_ci = *pCreateInfo;
@@ -1295,17 +1336,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
         mod_ci.ppEnabledExtensionNames = ext_names;
     }
 
-    /* Inspect caller's pNext chain to enable FP16/16-bit/VMM/timeline/cmat without duplicating sTypes */
+    /* Inspect caller's pNext chain to enable FP16/16-bit/VMM/timeline/BDA/int64/cmat without duplicating sTypes */
+    VkPhysicalDeviceFeatures2 *caller_f2 = NULL;
     VkPhysicalDeviceVulkan11Features *caller_v11 = NULL;
     VkPhysicalDeviceVulkan12Features *caller_v12 = NULL;
     VkPhysicalDevice16BitStorageFeatures *caller_16bit = NULL;
     VkPhysicalDeviceShaderFloat16Int8Features *caller_f16i8 = NULL;
     VkPhysicalDeviceVulkanMemoryModelFeatures *caller_vmm = NULL;
     VkPhysicalDeviceTimelineSemaphoreFeatures *caller_tl = NULL;
+    VkPhysicalDeviceBufferDeviceAddressFeatures *caller_bda = NULL;
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR *caller_cmat = NULL;
+#ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
+    VkPhysicalDevicePipelineRobustnessFeaturesEXT *caller_pr = NULL;
+#endif
     for (const VkBaseInStructure *cur = (const VkBaseInStructure *)pCreateInfo->pNext;
          cur != NULL; cur = cur->pNext) {
-        if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
+        if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+            caller_f2 = (VkPhysicalDeviceFeatures2 *)(uintptr_t)cur;
+        } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
             caller_v11 = (VkPhysicalDeviceVulkan11Features *)(uintptr_t)cur;
         } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
             caller_v12 = (VkPhysicalDeviceVulkan12Features *)(uintptr_t)cur;
@@ -1317,35 +1365,55 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
             caller_vmm = (VkPhysicalDeviceVulkanMemoryModelFeatures *)(uintptr_t)cur;
         } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) {
             caller_tl = (VkPhysicalDeviceTimelineSemaphoreFeatures *)(uintptr_t)cur;
+        } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES) {
+            caller_bda = (VkPhysicalDeviceBufferDeviceAddressFeatures *)(uintptr_t)cur;
         } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR) {
             caller_cmat = (VkPhysicalDeviceCooperativeMatrixFeaturesKHR *)(uintptr_t)cur;
         }
+#ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
+        else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT) {
+            caller_pr = (VkPhysicalDevicePipelineRobustnessFeaturesEXT *)(uintptr_t)cur;
+        }
+#endif
     }
 
+    VkBool32 orig_f2_int64 = VK_FALSE;
     VkBool32 orig_v11_sbuf16 = VK_FALSE;
     VkBool32 orig_v12_f16 = VK_FALSE;
     VkBool32 orig_v12_vmm = VK_FALSE;
     VkBool32 orig_v12_vmm_ds = VK_FALSE;
     VkBool32 orig_v12_tl = VK_FALSE;
+    VkBool32 orig_v12_bda = VK_FALSE;
     VkBool32 orig_16bit_sbuf = VK_FALSE;
     VkBool32 orig_f16i8_f16 = VK_FALSE;
     VkBool32 orig_vmm_m = VK_FALSE;
     VkBool32 orig_vmm_ds = VK_FALSE;
     VkBool32 orig_tl_en = VK_FALSE;
+    VkBool32 orig_bda_en = VK_FALSE;
     VkBool32 orig_cmat_en = VK_FALSE;
+    VkBool32 orig_pr_en = VK_FALSE;
+    bool patched_f2 = false;
     bool patched_v11 = false, patched_v12 = false;
     bool patched_16bit = false, patched_f16i8 = false, patched_vmm = false;
-    bool patched_tl = false, patched_cmat = false;
+    bool patched_tl = false, patched_bda = false, patched_cmat = false, patched_pr = false;
 
+    VkPhysicalDeviceFeatures mod_feats;
+    memset(&mod_feats, 0, sizeof(mod_feats));
     VkPhysicalDevice16BitStorageFeatures add_16bit;
     VkPhysicalDeviceShaderFloat16Int8Features add_f16i8;
     VkPhysicalDeviceVulkanMemoryModelFeatures add_vmm;
     VkPhysicalDeviceTimelineSemaphoreFeatures add_tl;
+    VkPhysicalDeviceBufferDeviceAddressFeatures add_bda;
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR add_cmat;
+#ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
+    VkPhysicalDevicePipelineRobustnessFeaturesEXT add_pr;
+    memset(&add_pr, 0, sizeof(add_pr));
+#endif
     memset(&add_16bit, 0, sizeof(add_16bit));
     memset(&add_f16i8, 0, sizeof(add_f16i8));
     memset(&add_vmm, 0, sizeof(add_vmm));
     memset(&add_tl, 0, sizeof(add_tl));
+    memset(&add_bda, 0, sizeof(add_bda));
     memset(&add_cmat, 0, sizeof(add_cmat));
 
     const void *pnext_head = mod_ci.pNext;
@@ -1353,7 +1421,30 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
     bool en_f16 = false;
     bool en_vmm = false;
     bool en_tl = false;
+    bool en_bda = false;
+    bool en_int64 = false;
     bool en_cmat = false;
+    bool en_pr = false;
+
+    if (caller_f2) {
+        orig_f2_int64 = caller_f2->features.shaderInt64;
+        if (!orig_f2_int64 && phys_int64) {
+            caller_f2->features.shaderInt64 = VK_TRUE;
+            patched_f2 = true;
+        }
+        en_int64 = (caller_f2->features.shaderInt64 != VK_FALSE);
+    } else if (pCreateInfo->pEnabledFeatures) {
+        mod_feats = *pCreateInfo->pEnabledFeatures;
+        if (!mod_feats.shaderInt64 && phys_int64) {
+            mod_feats.shaderInt64 = VK_TRUE;
+            mod_ci.pEnabledFeatures = &mod_feats;
+        }
+        en_int64 = (mod_feats.shaderInt64 != VK_FALSE);
+    } else if (phys_int64) {
+        mod_feats.shaderInt64 = VK_TRUE;
+        mod_ci.pEnabledFeatures = &mod_feats;
+        en_int64 = true;
+    }
 
     if (caller_v11) {
         orig_v11_sbuf16 = caller_v11->storageBuffer16BitAccess;
@@ -1382,6 +1473,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
         orig_v12_vmm = caller_v12->vulkanMemoryModel;
         orig_v12_vmm_ds = caller_v12->vulkanMemoryModelDeviceScope;
         orig_v12_tl = caller_v12->timelineSemaphore;
+        orig_v12_bda = caller_v12->bufferDeviceAddress;
         if (!orig_v12_f16 && phys_f16) {
             caller_v12->shaderFloat16 = VK_TRUE;
             patched_v12 = true;
@@ -1395,10 +1487,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
             caller_v12->timelineSemaphore = VK_TRUE;
             patched_v12 = true;
         }
+        if (!orig_v12_bda && phys_bda) {
+            caller_v12->bufferDeviceAddress = VK_TRUE;
+            patched_v12 = true;
+        }
         en_f16 = (caller_v12->shaderFloat16 != VK_FALSE);
         en_vmm = (caller_v12->vulkanMemoryModel != VK_FALSE) &&
                  (caller_v12->vulkanMemoryModelDeviceScope != VK_FALSE);
         en_tl = (caller_v12->timelineSemaphore != VK_FALSE);
+        en_bda = (caller_v12->bufferDeviceAddress != VK_FALSE);
     } else {
         if (caller_f16i8) {
             orig_f16i8_f16 = caller_f16i8->shaderFloat16;
@@ -1448,6 +1545,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
             pnext_head = &add_tl;
             en_tl = true;
         }
+
+        if (caller_bda) {
+            orig_bda_en = caller_bda->bufferDeviceAddress;
+            if (!orig_bda_en && phys_bda) {
+                caller_bda->bufferDeviceAddress = VK_TRUE;
+                patched_bda = true;
+            }
+            en_bda = (caller_bda->bufferDeviceAddress != VK_FALSE);
+        } else if (phys_bda) {
+            add_bda.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+            add_bda.pNext = (void *)(uintptr_t)pnext_head;
+            add_bda.bufferDeviceAddress = VK_TRUE;
+            pnext_head = &add_bda;
+            en_bda = true;
+        }
     }
 
     if (phys_cmat && phys_cmat_8x8 && en_vmm && en_f16 && en_16bit) {
@@ -1466,11 +1578,32 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
             en_cmat = true;
         }
     }
+#ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
+    if (phys_pr) {
+        if (caller_pr) {
+            orig_pr_en = caller_pr->pipelineRobustness;
+            if (!orig_pr_en) {
+                caller_pr->pipelineRobustness = VK_TRUE;
+                patched_pr = true;
+            }
+            en_pr = (caller_pr->pipelineRobustness != VK_FALSE);
+        } else {
+            add_pr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT;
+            add_pr.pNext = (void *)(uintptr_t)pnext_head;
+            add_pr.pipelineRobustness = VK_TRUE;
+            pnext_head = &add_pr;
+            en_pr = true;
+        }
+    }
+#endif
     mod_ci.pNext = pnext_head;
 
     VkResult res = next_create(physicalDevice, &mod_ci, pAllocator, pDevice);
 
     /* Restore any temporarily enabled caller feature bits immediately */
+    if (patched_f2) {
+        caller_f2->features.shaderInt64 = orig_f2_int64;
+    }
     if (patched_v11) {
         caller_v11->storageBuffer16BitAccess = orig_v11_sbuf16;
     }
@@ -1479,6 +1612,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
         caller_v12->vulkanMemoryModel = orig_v12_vmm;
         caller_v12->vulkanMemoryModelDeviceScope = orig_v12_vmm_ds;
         caller_v12->timelineSemaphore = orig_v12_tl;
+        caller_v12->bufferDeviceAddress = orig_v12_bda;
     }
     if (patched_16bit) {
         caller_16bit->storageBuffer16BitAccess = orig_16bit_sbuf;
@@ -1493,9 +1627,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
     if (patched_tl) {
         caller_tl->timelineSemaphore = orig_tl_en;
     }
+    if (patched_bda) {
+        caller_bda->bufferDeviceAddress = orig_bda_en;
+    }
     if (patched_cmat) {
         caller_cmat->cooperativeMatrix = orig_cmat_en;
     }
+#ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
+    if (patched_pr) {
+        caller_pr->pipelineRobustness = orig_pr_en;
+    }
+#else
+    (void)orig_pr_en;
+    (void)patched_pr;
+#endif
 
     if (res != VK_SUCCESS) {
         free(avail_exts);
@@ -1536,6 +1681,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
         ext_list_contains(final_exts, final_ext_count, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME);
     dev->ext_cooperative_matrix =
         ext_list_contains(final_exts, final_ext_count, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+#ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
+    dev->ext_pipeline_robustness =
+        ext_list_contains(final_exts, final_ext_count, VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
+#endif
 
     free(avail_exts);
     free(ext_names);
@@ -1585,6 +1734,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
 
     LOAD_DEV_FN(CreateShaderModule);
     LOAD_DEV_FN(DestroyShaderModule);
+    LOAD_DEV_FN(GetBufferDeviceAddress);
     LOAD_DEV_FN(CreateDescriptorSetLayout);
     LOAD_DEV_FN(DestroyDescriptorSetLayout);
     LOAD_DEV_FN(CreatePipelineLayout);
@@ -1746,6 +1896,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
 #define LOAD_KHR_FALLBACK(core, khr) \
     if (!dev->vt.core) { dev->vt.core = (PFN_vk##core)gdpa(*pDevice, "vk" #khr); }
     LOAD_KHR_FALLBACK(QueueSubmit2, QueueSubmit2KHR);
+    LOAD_KHR_FALLBACK(GetBufferDeviceAddress, GetBufferDeviceAddressKHR);
     LOAD_KHR_FALLBACK(WaitSemaphores, WaitSemaphoresKHR);
     LOAD_KHR_FALLBACK(GetSemaphoreCounterValue, GetSemaphoreCounterValueKHR);
     LOAD_KHR_FALLBACK(CmdDispatchBase, CmdDispatchBaseKHR);
@@ -1800,6 +1951,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
     dev->gpu_cmat_f16_8x8 =
         dev->gpu_fp16_supported && en_cmat && phys_cmat_8x8 &&
         dev->ext_cooperative_matrix && !cmat_disabled;
+    dev->bda_supported = en_bda && (dev->vt.GetBufferDeviceAddress != NULL);
+    dev->shader_int64_supported = en_int64;
+    dev->pipeline_robustness_supported = en_pr && dev->ext_pipeline_robustness;
+    const char *cmat_pp_env = getenv("AURORA_FSR4_CMAT_POSTPASS");
+    bool cmat_pp_disabled = (cmat_pp_env && cmat_pp_env[0] == '0');
+    dev->cmat_postpass_enabled =
+        dev->gpu_cmat_f16_8x8 && dev->bda_supported &&
+        dev->shader_int64_supported && !cmat_pp_disabled;
     dev->timeline_semaphore_enabled = en_tl && (dev->vt.WaitSemaphores != NULL);
 
     if (inst && inst->vt.GetPhysicalDeviceMemoryProperties) {
@@ -1906,12 +2065,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
     g_devices = dev;
     pthread_mutex_unlock(&g_layer_lock);
 
-    layer_log_info("Device %p created (gpu=%s cores=%u fp16=%d cmat8x8=%d interop_ready=%d opaque_timeline=%d)",
+    layer_log_info("Device %p created (gpu=%s cores=%u fp16=%d cmat8x8=%d cmat_postpass=%d interop_ready=%d opaque_timeline=%d)",
                    (void *)*pDevice,
                    dev->phys_props.deviceName[0] ? dev->phys_props.deviceName : "<unknown>",
                    dev->gpu_cores,
                    (int)dev->gpu_fp16_supported,
                    (int)dev->gpu_cmat_f16_8x8,
+                   (int)dev->cmat_postpass_enabled,
                    (int)dev->interop_ready,
                    (int)dev->opaque_timeline_supported);
     return VK_SUCCESS;
@@ -1959,9 +2119,43 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyDevice(
         VkCommandPool *split_pools_to_destroy = NULL;
         size_t split_pool_cnt = 0U;
         size_t split_pool_cap = 0U;
+        VkPipeline *fast_pipes_to_destroy = NULL;
+        size_t fast_pipe_cnt = 0U;
+        size_t fast_pipe_cap = 0U;
 
         pthread_rwlock_wrlock(&dev->handle_lock);
         for (size_t b = 0; b < HASH_BUCKETS; ++b) {
+            TrackedPostpassShader *ps = dev->postpass_shaders[b];
+            while (ps) {
+                TrackedPostpassShader *nx = ps->next;
+                free(ps->words);
+                free(ps);
+                ps = nx;
+            }
+            dev->postpass_shaders[b] = NULL;
+
+            TrackedPostpassPipeline *pp = dev->postpass_pipes[b];
+            while (pp) {
+                TrackedPostpassPipeline *nx = pp->next;
+                if (pp->fast_pipe != VK_NULL_HANDLE) {
+                    if (fast_pipe_cnt == fast_pipe_cap) {
+                        size_t ncap = fast_pipe_cap ? fast_pipe_cap * 2U : 8U;
+                        VkPipeline *np = (VkPipeline *)realloc(
+                            fast_pipes_to_destroy, ncap * sizeof(*np));
+                        if (np) {
+                            fast_pipes_to_destroy = np;
+                            fast_pipe_cap = ncap;
+                        }
+                    }
+                    if (fast_pipe_cnt < fast_pipe_cap) {
+                        fast_pipes_to_destroy[fast_pipe_cnt++] = pp->fast_pipe;
+                    }
+                }
+                free(pp);
+                pp = nx;
+            }
+            dev->postpass_pipes[b] = NULL;
+
             TrackedDescriptorSet *ds = dev->desc_sets[b];
             while (ds) {
                 TrackedDescriptorSet *nx = ds->next;
@@ -2016,6 +2210,13 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyDevice(
             }
         }
         free(split_pools_to_destroy);
+
+        for (size_t i = 0; i < fast_pipe_cnt; ++i) {
+            if (dev->vt.DestroyPipeline) {
+                dev->vt.DestroyPipeline(dev->device, fast_pipes_to_destroy[i], NULL);
+            }
+        }
+        free(fast_pipes_to_destroy);
 
         if (dev->vt.DestroyDevice) {
             dev->vt.DestroyDevice(device, pAllocator);
@@ -2501,6 +2702,345 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyImage(
     }
     if (dev->vt.DestroyImage) {
         dev->vt.DestroyImage(device, image, pAllocator);
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Native FP16 cmat-8x8 postpass shader/pipeline interception
+ * ------------------------------------------------------------------------- */
+
+VkPipeline layer_find_postpass_fast_pipeline_locked(DeviceData *dev, VkPipeline orig_pipe) {
+    if (!dev || orig_pipe == VK_NULL_HANDLE) {
+        return VK_NULL_HANDLE;
+    }
+    size_t b = hash_u64((uint64_t)(uintptr_t)orig_pipe);
+    TrackedPostpassPipeline *it = dev->postpass_pipes[b];
+    while (it) {
+        if (it->orig_pipe == orig_pipe) {
+            return it->fast_pipe;
+        }
+        it = it->next;
+    }
+    return VK_NULL_HANDLE;
+}
+
+static bool stage_has_inline_shader_module(
+    const VkPipelineShaderStageCreateInfo *stage,
+    const uint32_t **out_words,
+    size_t *out_word_count)
+{
+    if (!stage) {
+        return false;
+    }
+    for (const VkBaseInStructure *cur = (const VkBaseInStructure *)stage->pNext;
+         cur != NULL; cur = cur->pNext) {
+        if (cur->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+            const VkShaderModuleCreateInfo *smci = (const VkShaderModuleCreateInfo *)cur;
+            if (smci->pCode && smci->codeSize >= 20U && (smci->codeSize & 3U) == 0U) {
+                if (out_words) {
+                    *out_words = smci->pCode;
+                }
+                if (out_word_count) {
+                    *out_word_count = smci->codeSize / 4U;
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool ci_is_warm_module_id_lookup(const VkComputePipelineCreateInfo *ci) {
+    if (!ci || ci->stage.module != VK_NULL_HANDLE) {
+        return false;
+    }
+    if (stage_has_inline_shader_module(&ci->stage, NULL, NULL)) {
+        return false;
+    }
+    bool has_mod_id = false;
+    for (const VkBaseInStructure *cur = (const VkBaseInStructure *)ci->stage.pNext;
+         cur != NULL; cur = cur->pNext) {
+        if (cur->sType == VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT) {
+            has_mod_id = true;
+            break;
+        }
+    }
+    if (!has_mod_id) {
+        return false;
+    }
+    bool fail_on_compile =
+        (ci->flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0U;
+    for (const VkBaseInStructure *cur = (const VkBaseInStructure *)ci->pNext;
+         cur != NULL; cur = cur->pNext) {
+        if (cur->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO) {
+            const VkPipelineCreateFlags2CreateInfo *f2 =
+                (const VkPipelineCreateFlags2CreateInfo *)cur;
+            if ((f2->flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0ULL) {
+                fail_on_compile = true;
+            }
+        }
+    }
+    return fail_on_compile;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateShaderModule(
+    VkDevice device,
+    const VkShaderModuleCreateInfo *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator,
+    VkShaderModule *pShaderModule)
+{
+    DeviceData *dev = layer_find_device(vk_dispatch_key(device));
+    if (!dev || !dev->vt.CreateShaderModule) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkResult res = dev->vt.CreateShaderModule(device, pCreateInfo, pAllocator, pShaderModule);
+    if (res == VK_SUCCESS && dev->cmat_postpass_enabled &&
+        pShaderModule && *pShaderModule != VK_NULL_HANDLE &&
+        pCreateInfo && pCreateInfo->pCode &&
+        pCreateInfo->codeSize >= 20U && (pCreateInfo->codeSize & 3U) == 0U) {
+        size_t word_count = pCreateInfo->codeSize / 4U;
+        if (fsr4_postpass_spirv_is_candidate(pCreateInfo->pCode, word_count)) {
+            uint32_t *copy = (uint32_t *)malloc(pCreateInfo->codeSize);
+            TrackedPostpassShader *ps = (TrackedPostpassShader *)calloc(1, sizeof(*ps));
+            if (copy && ps) {
+                memcpy(copy, pCreateInfo->pCode, pCreateInfo->codeSize);
+                ps->module = *pShaderModule;
+                ps->words = copy;
+                ps->word_count = word_count;
+                size_t b = hash_u64((uint64_t)(uintptr_t)*pShaderModule);
+                pthread_rwlock_wrlock(&dev->handle_lock);
+                ps->next = dev->postpass_shaders[b];
+                dev->postpass_shaders[b] = ps;
+                pthread_rwlock_unlock(&dev->handle_lock);
+            } else {
+                free(copy);
+                free(ps);
+            }
+        }
+    }
+    return res;
+}
+
+static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyShaderModule(
+    VkDevice device,
+    VkShaderModule shaderModule,
+    const VkAllocationCallbacks *pAllocator)
+{
+    DeviceData *dev = layer_find_device(vk_dispatch_key(device));
+    if (!dev) {
+        return;
+    }
+    if (shaderModule != VK_NULL_HANDLE) {
+        size_t b = hash_u64((uint64_t)(uintptr_t)shaderModule);
+        pthread_rwlock_wrlock(&dev->handle_lock);
+        TrackedPostpassShader **pp = &dev->postpass_shaders[b];
+        while (*pp) {
+            if ((*pp)->module == shaderModule) {
+                TrackedPostpassShader *rm = *pp;
+                *pp = rm->next;
+                free(rm->words);
+                free(rm);
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+        pthread_rwlock_unlock(&dev->handle_lock);
+    }
+    if (dev->vt.DestroyShaderModule) {
+        dev->vt.DestroyShaderModule(device, shaderModule, pAllocator);
+    }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateComputePipelines(
+    VkDevice device,
+    VkPipelineCache pipelineCache,
+    uint32_t createInfoCount,
+    const VkComputePipelineCreateInfo *pCreateInfos,
+    const VkAllocationCallbacks *pAllocator,
+    VkPipeline *pPipelines)
+{
+    DeviceData *dev = layer_find_device(vk_dispatch_key(device));
+    if (!dev || !dev->vt.CreateComputePipelines) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    /* On warm Fossilize caches, vkd3d-proton probes pipelines via VK_EXT_shader_module_identifier
+     * without passing SPIR-V. Return VK_PIPELINE_COMPILE_REQUIRED so vkd3d-proton falls back to
+     * supplying SPIR-V, allowing us to detect & patch 3-scale INT8 postpass shaders cleanly. */
+    if (dev->cmat_postpass_enabled && createInfoCount > 0U && pCreateInfos && pPipelines) {
+        bool all_warm_id = true;
+        for (uint32_t i = 0U; i < createInfoCount; ++i) {
+            if (!ci_is_warm_module_id_lookup(&pCreateInfos[i])) {
+                all_warm_id = false;
+                break;
+            }
+        }
+        if (all_warm_id) {
+            for (uint32_t i = 0U; i < createInfoCount; ++i) {
+                pPipelines[i] = VK_NULL_HANDLE;
+            }
+            return VK_PIPELINE_COMPILE_REQUIRED;
+        }
+    }
+
+    VkResult res = dev->vt.CreateComputePipelines(
+        device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
+    if (res != VK_SUCCESS || !dev->cmat_postpass_enabled ||
+        !pCreateInfos || !pPipelines ||
+        !dev->vt.CreateShaderModule || !dev->vt.DestroyShaderModule) {
+        return res;
+    }
+
+    for (uint32_t i = 0U; i < createInfoCount; ++i) {
+        if (pPipelines[i] == VK_NULL_HANDLE) {
+            continue;
+        }
+        const VkComputePipelineCreateInfo *ci = &pCreateInfos[i];
+        uint32_t *spv_copy = NULL;
+        const uint32_t *src_words = NULL;
+        size_t src_word_count = 0U;
+
+        if (ci->stage.module != VK_NULL_HANDLE) {
+            size_t b = hash_u64((uint64_t)(uintptr_t)ci->stage.module);
+            pthread_rwlock_rdlock(&dev->handle_lock);
+            TrackedPostpassShader *ps = dev->postpass_shaders[b];
+            while (ps) {
+                if (ps->module == ci->stage.module) {
+                    spv_copy = (uint32_t *)malloc(ps->word_count * sizeof(uint32_t));
+                    if (spv_copy) {
+                        memcpy(spv_copy, ps->words, ps->word_count * sizeof(uint32_t));
+                        src_words = spv_copy;
+                        src_word_count = ps->word_count;
+                    }
+                    break;
+                }
+                ps = ps->next;
+            }
+            pthread_rwlock_unlock(&dev->handle_lock);
+        } else {
+            const uint32_t *inline_w = NULL;
+            size_t inline_n = 0U;
+            if (stage_has_inline_shader_module(&ci->stage, &inline_w, &inline_n) &&
+                fsr4_postpass_spirv_is_candidate(inline_w, inline_n)) {
+                src_words = inline_w;
+                src_word_count = inline_n;
+            }
+        }
+
+        if (!src_words || src_word_count == 0U) {
+            free(spv_copy);
+            continue;
+        }
+
+        uint64_t meta_bda = vk_hybrid_ensure_postpass_meta(dev);
+        uint32_t *patched_words = NULL;
+        size_t patched_word_count = 0U;
+        Fsr4PostpassPatchStats stats;
+        memset(&stats, 0, sizeof(stats));
+
+        if (meta_bda != 0ULL &&
+            fsr4_postpass_spirv_patch(src_words, src_word_count, meta_bda,
+                                      &patched_words, &patched_word_count, &stats)) {
+            VkShaderModuleCreateInfo smci;
+            memset(&smci, 0, sizeof(smci));
+            smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            smci.codeSize = patched_word_count * sizeof(uint32_t);
+            smci.pCode = patched_words;
+
+            VkShaderModule fast_sm = VK_NULL_HANDLE;
+            if (dev->vt.CreateShaderModule(device, &smci, NULL, &fast_sm) == VK_SUCCESS &&
+                fast_sm != VK_NULL_HANDLE) {
+                VkComputePipelineCreateInfo fast_ci = *ci;
+                fast_ci.flags &= ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+                fast_ci.stage.module = fast_sm;
+
+                /* Strip inline shader module / module identifier from stage.pNext head if present */
+                const VkBaseInStructure *spn = (const VkBaseInStructure *)fast_ci.stage.pNext;
+                while (spn &&
+                       (spn->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO ||
+                        spn->sType == VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT)) {
+                    spn = spn->pNext;
+                }
+                fast_ci.stage.pNext = spn;
+
+                /* Clear FAIL_ON_PIPELINE_COMPILE_REQUIRED in flags2 if at pNext head */
+                VkPipelineCreateFlags2CreateInfo fast_f2;
+                if (fast_ci.pNext &&
+                    ((const VkBaseInStructure *)fast_ci.pNext)->sType ==
+                        VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO) {
+                    fast_f2 = *(const VkPipelineCreateFlags2CreateInfo *)fast_ci.pNext;
+                    fast_f2.flags &= ~VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+                    fast_ci.pNext = &fast_f2;
+                }
+
+                VkPipeline fast_pipe = VK_NULL_HANDLE;
+                VkResult fres = dev->vt.CreateComputePipelines(
+                    device, VK_NULL_HANDLE, 1U, &fast_ci, NULL, &fast_pipe);
+                dev->vt.DestroyShaderModule(device, fast_sm, NULL);
+
+                if (fres == VK_SUCCESS && fast_pipe != VK_NULL_HANDLE) {
+                    TrackedPostpassPipeline *tp =
+                        (TrackedPostpassPipeline *)calloc(1, sizeof(*tp));
+                    if (tp) {
+                        tp->orig_pipe = pPipelines[i];
+                        tp->fast_pipe = fast_pipe;
+                        size_t b = hash_u64((uint64_t)(uintptr_t)pPipelines[i]);
+                        pthread_rwlock_wrlock(&dev->handle_lock);
+                        tp->next = dev->postpass_pipes[b];
+                        dev->postpass_pipes[b] = tp;
+                        pthread_rwlock_unlock(&dev->handle_lock);
+                        layer_log_info("Patched FSR4 3-scale INT8 postpass pipeline %p -> %p "
+                                       "(OpSDot %u -> %u, words %u -> %u, stride=%u)",
+                                       (void *)pPipelines[i], (void *)fast_pipe,
+                                       stats.orig_sdot_count, stats.patched_sdot_count,
+                                       stats.orig_word_count, stats.patched_word_count,
+                                       stats.scratch_stride_u32);
+                    } else if (dev->vt.DestroyPipeline) {
+                        dev->vt.DestroyPipeline(device, fast_pipe, NULL);
+                    }
+                } else {
+                    layer_log_warn("Companion cmat-8x8 postpass pipeline creation failed (res=%d); keeping original",
+                                   (int)fres);
+                }
+            }
+            free(patched_words);
+        }
+        free(spv_copy);
+    }
+    return res;
+}
+
+static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyPipeline(
+    VkDevice device,
+    VkPipeline pipeline,
+    const VkAllocationCallbacks *pAllocator)
+{
+    DeviceData *dev = layer_find_device(vk_dispatch_key(device));
+    if (!dev) {
+        return;
+    }
+    VkPipeline fast_to_destroy = VK_NULL_HANDLE;
+    if (pipeline != VK_NULL_HANDLE) {
+        size_t b = hash_u64((uint64_t)(uintptr_t)pipeline);
+        pthread_rwlock_wrlock(&dev->handle_lock);
+        TrackedPostpassPipeline **pp = &dev->postpass_pipes[b];
+        while (*pp) {
+            if ((*pp)->orig_pipe == pipeline) {
+                TrackedPostpassPipeline *rm = *pp;
+                *pp = rm->next;
+                fast_to_destroy = rm->fast_pipe;
+                free(rm);
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+        pthread_rwlock_unlock(&dev->handle_lock);
+    }
+    if (fast_to_destroy != VK_NULL_HANDLE && dev->vt.DestroyPipeline) {
+        dev->vt.DestroyPipeline(device, fast_to_destroy, NULL);
+    }
+    if (dev->vt.DestroyPipeline) {
+        dev->vt.DestroyPipeline(device, pipeline, pAllocator);
     }
 }
 
@@ -4496,6 +5036,11 @@ LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(
 
     MATCH_DEV(vkCreateImage);
     MATCH_DEV(vkDestroyImage);
+
+    MATCH_DEV(vkCreateShaderModule);
+    MATCH_DEV(vkDestroyShaderModule);
+    MATCH_DEV(vkCreateComputePipelines);
+    MATCH_DEV(vkDestroyPipeline);
 
     MATCH_DEV(vkAllocateDescriptorSets);
     MATCH_DEV(vkFreeDescriptorSets);

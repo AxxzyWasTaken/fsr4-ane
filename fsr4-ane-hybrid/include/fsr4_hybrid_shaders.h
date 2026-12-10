@@ -44,7 +44,14 @@ typedef enum fsr4_hybrid_shader_id {
     FSR4_SHADER_GPU_UNET_S2_BLOCK_DOWN_CMAT = 29,
     FSR4_SHADER_GPU_UNET_S3_BLOCK_UP_CMAT = 30,
     FSR4_SHADER_GPU_UNET_S2_BLOCK_UP_CMAT = 31,
-    FSR4_SHADER_COUNT = 32
+    FSR4_SHADER_GPU_UNET_S1_BLOCK_CMAT_BDA = 32,
+    FSR4_SHADER_GPU_UNET_S1_BLOCK_DOWN_CMAT_BDA = 33,
+    FSR4_SHADER_GPU_UNET_S2_BLOCK_CMAT_BDA = 34,
+    FSR4_SHADER_GPU_UNET_S2_BLOCK_DOWN_CMAT_BDA = 35,
+    FSR4_SHADER_GPU_UNET_S2_BLOCK_UP_CMAT_BDA = 36,
+    FSR4_SHADER_GPU_UNET_S3_BLOCK_CMAT_BDA = 37,
+    FSR4_SHADER_GPU_UNET_S3_BLOCK_UP_CMAT_BDA = 38,
+    FSR4_SHADER_COUNT = 39
 } fsr4_hybrid_shader_id_t;
 
 typedef enum fsr4_activation_type {
@@ -255,6 +262,48 @@ typedef struct fsr4_pc_block_up {
     uint32_t skip_mode;
     uint32_t up_act_type;
 } fsr4_pc_block_up_t;
+
+typedef struct fsr4_pc_fused_block_bda {
+    uint64_t src_bda;
+    uint64_t w_bda;
+    uint64_t dst_bda;
+    uint32_t width;
+    uint32_t height;
+    uint32_t act_type;
+    uint32_t flags;              /* bit 0: add residual */
+} fsr4_pc_fused_block_bda_t;
+
+typedef struct fsr4_pc_block_down_bda {
+    uint64_t src_bda;
+    uint64_t w_bda;
+    uint64_t w_down_bda;
+    uint64_t dst_skip_bda;
+    uint64_t dst_down_bda;
+    uint32_t in_w;
+    uint32_t in_h;
+    uint32_t out_w;
+    uint32_t out_h;
+    uint32_t act_type;
+    uint32_t flags;              /* bit 0: add residual */
+    uint32_t down_act_type;
+    uint32_t _pad0;
+} fsr4_pc_block_down_bda_t;
+
+typedef struct fsr4_pc_block_up_bda {
+    uint64_t src_bda;
+    uint64_t skip_bda;
+    uint64_t w_bda;
+    uint64_t w_up_bda;
+    uint64_t dst_bda;
+    uint32_t in_w;
+    uint32_t in_h;
+    uint32_t out_w;
+    uint32_t out_h;
+    uint32_t act_type;
+    uint32_t flags;              /* bit 0: add residual */
+    uint32_t skip_mode;
+    uint32_t up_act_type;
+} fsr4_pc_block_up_bda_t;
 
 typedef struct fsr4_pc_down2x2_packed {
     uint32_t in_w;

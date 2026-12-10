@@ -29,7 +29,13 @@ SPV_HEADERS   := $(GEN_DIR)/fsr4_pack_s2d_spv.h \
                  $(GEN_DIR)/fsr4_scratch_unpack_spv.h \
                  $(GEN_DIR)/fsr4_scratch_pack_spv.h \
                  $(GEN_DIR)/gpu_unet_s1_block_scratch_in_cmat_spv.h \
-                 $(GEN_DIR)/gpu_unet_s1_block_scratch_out_cmat_spv.h
+                 $(GEN_DIR)/gpu_unet_s1_block_scratch_out_cmat_spv.h \
+                 $(GEN_DIR)/gpu_unet_s1_block_head_bda_gpu_cmat_spv.h \
+                 $(GEN_DIR)/gpu_unet_s1_block_head_bda_ane_cmat_spv.h \
+                 $(GEN_DIR)/gpu_unet_s1_block_scratch_in_cmat_bda_spv.h \
+                 $(GEN_DIR)/gpu_unet_s1_block_scratch_out_cmat_bda_spv.h \
+                 $(GEN_DIR)/gpu_unet_s1_block_head_bda_gpu_cmat_bda_spv.h \
+                 $(GEN_DIR)/gpu_unet_s1_block_head_bda_ane_cmat_bda_spv.h
 
 E2E_SPV_HEADERS := $(E2E_GEN_DIR)/e2e_pre_marker_spv.h \
                    $(E2E_GEN_DIR)/e2e_post_marker_spv.h \
@@ -40,6 +46,7 @@ LAYER_SRCS    := src/ane_h16_runtime.c \
                  src/vk_dispatch.c \
                  src/vk_ane_interop.c \
                  src/vk_hybrid_exec.c \
+                 src/vk_postpass_spirv.c \
                  src/vk_sentinel_submit.c
 
 ARM64_OBJS    := $(patsubst src/%.c,$(BUILD_DIR)/arm64/%.o,$(LAYER_SRCS))
@@ -88,6 +95,48 @@ $(GEN_DIR)/gpu_unet_s1_block_scratch_out_cmat.spv: shaders/gpu_unet_s1_block_scr
 		$(SPIRV_VAL) --target-env vulkan1.3 $@; \
 	fi
 
+$(GEN_DIR)/gpu_unet_s1_block_head_bda_gpu_cmat.spv: shaders/gpu_unet_s1_block_head_bda_cmat.comp $(HYBRID_DIR)/shaders/common_fp16.glsl $(HYBRID_DIR)/shaders/cmat8_fp16.glsl
+	@mkdir -p $(GEN_DIR)
+	$(GLSLC) -O --target-env=vulkan1.3 -DFSR4_HEAD_SRC_PLANAR=0 -I$(HYBRID_DIR)/shaders $< -o $@
+	@if command -v $(SPIRV_VAL) >/dev/null 2>&1; then \
+		$(SPIRV_VAL) --target-env vulkan1.3 $@; \
+	fi
+
+$(GEN_DIR)/gpu_unet_s1_block_head_bda_ane_cmat.spv: shaders/gpu_unet_s1_block_head_bda_cmat.comp $(HYBRID_DIR)/shaders/common_fp16.glsl $(HYBRID_DIR)/shaders/cmat8_fp16.glsl
+	@mkdir -p $(GEN_DIR)
+	$(GLSLC) -O --target-env=vulkan1.3 -DFSR4_HEAD_SRC_PLANAR=1 -I$(HYBRID_DIR)/shaders $< -o $@
+	@if command -v $(SPIRV_VAL) >/dev/null 2>&1; then \
+		$(SPIRV_VAL) --target-env vulkan1.3 $@; \
+	fi
+
+$(GEN_DIR)/gpu_unet_s1_block_scratch_in_cmat_bda.spv: shaders/gpu_unet_s1_block_scratch_in_cmat.comp $(HYBRID_DIR)/shaders/common_fp16.glsl $(HYBRID_DIR)/shaders/cmat8_fp16.glsl
+	@mkdir -p $(GEN_DIR)
+	$(GLSLC) -O --target-env=vulkan1.3 -DFSR4_USE_BDA=1 -I$(HYBRID_DIR)/shaders $< -o $@
+	@if command -v $(SPIRV_VAL) >/dev/null 2>&1; then \
+		$(SPIRV_VAL) --target-env vulkan1.3 $@; \
+	fi
+
+$(GEN_DIR)/gpu_unet_s1_block_scratch_out_cmat_bda.spv: shaders/gpu_unet_s1_block_scratch_out_cmat.comp $(HYBRID_DIR)/shaders/common_fp16.glsl $(HYBRID_DIR)/shaders/cmat8_fp16.glsl
+	@mkdir -p $(GEN_DIR)
+	$(GLSLC) -O --target-env=vulkan1.3 -DFSR4_USE_BDA=1 -I$(HYBRID_DIR)/shaders $< -o $@
+	@if command -v $(SPIRV_VAL) >/dev/null 2>&1; then \
+		$(SPIRV_VAL) --target-env vulkan1.3 $@; \
+	fi
+
+$(GEN_DIR)/gpu_unet_s1_block_head_bda_gpu_cmat_bda.spv: shaders/gpu_unet_s1_block_head_bda_cmat.comp $(HYBRID_DIR)/shaders/common_fp16.glsl $(HYBRID_DIR)/shaders/cmat8_fp16.glsl
+	@mkdir -p $(GEN_DIR)
+	$(GLSLC) -O --target-env=vulkan1.3 -DFSR4_USE_BDA=1 -DFSR4_HEAD_SRC_PLANAR=0 -I$(HYBRID_DIR)/shaders $< -o $@
+	@if command -v $(SPIRV_VAL) >/dev/null 2>&1; then \
+		$(SPIRV_VAL) --target-env vulkan1.3 $@; \
+	fi
+
+$(GEN_DIR)/gpu_unet_s1_block_head_bda_ane_cmat_bda.spv: shaders/gpu_unet_s1_block_head_bda_cmat.comp $(HYBRID_DIR)/shaders/common_fp16.glsl $(HYBRID_DIR)/shaders/cmat8_fp16.glsl
+	@mkdir -p $(GEN_DIR)
+	$(GLSLC) -O --target-env=vulkan1.3 -DFSR4_USE_BDA=1 -DFSR4_HEAD_SRC_PLANAR=1 -I$(HYBRID_DIR)/shaders $< -o $@
+	@if command -v $(SPIRV_VAL) >/dev/null 2>&1; then \
+		$(SPIRV_VAL) --target-env vulkan1.3 $@; \
+	fi
+
 $(GEN_DIR)/%.spv: shaders/%.comp
 	@mkdir -p $(GEN_DIR)
 	$(GLSLC) -O --target-env=vulkan1.1 $< -o $@
@@ -106,6 +155,7 @@ LAYER_HDRS    := include/fsr4_ane_protocol.h \
                  include/ane_accel_uapi.h \
                  src/ane_h16_runtime.h \
                  src/vk_hybrid_exec.h \
+                 src/vk_postpass_spirv.h \
                  src/layer_internal.h
 
 $(BUILD_DIR)/arm64/%.o: src/%.c $(LAYER_HDRS) $(SPV_HEADERS)

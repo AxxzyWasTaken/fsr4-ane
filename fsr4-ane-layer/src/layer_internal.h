@@ -74,8 +74,9 @@ extern "C" {
 
 /* Per-in-flight-frame descriptor & command buffer ring (H2) */
 #define ANE_FRAME_SLOTS             3U
-/* Runtime surface banks: up to 4 on ABI v3.3 (2 normal, 4 W-split), 1 on ABI v3.2 */
-#define ANE_MAX_BANKS               4U
+/* Runtime surface banks: up to 6 on ABI v3.3+ (3 single-tile, 6 W-split = 3 frames in flight),
+ * with automatic fallback to 4 on ABI v3.3 kernels capped at 4 banks, and 1 on ABI v3.2 */
+#define ANE_MAX_BANKS               6U
 
 /* Logging helper gated by AURORA_FSR4_ANE_DEBUG=1 (or always for errors) */
 void layer_log_info(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -161,6 +162,7 @@ typedef struct DeviceDispatch {
 
     PFN_vkCreateShaderModule           CreateShaderModule;
     PFN_vkDestroyShaderModule          DestroyShaderModule;
+    PFN_vkGetBufferDeviceAddress       GetBufferDeviceAddress;
     PFN_vkCreateDescriptorSetLayout    CreateDescriptorSetLayout;
     PFN_vkDestroyDescriptorSetLayout   DestroyDescriptorSetLayout;
     PFN_vkCreatePipelineLayout         CreatePipelineLayout;
@@ -373,6 +375,21 @@ typedef struct CachedImageView {
     VkImageView              view;
     struct CachedImageView  *next;
 } CachedImageView;
+
+/* Tracked candidate AMD FSR 4.1 3-scale INT8 postpass shader SPIR-V */
+typedef struct TrackedPostpassShader {
+    VkShaderModule                module;
+    uint32_t                     *words;
+    size_t                        word_count;
+    struct TrackedPostpassShader *next;
+} TrackedPostpassShader;
+
+/* Tracked companion BDA-bypass compute pipeline for a 3-scale INT8 postpass pipeline */
+typedef struct TrackedPostpassPipeline {
+    VkPipeline                      orig_pipe;
+    VkPipeline                      fast_pipe;
+    struct TrackedPostpassPipeline *next;
+} TrackedPostpassPipeline;
 
 /* Resolved input/output Vulkan handles and tracked layouts for a sentinel dispatch */
 typedef struct Fsr4AneBoundResources {
@@ -626,6 +643,7 @@ typedef struct TrackedCommandBuffer {
 
     /* Captured sentinel dispatch (never mutates game cmdbuf; validated at submit time) */
     bool                          has_sentinel;
+    bool                          postpass_intercepted;
     uint64_t                      sentinel_program_gen;
     VkHybridRoutePlan             sentinel_route;
     Fsr4AneSentinelHeader         sentinel_hdr;
@@ -727,6 +745,7 @@ typedef struct VkAneInteropState {
 
     AneH16Program         prog;
     uint32_t              bank_count;
+    uint32_t              kernel_max_banks;
     uint32_t              next_bank;
     VkAneBankState        banks[ANE_MAX_BANKS];
 
@@ -753,8 +772,13 @@ typedef struct DeviceData {
     bool                             ext_16bit_storage;
     bool                             ext_vulkan_memory_model;
     bool                             ext_cooperative_matrix;
+    bool                             ext_pipeline_robustness;
+    bool                             pipeline_robustness_supported;
     bool                             gpu_fp16_supported;
     bool                             gpu_cmat_f16_8x8;
+    bool                             bda_supported;
+    bool                             shader_int64_supported;
+    bool                             cmat_postpass_enabled;
     uint32_t                         gpu_cores;
     bool                             dmabuf_importable;
     bool                             dmabuf_dedicated_only;
@@ -783,6 +807,8 @@ typedef struct DeviceData {
     TrackedCommandBuffer            *cmd_bufs[HASH_BUCKETS];
     TrackedImage                    *images[HASH_BUCKETS];
     CachedImageView                 *cached_views[HASH_BUCKETS];
+    TrackedPostpassShader           *postpass_shaders[HASH_BUCKETS];
+    TrackedPostpassPipeline         *postpass_pipes[HASH_BUCKETS];
 
     pthread_mutex_t                  ane_lock;
     VkAneInteropState                ane;
@@ -806,6 +832,7 @@ void layer_remove_desc_sets_for_pool_wrlocked(DeviceData *dev, VkDescriptorPool 
 uint32_t layer_find_cmd_pool_qf_locked(DeviceData *dev, VkCommandPool pool);
 
 TrackedImage *layer_find_image_locked(DeviceData *dev, VkImage image);
+VkPipeline layer_find_postpass_fast_pipeline_locked(DeviceData *dev, VkPipeline orig_pipe);
 VkImageView layer_get_or_create_cached_image_view(
     DeviceData *dev, VkImage image, VkFormat format_hint);
 void layer_destroy_all_cached_image_views(DeviceData *dev);

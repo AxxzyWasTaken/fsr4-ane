@@ -2081,7 +2081,7 @@ static int gpu_unet_init(struct vk_ctx *v, struct gpu_unet *g, const fsr4_hybrid
 static void rec_s1_blk(struct vk_ctx *v, VkCommandBuffer cmd, struct gpu_unet *g, int sid) {
     fsr4_pc_fused_block_t pc = { g->w1, g->h1, FSR4_ACT_RELU, 1u };
     fsr4_dispatch_dims_t d = v->has_cmat_f16_8x8
-        ? fsr4_dispatch_cmat_16x8(g->w1, g->h1)
+        ? fsr4_dispatch_cmat_16x16(g->w1, g->h1)
         : fsr4_dispatch_fused_16x16(g->w1, g->h1, 1u);
     v->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g->p_s1.pipe);
     v->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g->p_s1.pl, 0, 1, &g->ds_slice[sid], 0, NULL);
@@ -2093,7 +2093,7 @@ static void rec_s1_blk(struct vk_ctx *v, VkCommandBuffer cmd, struct gpu_unet *g
 static void rec_s2_blk(struct vk_ctx *v, VkCommandBuffer cmd, struct gpu_unet *g, int sid) {
     fsr4_pc_fused_block_t pc = { g->w2, g->h2, FSR4_ACT_RELU, 1u };
     fsr4_dispatch_dims_t d = v->has_cmat_f16_8x8
-        ? fsr4_dispatch_cmat_16x8(g->w2, g->h2)
+        ? fsr4_dispatch_cmat_16x16(g->w2, g->h2)
         : fsr4_dispatch_s2_block(g->w2, g->h2);
     v->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g->p_s2.pipe);
     v->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g->p_s2.pl, 0, 1, &g->ds_slice[sid], 0, NULL);
@@ -2426,6 +2426,9 @@ static int run_scale1_verify_grid(struct vk_ctx *v, const fsr4_hybrid_weights_t 
 
     fsr4_dispatch_dims_t d_stem = fsr4_dispatch_fused_16x16(s1_w, s1_h, 1u);
     fsr4_dispatch_dims_t d_s1   = v->has_cmat_f16_8x8
+        ? fsr4_dispatch_cmat_16x16(s1_w, s1_h)
+        : fsr4_dispatch_fused_16x16(s1_w, s1_h, 1u);
+    fsr4_dispatch_dims_t d_s1_head = v->has_cmat_f16_8x8
         ? fsr4_dispatch_cmat_16x8(s1_w, s1_h)
         : fsr4_dispatch_fused_16x16(s1_w, s1_h, 1u);
     fsr4_dispatch_dims_t d_dn   = v->has_cmat_f16_8x8
@@ -2505,7 +2508,7 @@ static int run_scale1_verify_grid(struct vk_ctx *v, const fsr4_hybrid_weights_t 
     v->vkCmdBindPipeline(cmd1, VK_PIPELINE_BIND_POINT_COMPUTE, p_s1_head.pipe);
     v->vkCmdBindDescriptorSets(cmd1, VK_PIPELINE_BIND_POINT_COMPUTE, p_s1_head.pl, 0, 1, &ds_d1_head, 0, NULL);
     v->vkCmdPushConstants(cmd1, p_s1_head.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_s1_head), &pc_s1_head);
-    v->vkCmdDispatch(cmd1, d_s1.groups_x, d_s1.groups_y, d_s1.groups_z);
+    v->vkCmdDispatch(cmd1, d_s1_head.groups_x, d_s1_head.groups_y, d_s1_head.groups_z);
     if (vk_run_oneshot(v, cmd1) != 0) {
         fprintf(stderr, "error: hybrid-scale1 verify dec submit failed\n");
         goto done;
@@ -3225,6 +3228,9 @@ static int run_mode_hybrid_scale1(uint32_t width, uint32_t height, int warmup, i
 
     fsr4_dispatch_dims_t d_stem = fsr4_dispatch_fused_16x16(s1_w, s1_h, 1u);
     fsr4_dispatch_dims_t d_s1   = v.has_cmat_f16_8x8
+        ? fsr4_dispatch_cmat_16x16(s1_w, s1_h)
+        : fsr4_dispatch_fused_16x16(s1_w, s1_h, 1u);
+    fsr4_dispatch_dims_t d_s1_head = v.has_cmat_f16_8x8
         ? fsr4_dispatch_cmat_16x8(s1_w, s1_h)
         : fsr4_dispatch_fused_16x16(s1_w, s1_h, 1u);
     fsr4_dispatch_dims_t d_dn   = v.has_cmat_f16_8x8
@@ -3417,7 +3423,7 @@ static int run_mode_hybrid_scale1(uint32_t width, uint32_t height, int warmup, i
         v.vkCmdBindPipeline(cmds[1], VK_PIPELINE_BIND_POINT_COMPUTE, p_s1_head.pipe);
         v.vkCmdBindDescriptorSets(cmds[1], VK_PIPELINE_BIND_POINT_COMPUTE, p_s1_head.pl, 0, 1, &ds_d1_head, 0, NULL);
         v.vkCmdPushConstants(cmds[1], p_s1_head.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_s1_head), &pc_s1_head);
-        v.vkCmdDispatch(cmds[1], d_s1.groups_x, d_s1.groups_y, d_s1.groups_z);
+        v.vkCmdDispatch(cmds[1], d_s1_head.groups_x, d_s1_head.groups_y, d_s1_head.groups_z);
 
         VkBufferMemoryBarrier rel_out = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,

@@ -30,6 +30,18 @@ layout(constant_id = 0) const uint SPEC_ACT_TYPE = 0xFFFFFFFFu;
 #define CMAT8_STORE_ACC(src, arr, elem, stride_uvec4) \
     coopMatStore((src), (arr), (elem), (stride_uvec4), gl_CooperativeMatrixLayoutRowMajor)
 
+#define CMAT8_LOAD_A_F16(dst, arr, elem, stride_f16) \
+    coopMatLoad((dst), (arr), (elem), (stride_f16), gl_CooperativeMatrixLayoutRowMajor)
+
+#define CMAT8_LOAD_B_F16(dst, arr, elem, stride_f16) \
+    coopMatLoad((dst), (arr), (elem), (stride_f16), gl_CooperativeMatrixLayoutRowMajor)
+
+#define CMAT8_LOAD_ACC_F16(dst, arr, elem, stride_f16) \
+    coopMatLoad((dst), (arr), (elem), (stride_f16), gl_CooperativeMatrixLayoutRowMajor)
+
+#define CMAT8_STORE_ACC_F16(src, arr, elem, stride_f16) \
+    coopMatStore((src), (arr), (elem), (stride_f16), gl_CooperativeMatrixLayoutRowMajor)
+
 #define CMAT8_MAD(a, b, c) coopMatMulAdd((a), (b), (c))
 
 #define CMAT8_ADD_ACC(dst, rhs) do { (dst) += (rhs); } while (false)
@@ -112,6 +124,34 @@ Cmat8 cmat8_zero_emu() {
     uint _st = (stride_uvec4); \
     for (uint _r = 0u; _r < _rows; ++_r) { \
         (arr)[_base + _r * _st] = pack_2f16vec4_uvec4((src).r_lo[_r], (src).r_hi[_r]); \
+    } \
+} while (false)
+
+#define CMAT8_LOAD_F16_EMU(dst, arr, elem, stride_f16) do { \
+    uint _rows = (gl_LocalInvocationID.x == 0u) ? 8u : 0u; \
+    uint _base = (elem); \
+    uint _st = (stride_f16); \
+    for (uint _r = 0u; _r < _rows; ++_r) { \
+        uint _off = _base + _r * _st; \
+        (dst).r_lo[_r] = f16vec4((arr)[_off + 0u], (arr)[_off + 1u], (arr)[_off + 2u], (arr)[_off + 3u]); \
+        (dst).r_hi[_r] = f16vec4((arr)[_off + 4u], (arr)[_off + 5u], (arr)[_off + 6u], (arr)[_off + 7u]); \
+    } \
+} while (false)
+
+#define CMAT8_LOAD_A_F16(dst, arr, elem, stride_f16)   CMAT8_LOAD_F16_EMU(dst, arr, elem, stride_f16)
+#define CMAT8_LOAD_B_F16(dst, arr, elem, stride_f16)   CMAT8_LOAD_F16_EMU(dst, arr, elem, stride_f16)
+#define CMAT8_LOAD_ACC_F16(dst, arr, elem, stride_f16) CMAT8_LOAD_F16_EMU(dst, arr, elem, stride_f16)
+
+#define CMAT8_STORE_ACC_F16(src, arr, elem, stride_f16) do { \
+    uint _rows = (gl_LocalInvocationID.x == 0u) ? 8u : 0u; \
+    uint _base = (elem); \
+    uint _st = (stride_f16); \
+    for (uint _r = 0u; _r < _rows; ++_r) { \
+        uint _off = _base + _r * _st; \
+        (arr)[_off + 0u] = (src).r_lo[_r].x; (arr)[_off + 1u] = (src).r_lo[_r].y; \
+        (arr)[_off + 2u] = (src).r_lo[_r].z; (arr)[_off + 3u] = (src).r_lo[_r].w; \
+        (arr)[_off + 4u] = (src).r_hi[_r].x; (arr)[_off + 5u] = (src).r_hi[_r].y; \
+        (arr)[_off + 6u] = (src).r_hi[_r].z; (arr)[_off + 7u] = (src).r_hi[_r].w; \
     } \
 } while (false)
 

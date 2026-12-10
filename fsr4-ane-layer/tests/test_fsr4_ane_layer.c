@@ -4,6 +4,7 @@
 #include "ane_h16_runtime.h"
 #include "fsr4_ane_protocol.h"
 #include "layer_internal.h"
+#include "vk_postpass_spirv.h"
 
 #include "fsr4_pack_s2d_spv.h"
 #include "fsr4_unpack_d2s_spv.h"
@@ -11,7 +12,13 @@
 #include "fsr4_scratch_unpack_spv.h"
 #include "fsr4_scratch_pack_spv.h"
 #include "gpu_unet_s1_block_scratch_in_cmat_spv.h"
+#include "gpu_unet_s1_block_scratch_in_cmat_bda_spv.h"
 #include "gpu_unet_s1_block_scratch_out_cmat_spv.h"
+#include "gpu_unet_s1_block_scratch_out_cmat_bda_spv.h"
+#include "gpu_unet_s1_block_head_bda_gpu_cmat_spv.h"
+#include "gpu_unet_s1_block_head_bda_gpu_cmat_bda_spv.h"
+#include "gpu_unet_s1_block_head_bda_ane_cmat_spv.h"
+#include "gpu_unet_s1_block_head_bda_ane_cmat_bda_spv.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -319,10 +326,12 @@ static void touch_file(const char *path) {
 }
 
 static void test_hwx_cache_lookup(void) {
-    const char *tmp = getenv("TMPDIR");
-    if (!tmp || tmp[0] == '\0') tmp = "/tmp";
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !tmpdir[0]) {
+        tmpdir = "/tmp";
+    }
     char tmpl[512];
-    snprintf(tmpl, sizeof(tmpl), "%s/fsr4_ane_cache_test_XXXXXX", tmp);
+    snprintf(tmpl, sizeof(tmpl), "%s/fsr4_ane_cache_test_XXXXXX", tmpdir);
     char *dir = mkdtemp(tmpl);
     CHECK(dir != NULL);
 
@@ -1122,10 +1131,35 @@ typedef struct RichMockState {
 
     /* ANE hook observations */
     uint32_t        timeline_exec_calls;
-    uint32_t        timeline_banks[8];
-    uint64_t        timeline_wait_pts[8];
-    uint64_t        timeline_sig_pts[8];
+    uint32_t        timeline_banks[16];
+    uint64_t        timeline_wait_pts[16];
+    uint64_t        timeline_sig_pts[16];
     uint32_t        sync_exec_calls;
+
+    /* cmat-8x8 postpass BDA observations */
+    uint32_t        create_compute_pipe_calls;
+    uint32_t        destroy_pipe_calls;
+    VkPipeline      last_destroyed_pipe;
+    VkPipeline      cur_bound_compute_pipe;
+    uint32_t        head_bda_gpu_count;
+    uint32_t        head_bda_gpu_pcs[4][16];
+    uint32_t        head_bda_ane_count;
+    uint32_t        head_bda_ane_pcs[8][16];
+    VkPipelineLayout watch_s1_scratch_out_pl;
+    uint32_t        s1_scratch_out_count;
+    uint32_t        postpass_dispatch_count;
+    VkPipeline      postpass_dispatch_pipes[8];
+    uint32_t        head_meta_update_count;
+    Fsr4PostpassHeadMeta last_head_meta;
+
+    /* Image-mode tile pack / stitch observations */
+    uint32_t        tile_pack_pc_count;
+    uint32_t        last_tile_pack_out_w;
+    uint32_t        last_tile_pack_out_h;
+    uint32_t        tile_stitch_pc_count;
+    uint32_t        last_tile_stitch_out_w;
+    uint32_t        last_tile_stitch_out_h;
+    uint32_t        last_tile_stitch_split_y;
 } RichMockState;
 
 static RichMockState g_rm;
@@ -1274,19 +1308,34 @@ static VKAPI_ATTR VkResult VKAPI_CALL rm_CreatePipelineLayout(
 }
 static VKAPI_ATTR void VKAPI_CALL rm_DestroyPipelineLayout(
     VkDevice d, VkPipelineLayout pl, const VkAllocationCallbacks *a) { (void)d; (void)pl; (void)a; }
+static VKAPI_ATTR VkDeviceAddress VKAPI_CALL rm_GetBufferDeviceAddress(
+    VkDevice d, const VkBufferDeviceAddressInfo *info)
+{
+    (void)d;
+    if (!info || info->buffer == VK_NULL_HANDLE) {
+        return 0ULL;
+    }
+    return 0x0000A00000000000ULL | (((uint64_t)(uintptr_t)info->buffer) << 8U);
+}
 static VKAPI_ATTR VkResult VKAPI_CALL rm_CreateComputePipelines(
     VkDevice d, VkPipelineCache pc, uint32_t cnt, const VkComputePipelineCreateInfo *cis,
     const VkAllocationCallbacks *a, VkPipeline *pipes)
 {
     (void)d; (void)pc; (void)cis; (void)a;
     static uint64_t next_p = 0x74000ULL;
+    g_rm.create_compute_pipe_calls += cnt;
     for (uint32_t i = 0; i < cnt; ++i) {
         pipes[i] = (VkPipeline)(uintptr_t)(++next_p);
     }
     return VK_SUCCESS;
 }
 static VKAPI_ATTR void VKAPI_CALL rm_DestroyPipeline(
-    VkDevice d, VkPipeline p, const VkAllocationCallbacks *a) { (void)d; (void)p; (void)a; }
+    VkDevice d, VkPipeline p, const VkAllocationCallbacks *a)
+{
+    (void)d; (void)a;
+    g_rm.destroy_pipe_calls++;
+    g_rm.last_destroyed_pipe = p;
+}
 static VKAPI_ATTR VkResult VKAPI_CALL rm_CreateDescriptorPool(
     VkDevice d, const VkDescriptorPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorPool *dp)
 {
@@ -1377,7 +1426,9 @@ static VKAPI_ATTR void VKAPI_CALL rm_UpdateDescriptorSets(VkDevice d, uint32_t w
     }
 }
 static VKAPI_ATTR void VKAPI_CALL rm_CmdBindPipeline(VkCommandBuffer c, VkPipelineBindPoint bp, VkPipeline p) {
-    (void)bp;
+    if (bp == VK_PIPELINE_BIND_POINT_COMPUTE) {
+        g_rm.cur_bound_compute_pipe = p;
+    }
     if (g_rm.bind_pipe_on_cmd_count < 16U) {
         g_rm.bind_pipe_cmds[g_rm.bind_pipe_on_cmd_count] = c;
         g_rm.bind_pipe_handles[g_rm.bind_pipe_on_cmd_count] = p;
@@ -1568,20 +1619,66 @@ static VKAPI_ATTR void VKAPI_CALL rm_CmdPushConstants(VkCommandBuffer c, VkPipel
         } else if (pl == (VkPipelineLayout)(uintptr_t)0x9002ULL) {
             g_rm.last_unpack_row_stride_u32 = u[3];
             g_rm.last_unpack_plane_stride_u32 = u[7];
+        } else if (u[0] >= 16U && u[1] >= 16U && u[4] > 0U && u[5] > 0U && u[6] > 0U) {
+            /* fsr4_pc_tile_pack_s2d_t: u[0]=out_w, u[1]=out_h */
+            g_rm.last_tile_pack_out_w = u[0];
+            g_rm.last_tile_pack_out_h = u[1];
+            g_rm.tile_pack_pc_count++;
+        }
+    }
+    if (off == 0U && sz == 48U && vals) {
+        const uint32_t *u = (const uint32_t *)vals;
+        if (u[0] >= 16U && u[1] >= 16U && u[2] > 0U && u[2] <= u[1] && u[8] <= 3U) {
+            /* fsr4_pc_tile_stitch_t: u[0]=out_w, u[1]=out_h, u[2]=split_y */
+            g_rm.last_tile_stitch_out_w = u[0];
+            g_rm.last_tile_stitch_out_h = u[1];
+            g_rm.last_tile_stitch_split_y = u[2];
+            g_rm.tile_stitch_pc_count++;
         }
     }
     if (off == 0U && sz == 64U && vals) {
         const uint32_t *u = (const uint32_t *)vals;
-        if (u[10] == 1U) { /* Fsr4ScratchUnpackPC out_mode == 1 (ANE planar) */
+        if (u[14] == FSR4_ACT_RELU && u[15] == 1U && u[10] == u[8] && u[8] > 0U && u[9] > 0U) {
+            /* Fsr4S1BlockHeadBdaPC (SSBO): u[11] = src_mode (0=GPU, 1=ANE), u[8]=full_s1_w, u[10]=dst_s1_stride */
+            if (u[11] == 0U) {
+                if (g_rm.head_bda_gpu_count < 4U) {
+                    memcpy(g_rm.head_bda_gpu_pcs[g_rm.head_bda_gpu_count], u, 64U);
+                }
+                g_rm.head_bda_gpu_count++;
+            } else if (u[11] == 1U) {
+                if (g_rm.head_bda_ane_count < 8U) {
+                    memcpy(g_rm.head_bda_ane_pcs[g_rm.head_bda_ane_count], u, 64U);
+                }
+                g_rm.head_bda_ane_count++;
+            }
+        } else if (u[10] == 1U) { /* Fsr4ScratchUnpackPC out_mode == 1 (ANE planar) */
             if (g_rm.scratch_unpack_ane_count < 8U) {
                 memcpy(g_rm.scratch_unpack_ane_pcs[g_rm.scratch_unpack_ane_count], u, 64U);
             }
             g_rm.scratch_unpack_ane_count++;
         }
     }
+    if (g_rm.watch_s1_scratch_out_pl != VK_NULL_HANDLE && pl == g_rm.watch_s1_scratch_out_pl) {
+        g_rm.s1_scratch_out_count++;
+    }
     if (off == 0U && sz == 88U && vals) {
         const uint32_t *u = (const uint32_t *)vals;
-        if (u[17] == 1U) { /* Fsr4ScratchPackPC src_mode == 1 (ANE planar) */
+        const uint32_t *h = u + 6;
+        if (h[14] == FSR4_ACT_RELU && h[15] == 1U && h[10] == h[8] && h[8] > 0U && h[9] > 0U &&
+            (h[11] == 0U || h[11] == 1U)) {
+            /* Fsr4S1BlockHeadBda2PC (Wave-4 BDA): u[0..5] = 3x BDA, u[6..21] = spatial/config */
+            if (h[11] == 0U) {
+                if (g_rm.head_bda_gpu_count < 4U) {
+                    memcpy(g_rm.head_bda_gpu_pcs[g_rm.head_bda_gpu_count], h, 64U);
+                }
+                g_rm.head_bda_gpu_count++;
+            } else {
+                if (g_rm.head_bda_ane_count < 8U) {
+                    memcpy(g_rm.head_bda_ane_pcs[g_rm.head_bda_ane_count], h, 64U);
+                }
+                g_rm.head_bda_ane_count++;
+            }
+        } else if (u[17] == 1U) { /* Fsr4ScratchPackPC src_mode == 1 (ANE planar) */
             if (g_rm.scratch_pack_ane_count < 8U) {
                 memcpy(g_rm.scratch_pack_ane_pcs[g_rm.scratch_pack_ane_count], u, 88U);
             }
@@ -1611,6 +1708,10 @@ static VKAPI_ATTR void VKAPI_CALL rm_CmdDispatch(VkCommandBuffer c, uint32_t x, 
     if (g_rm.dispatch_record_count < 16U) {
         g_rm.dispatch_cmds[g_rm.dispatch_record_count] = c;
         g_rm.dispatch_gx[g_rm.dispatch_record_count] = x;
+    }
+    if (x > 1U && y > 1U && z == 1U && g_rm.postpass_dispatch_count < 8U) {
+        g_rm.postpass_dispatch_pipes[g_rm.postpass_dispatch_count] = g_rm.cur_bound_compute_pipe;
+        g_rm.postpass_dispatch_count++;
     }
     g_rm.dispatch_record_count++;
     g_rm.dispatch_calls++;
@@ -1653,6 +1754,14 @@ static VKAPI_ATTR void VKAPI_CALL rm_CmdUpdateBuffer(VkCommandBuffer c, VkBuffer
     if (pData && s > 0U) {
         size_t copy_n = (s < sizeof(g_rm.last_update_words)) ? (size_t)s : sizeof(g_rm.last_update_words);
         memcpy(g_rm.last_update_words, pData, copy_n);
+        if (s == sizeof(Fsr4PostpassHeadMeta)) {
+            Fsr4PostpassHeadMeta m;
+            memcpy(&m, pData, sizeof(m));
+            if (m.magic == FSR4_POSTPASS_HEAD_META_MAGIC) {
+                g_rm.head_meta_update_count++;
+                g_rm.last_head_meta = m;
+            }
+        }
     }
 }
 static VKAPI_ATTR VkResult VKAPI_CALL rm_WaitSemaphores(VkDevice d, const VkSemaphoreWaitInfo *pWaitInfo, uint64_t timeout) {
@@ -1771,6 +1880,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL rm_gdpa(VkDevice d, const char *
     if (strcmp(n, "vkBindBufferMemory") == 0) return (PFN_vkVoidFunction)rm_BindBufferMemory;
     if (strcmp(n, "vkCreateShaderModule") == 0) return (PFN_vkVoidFunction)rm_CreateShaderModule;
     if (strcmp(n, "vkDestroyShaderModule") == 0) return (PFN_vkVoidFunction)rm_DestroyShaderModule;
+    if (strcmp(n, "vkGetBufferDeviceAddress") == 0) return (PFN_vkVoidFunction)rm_GetBufferDeviceAddress;
+    if (strcmp(n, "vkGetBufferDeviceAddressKHR") == 0) return (PFN_vkVoidFunction)rm_GetBufferDeviceAddress;
     if (strcmp(n, "vkCreateDescriptorSetLayout") == 0) return (PFN_vkVoidFunction)rm_CreateDescriptorSetLayout;
     if (strcmp(n, "vkDestroyDescriptorSetLayout") == 0) return (PFN_vkVoidFunction)rm_DestroyDescriptorSetLayout;
     if (strcmp(n, "vkCreatePipelineLayout") == 0) return (PFN_vkVoidFunction)rm_CreatePipelineLayout;
@@ -1853,10 +1964,12 @@ static int hook_exec_sync(void *u, uint32_t bank_idx, int in_fd, int *out_fd) {
 static int hook_exec_timeline(void *u, uint32_t bank_idx, uint32_t ws, uint64_t wp, uint32_t ss, uint64_t sp) {
     (void)u;
     uint32_t i = g_rm.timeline_exec_calls++;
-    if (i < 8U) {
+    if (i < 16U) {
         g_rm.timeline_banks[i] = bank_idx;
-        g_rm.timeline_wait_syncobjs[i] = ws;
-        g_rm.timeline_sig_syncobjs[i] = ss;
+        if (i < 8U) {
+            g_rm.timeline_wait_syncobjs[i] = ws;
+            g_rm.timeline_sig_syncobjs[i] = ss;
+        }
         g_rm.timeline_wait_pts[i] = wp;
         g_rm.timeline_sig_pts[i] = sp;
     }
@@ -1938,6 +2051,7 @@ static DeviceData *setup_rich_mock_device(
     dd->ane.loaded_ane_in_c = 28U;
     dd->ane.loaded_ane_out_c = 32U;
     dd->ane.bank_count = banks;
+    dd->ane.kernel_max_banks = banks;
     for (uint32_t b = 0; b < banks; ++b) {
         dd->ane.banks[b].in_gpu.buffer = (VkBuffer)(uintptr_t)(0xD000ULL + b);
         dd->ane.banks[b].in_gpu.memory = (VkDeviceMemory)(uintptr_t)(0xE000ULL + b);
@@ -3734,8 +3848,10 @@ static void test_hybrid_tile_and_scale1_submit_paths(void) {
     CHECK(cb->sentinel_route.tile_plan.ane.in_h == 248U);
     CHECK(cb->sentinel_route.tile_plan.ane.padded_h == 248U);
     CHECK(dd->hybrid.weights_loaded && dd->hybrid.pipelines_ready && dd->hybrid.use_cmat);
-    CHECK(dd->hybrid.p_s1_scratch_in.pipe != VK_NULL_HANDLE);
-    CHECK(dd->hybrid.p_s1_scratch_out.pipe != VK_NULL_HANDLE);
+    for (uint32_t ef = 0U; ef < 3U; ++ef) {
+        CHECK(dd->hybrid.p_s1_scratch_in_fmt[ef].pipe != VK_NULL_HANDLE);
+        CHECK(dd->hybrid.p_s1_scratch_out_fmt[ef].pipe != VK_NULL_HANDLE);
+    }
 
     /* Submit via vkQueueSubmit: Stage 1a (pack) -> ANE -> Stage 2b (GPU 80%) -> Stage 3 (unpack + post) -> recycle */
     g_rm.submit_v1_calls = 0U;
@@ -3871,8 +3987,10 @@ static void test_hybrid_gpu_fp16_fallback_and_quarantine(void) {
     TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
     CHECK(cb && cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
     CHECK(dd->hybrid.pipelines_ready && !dd->hybrid.use_cmat);
-    CHECK(dd->hybrid.p_s1_scratch_in.pipe == VK_NULL_HANDLE);
-    CHECK(dd->hybrid.p_s1_scratch_out.pipe == VK_NULL_HANDLE);
+    for (uint32_t ef = 0U; ef < 3U; ++ef) {
+        CHECK(dd->hybrid.p_s1_scratch_in_fmt[ef].pipe == VK_NULL_HANDLE);
+        CHECK(dd->hybrid.p_s1_scratch_out_fmt[ef].pipe == VK_NULL_HANDLE);
+    }
 
     g_rm.submit_v1_calls = 0U;
     g_rm.timeline_exec_calls = 0U;
@@ -4009,9 +4127,31 @@ static void test_fp8_e4m3fn_bit_exact_roundtrip(void) {
     CHECK(gpu_unet_s1_block_scratch_in_cmat_spv_size >= 20U && (gpu_unet_s1_block_scratch_in_cmat_spv_size % 4U) == 0U);
     CHECK(gpu_unet_s1_block_scratch_in_cmat_spv_words[0] == 0x07230203U);
     CHECK(gpu_unet_s1_block_scratch_in_cmat_spv_words[1] == 0x00010600U);
+    CHECK(gpu_unet_s1_block_scratch_in_cmat_bda_spv_size >= 20U && (gpu_unet_s1_block_scratch_in_cmat_bda_spv_size % 4U) == 0U);
+    CHECK(gpu_unet_s1_block_scratch_in_cmat_bda_spv_words[0] == 0x07230203U);
+    CHECK(gpu_unet_s1_block_scratch_in_cmat_bda_spv_words[1] == 0x00010600U);
     CHECK(gpu_unet_s1_block_scratch_out_cmat_spv_size >= 20U && (gpu_unet_s1_block_scratch_out_cmat_spv_size % 4U) == 0U);
     CHECK(gpu_unet_s1_block_scratch_out_cmat_spv_words[0] == 0x07230203U);
     CHECK(gpu_unet_s1_block_scratch_out_cmat_spv_words[1] == 0x00010600U);
+    CHECK(gpu_unet_s1_block_scratch_out_cmat_bda_spv_size >= 20U && (gpu_unet_s1_block_scratch_out_cmat_bda_spv_size % 4U) == 0U);
+    CHECK(gpu_unet_s1_block_scratch_out_cmat_bda_spv_words[0] == 0x07230203U);
+    CHECK(gpu_unet_s1_block_scratch_out_cmat_bda_spv_words[1] == 0x00010600U);
+    CHECK(gpu_unet_s1_block_head_bda_gpu_cmat_spv_size >= 20U &&
+          (gpu_unet_s1_block_head_bda_gpu_cmat_spv_size % 4U) == 0U);
+    CHECK(gpu_unet_s1_block_head_bda_gpu_cmat_spv_words[0] == 0x07230203U);
+    CHECK(gpu_unet_s1_block_head_bda_gpu_cmat_spv_words[1] == 0x00010600U);
+    CHECK(gpu_unet_s1_block_head_bda_gpu_cmat_bda_spv_size >= 20U &&
+          (gpu_unet_s1_block_head_bda_gpu_cmat_bda_spv_size % 4U) == 0U);
+    CHECK(gpu_unet_s1_block_head_bda_gpu_cmat_bda_spv_words[0] == 0x07230203U);
+    CHECK(gpu_unet_s1_block_head_bda_gpu_cmat_bda_spv_words[1] == 0x00010600U);
+    CHECK(gpu_unet_s1_block_head_bda_ane_cmat_spv_size >= 20U &&
+          (gpu_unet_s1_block_head_bda_ane_cmat_spv_size % 4U) == 0U);
+    CHECK(gpu_unet_s1_block_head_bda_ane_cmat_spv_words[0] == 0x07230203U);
+    CHECK(gpu_unet_s1_block_head_bda_ane_cmat_spv_words[1] == 0x00010600U);
+    CHECK(gpu_unet_s1_block_head_bda_ane_cmat_bda_spv_size >= 20U &&
+          (gpu_unet_s1_block_head_bda_ane_cmat_bda_spv_size % 4U) == 0U);
+    CHECK(gpu_unet_s1_block_head_bda_ane_cmat_bda_spv_words[0] == 0x07230203U);
+    CHECK(gpu_unet_s1_block_head_bda_ane_cmat_bda_spv_words[1] == 0x00010600U);
 
     /* 2. Build independent double-precision reference table for all 256 byte values */
     double ref_val[256];
@@ -5160,6 +5300,7 @@ static void test_wsplit_dual_half_4bank_dispatch(void) {
     setenv("AURORA_FSR4_ANE_WSPLIT", "0", 1);
     dd->ane.loaded_grid_w = 1728U;
     dd->ane.bank_count = 2U;
+    dd->ane.kernel_max_banks = 2U;
     dd->ane.next_bank = 0U;
     CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
     record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 3456U, 1944U,
@@ -5185,6 +5326,1588 @@ static void test_wsplit_dual_half_4bank_dispatch(void) {
     unlink(wpath);
     unlink(ws_hwx);
     unlink(full_hwx);
+    rmdir(dir);
+}
+
+static void test_wsplit_dual_half_6bank_dispatch(void) {
+    CHECK(ANE_MAX_BANKS == 6U);
+    CHECK(DRM_ANE_H16_MAX_BANKS == 6U);
+    CHECK(DRM_ANE_H16_MIN_MULTIBANK_MAX == 4U);
+
+    char dir[] = "/tmp/fsr4_wsplit6_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+
+    char wpath[256];
+    snprintf(wpath, sizeof(wpath), "%s/fsr4_default.fsr4w", dir);
+    {
+        fsr4_hybrid_weights_t syn;
+        CHECK(fsr4_hybrid_weights_init_synthetic(256U, &syn));
+        CHECK(fsr4_hybrid_save_weights_cache(&syn, wpath));
+        fsr4_hybrid_weights_free(&syn);
+    }
+
+    fsr4_tile_plan_t tp;
+    CHECK(fsr4_tile_plan_compute(3456U, 1944U, 0.84F, 32U, &tp));
+    uint32_t grid_h = tp.ane.padded_h / 2U;
+
+    char ws_hwx[256];
+    snprintf(ws_hwx, sizeof(ws_hwx), "%s/fsr4_default_h16_post_stem_tile_896x%u.hwx", dir, grid_h);
+    {
+        FILE *f = fopen(ws_hwx, "wb");
+        CHECK(f != NULL);
+        uint8_t dummy[16] = { 0 };
+        CHECK(fwrite(dummy, 1, sizeof(dummy), f) == sizeof(dummy));
+        fclose(f);
+    }
+
+    /* Also place a cached <1080p 864x128 tile .hwx to prove prefer_tile stays >= 1920*1080! */
+    char sub1080_hwx[256];
+    snprintf(sub1080_hwx, sizeof(sub1080_hwx), "%s/fsr4_default_h16_post_stem_tile_864x128.hwx", dir);
+    {
+        FILE *f = fopen(sub1080_hwx, "wb");
+        CHECK(f != NULL);
+        uint8_t dummy[16] = { 0 };
+        CHECK(fwrite(dummy, 1, sizeof(dummy), f) == sizeof(dummy));
+        fclose(f);
+    }
+
+    setenv("AURORA_FSR4_ANE_CACHE_DIR", dir, 1);
+    unsetenv("AURORA_FSR4_ANE_MODE");
+    setenv("AURORA_FSR4_ANE_GPU_FRACTION", "0.84", 1);
+    unsetenv("AURORA_FSR4_ANE_WSPLIT");
+
+    VkInstance inst = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue q = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    DeviceData *dd = setup_rich_mock_device(true, 6U, &inst, &dev, &q, &pool);
+    dd->ane_info.chip_family = DRM_ANE_CHIP_H16;
+    dd->ane_info.timeline_multibank_supported = true;
+    dd->gpu_fp16_supported = true;
+    dd->gpu_cmat_f16_8x8 = true;
+    dd->gpu_cores = 40U;
+    dd->timeline_semaphore_enabled = true;
+    dd->ane.tl_slot_done = (VkSemaphore)(uintptr_t)0xD009ULL;
+    dd->ane.loaded_mode = FSR4_ANE_MODE_HYBRID_TILE;
+    dd->ane.loaded_grid_w = 896U;
+    dd->ane.loaded_grid_h = grid_h;
+    dd->ane.loaded_ane_in_c = 16U;
+    dd->ane.loaded_ane_out_c = 16U;
+    dd->ane.loaded_model_hash = 0ULL;
+
+    PFN_vkAllocateCommandBuffers pfn_acb = (PFN_vkAllocateCommandBuffers)vkGetDeviceProcAddr(dev, "vkAllocateCommandBuffers");
+    PFN_vkBeginCommandBuffer pfn_bcb = (PFN_vkBeginCommandBuffer)vkGetDeviceProcAddr(dev, "vkBeginCommandBuffer");
+    PFN_vkEndCommandBuffer pfn_ecb = (PFN_vkEndCommandBuffer)vkGetDeviceProcAddr(dev, "vkEndCommandBuffer");
+    PFN_vkQueueSubmit2 pfn_sub2 = (PFN_vkQueueSubmit2)vkGetDeviceProcAddr(dev, "vkQueueSubmit2");
+    PFN_vkDestroyDevice pfn_dd = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(dev, "vkDestroyDevice");
+    PFN_vkDestroyInstance pfn_di = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(inst, "vkDestroyInstance");
+
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1U,
+    };
+    CHECK(pfn_acb(dev, &cbai, &cmd) == VK_SUCCESS);
+
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkBuffer scratch_buf = (VkBuffer)(uintptr_t)0xB801ULL;
+    VkBuffer status_buf = (VkBuffer)(uintptr_t)0xB802ULL;
+    const uint32_t stride_3456 = 27744U;
+    const uint32_t res1_fp8 = fsr4_ane_pack_scratch_reserved1(1U, 1U, FSR4_ANE_SCRATCH_FMT_FP8_E4M3FN);
+    const VkDeviceSize slice_bytes = (VkDeviceSize)stride_3456 * 975ULL;
+
+    /* 1. 4 frames on 6-bank W-split rotate through (0,1)->(2,3)->(4,5)->(0,1) */
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 3456U, 1944U,
+                                 stride_3456, res1_fp8, 200U,
+                                 scratch_buf, 0ULL, slice_bytes, 66547328ULL, slice_bytes, status_buf);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+    TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
+    CHECK(cb && cb->has_sentinel);
+    CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
+    CHECK(cb->sentinel_route.wsplit == true);
+
+    VkCommandBufferSubmitInfo cbsi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+        .commandBuffer = cmd,
+    };
+    VkSubmitInfo2 si2 = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .commandBufferInfoCount = 1U,
+        .pCommandBufferInfos = &cbsi,
+    };
+    VkFence caller_fence = (VkFence)(uintptr_t)0xF800ULL;
+    g_rm.timeline_exec_calls = 0U;
+    for (uint32_t f = 0U; f < 4U; ++f) {
+        CHECK(pfn_sub2(q, 1U, &si2, caller_fence) == VK_SUCCESS);
+    }
+    CHECK(g_rm.timeline_exec_calls == 8U);
+    CHECK(g_rm.timeline_banks[0] == 0U && g_rm.timeline_banks[1] == 1U);
+    CHECK(g_rm.timeline_banks[2] == 2U && g_rm.timeline_banks[3] == 3U);
+    CHECK(g_rm.timeline_banks[4] == 4U && g_rm.timeline_banks[5] == 5U);
+    CHECK(g_rm.timeline_banks[6] == 0U && g_rm.timeline_banks[7] == 1U);
+
+    /* 2. <720p (1024x640 = 655,360 < 1280*720) and unmatched tile fraction (1728x1116 @ 0.84 -> 864x104) stay on GPU_FP16 in AUTO */
+    const uint32_t stride_1024 = 8224U;
+    const VkDeviceSize slice_1024 = (VkDeviceSize)stride_1024 * 324ULL;
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 1024U, 640U,
+                                 stride_1024, res1_fp8, 201U,
+                                 scratch_buf, 0ULL, slice_1024, 33554432ULL, slice_1024, status_buf);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+    CHECK(cb->has_sentinel);
+    CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
+
+    const uint32_t stride_1728 = 15392U;
+    const VkDeviceSize slice_1728 = (VkDeviceSize)stride_1728 * 560ULL;
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 1728U, 1116U,
+                                 stride_1728, res1_fp8, 202U,
+                                 scratch_buf, 0ULL, slice_1728, 33554432ULL, slice_1728, status_buf);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+    CHECK(cb->has_sentinel);
+    CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
+
+    unsetenv("AURORA_FSR4_ANE_GPU_FRACTION");
+    unsetenv("AURORA_FSR4_ANE_CACHE_DIR");
+    pfn_dd(dev, NULL);
+    pfn_di(inst, NULL);
+    unlink(wpath);
+    unlink(ws_hwx);
+    unlink(sub1080_hwx);
+    rmdir(dir);
+}
+
+/* Exact IEEE-754 binary16 round-to-nearest-even helpers for cmat-8x8 FP16 numerical accuracy proof */
+static uint16_t f32_to_f16_rne(float x) {
+    uint32_t bits = 0U;
+    memcpy(&bits, &x, sizeof(bits));
+    uint32_t sign = (bits >> 16U) & 0x8000U;
+    int32_t exp = (int32_t)((bits >> 23U) & 0xFFU) - 127;
+    uint32_t mant = bits & 0x7FFFFFU;
+    if (exp == 128) {
+        return (uint16_t)(sign | 0x7C00U | (mant ? 1U : 0U));
+    }
+    if (exp > 15) {
+        return (uint16_t)(sign | 0x7BFFU);
+    }
+    if (exp < -14) {
+        if (exp < -24) {
+            return (uint16_t)sign;
+        }
+        uint32_t full = mant | 0x800000U;
+        uint32_t sh = (uint32_t)(-14 - exp + 13);
+        uint32_t rem = full & ((1U << sh) - 1U);
+        uint32_t half = 1U << (sh - 1U);
+        uint32_t out = full >> sh;
+        if (rem > half || (rem == half && (out & 1U) != 0U)) {
+            out++;
+        }
+        return (uint16_t)(sign | out);
+    }
+    uint32_t out_exp = (uint32_t)(exp + 15);
+    uint32_t out_mant = mant >> 13U;
+    uint32_t rem = mant & 0x1FFFU;
+    if (rem > 0x1000U || (rem == 0x1000U && (out_mant & 1U) != 0U)) {
+        out_mant++;
+        if (out_mant == 0x400U) {
+            out_mant = 0U;
+            out_exp++;
+            if (out_exp >= 31U) {
+                return (uint16_t)(sign | 0x7BFFU);
+            }
+        }
+    }
+    return (uint16_t)(sign | (out_exp << 10U) | out_mant);
+}
+
+static float f16_to_f32_exact(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000U)) << 16U;
+    uint32_t exp = (h >> 10U) & 0x1FU;
+    uint32_t mant = h & 0x3FFU;
+    uint32_t bits = 0U;
+    if (exp == 0U) {
+        if (mant == 0U) {
+            bits = sign;
+        } else {
+            int32_t e = -14;
+            while ((mant & 0x400U) == 0U) {
+                mant <<= 1U;
+                e--;
+            }
+            mant &= 0x3FFU;
+            bits = sign | ((uint32_t)(e + 127) << 23U) | (mant << 13U);
+        }
+    } else if (exp == 31U) {
+        bits = sign | 0x7F800000U | (mant << 13U);
+    } else {
+        bits = sign | ((exp + 112U) << 23U) | (mant << 13U);
+    }
+    float f = 0.0F;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static float qf16(float x) {
+    return f16_to_f32_exact(f32_to_f16_rne(x));
+}
+
+static float det_weight(uint32_t *state, float scale) {
+    *state = (*state) * 1664525U + 1013904223U;
+    int32_t s = (int32_t)(((*state) >> 16U) & 0xFFFFU) - 32768;
+    return ((float)s / 32768.0F) * scale;
+}
+
+typedef struct PostpassRefWeights {
+    float w_c3[16][16][9];
+    float b_c3[16];
+    float w_exp[32][16];
+    float b_exp[32];
+    float w_con[16][32];
+    float b_con[16];
+    float w_head[32][16]; /* oc = ch*4 + sp (sp = dy*2 + dx) */
+    float b_head[32];
+} PostpassRefWeights;
+
+static uint32_t pack_v2_rho_f16(float c0_f) {
+    float c = qf16(c0_f);
+    if (c < qf16(-4.0F)) c = qf16(-4.0F);
+    if (c > qf16(4.0F))  c = qf16(4.0F);
+    float e = qf16(exp2f(qf16(c * qf16(-2.88539008F))));
+    float q = qf16(qf16(254.0F) / qf16(qf16(1.0F) + e));
+    int iv = (int)qf16(q + qf16(0.5F));
+    if (iv < 0) iv = 0;
+    if (iv > 254) iv = 254;
+    return (uint32_t)iv;
+}
+
+static uint32_t pack_v2_sig_f16(float c_f) {
+    float c = qf16(c_f);
+    if (c < qf16(-7.0F)) c = qf16(-7.0F);
+    if (c > qf16(7.0F))  c = qf16(7.0F);
+    float e = qf16(exp2f(qf16(c * qf16(-1.44269504F))));
+    float q = qf16(qf16(255.0F) / qf16(qf16(1.0F) + e));
+    int iv = (int)qf16(q + qf16(0.5F));
+    if (iv < 0) iv = 0;
+    if (iv > 255) iv = 255;
+    return (uint32_t)iv;
+}
+
+/* Simulates gpu_unet_s1_block_head_bda_cmat.comp (v2) on a region (dst_x_off..+write_w, dst_y_off..+write_h):
+ *   - If dst_head_u32 != NULL: writes exact 32 B/S1-px (2 uvec4 = 8 uint32) pre-activated packed unorm8:
+ *       u0 = [sp0_recon, sp0_rec, sp1_recon, sp1_rec], u1 = [sp2_recon, sp2_rec, sp3_recon, sp3_rec].
+ *   - If dst_ref_acts != NULL: writes exact FP32 post-activation [full_s1_h*2, full_s1_w*2, 8] reference. */
+static void run_cmat_head_bda_region(
+    const float *src_feat, /* [src_h, src_w, 16] */
+    uint32_t src_w, uint32_t src_h,
+    uint32_t src_x_off, uint32_t src_y_off,
+    uint32_t dst_x_off, uint32_t dst_y_off,
+    uint32_t write_w, uint32_t write_h,
+    uint32_t full_s1_w, uint32_t full_s1_h,
+    const PostpassRefWeights *w,
+    bool fp16_cmat,
+    uint32_t *dst_head_u32, /* [full_s1_h, full_s1_w, 8 uint32] (32 B/px), optional */
+    float *dst_ref_acts     /* [full_s1_h*2, full_s1_w*2, 8], optional */)
+{
+    const float log2e = 1.44269504F;
+    const uint32_t out_w = full_s1_w * 2U;
+    for (uint32_t ly = 0U; ly < write_h; ++ly) {
+        uint32_t dy = dst_y_off + ly;
+        for (uint32_t lx = 0U; lx < write_w; ++lx) {
+            uint32_t dx = dst_x_off + lx;
+            if (dx >= full_s1_w || dy >= full_s1_h) {
+                continue;
+            }
+            /* Phase 1: Dense 3x3 (16->16) with exact frame-border zero padding */
+            float mid[16];
+            float res_in[16];
+            for (uint32_t oc = 0U; oc < 16U; ++oc) {
+                mid[oc] = fp16_cmat ? qf16(w->b_c3[oc]) : w->b_c3[oc];
+                res_in[oc] = 0.0F;
+            }
+            for (int ky = 0; ky < 3; ++ky) {
+                for (int kx = 0; kx < 3; ++kx) {
+                    int gx = (int)dx + kx - 1;
+                    int gy = (int)dy + ky - 1;
+                    int sx = (int)src_x_off + (int)lx + kx - 1;
+                    int sy = (int)src_y_off + (int)ly + ky - 1;
+                    bool ok = (gx >= 0 && gy >= 0 && gx < (int)full_s1_w && gy < (int)full_s1_h &&
+                               sx >= 0 && sy >= 0 && sx < (int)src_w && sy < (int)src_h);
+                    uint32_t ki = (uint32_t)(ky * 3 + kx);
+                    for (uint32_t ic = 0U; ic < 16U; ++ic) {
+                        float v = ok ? src_feat[((size_t)sy * src_w + (size_t)sx) * 16U + ic] : 0.0F;
+                        if (fp16_cmat) v = qf16(v);
+                        if (kx == 1 && ky == 1) {
+                            res_in[ic] = v;
+                        }
+                        for (uint32_t oc = 0U; oc < 16U; ++oc) {
+                            float wt = fp16_cmat ? qf16(w->w_c3[oc][ic][ki]) : w->w_c3[oc][ic][ki];
+                            mid[oc] += v * wt;
+                        }
+                    }
+                    if (fp16_cmat) {
+                        for (uint32_t oc = 0U; oc < 16U; ++oc) {
+                            mid[oc] = qf16(mid[oc]);
+                        }
+                    }
+                }
+            }
+            /* Phase 2: pw_expand(16->32) + ReLU + pw_contract(32->16) + residual */
+            float exp_v[32];
+            for (uint32_t ec = 0U; ec < 32U; ++ec) {
+                float acc = fp16_cmat ? qf16(w->b_exp[ec]) : w->b_exp[ec];
+                for (uint32_t ic = 0U; ic < 16U; ++ic) {
+                    float wt = fp16_cmat ? qf16(w->w_exp[ec][ic]) : w->w_exp[ec][ic];
+                    acc += mid[ic] * wt;
+                }
+                if (fp16_cmat) acc = qf16(acc);
+                exp_v[ec] = (acc > 0.0F) ? acc : 0.0F;
+            }
+            float blk_out[16];
+            for (uint32_t oc = 0U; oc < 16U; ++oc) {
+                float acc = fp16_cmat ? qf16(qf16(w->b_con[oc]) + res_in[oc])
+                                      : (w->b_con[oc] + res_in[oc]);
+                for (uint32_t ec = 0U; ec < 32U; ++ec) {
+                    float wt = fp16_cmat ? qf16(w->w_con[oc][ec]) : w->w_con[oc][ec];
+                    acc += exp_v[ec] * wt;
+                }
+                blk_out[oc] = fp16_cmat ? qf16(acc) : acc;
+            }
+            /* Phase 3: Head 1x1 (16->32 logits) + exact v2 pre-activated packed unorm8 */
+            float logits[32];
+            for (uint32_t hc = 0U; hc < 32U; ++hc) {
+                float acc = fp16_cmat ? qf16(w->b_head[hc]) : w->b_head[hc];
+                for (uint32_t ic = 0U; ic < 16U; ++ic) {
+                    float wt = fp16_cmat ? qf16(w->w_head[hc][ic]) : w->w_head[hc][ic];
+                    acc += blk_out[ic] * wt;
+                }
+                logits[hc] = fp16_cmat ? qf16(acc) : acc;
+            }
+            if (dst_head_u32) {
+                uint32_t *dst = &dst_head_u32[((size_t)dy * full_s1_w + (size_t)dx) * 8U];
+                for (uint32_t sp = 0U; sp < 4U; ++sp) {
+                    uint32_t q0 = pack_v2_rho_f16(logits[0U * 4U + sp]);
+                    uint32_t q1 = pack_v2_sig_f16(logits[1U * 4U + sp]);
+                    uint32_t q2 = pack_v2_sig_f16(logits[2U * 4U + sp]);
+                    uint32_t q3 = pack_v2_sig_f16(logits[3U * 4U + sp]);
+                    uint32_t q4 = pack_v2_sig_f16(logits[4U * 4U + sp]);
+                    uint32_t q5 = pack_v2_sig_f16(logits[5U * 4U + sp]);
+                    uint32_t q6 = pack_v2_sig_f16(logits[6U * 4U + sp]);
+                    uint32_t q7 = pack_v2_sig_f16(logits[7U * 4U + sp]);
+                    dst[sp * 2U + 0U] = q0 | (q1 << 8U) | (q2 << 16U) | (q3 << 24U);
+                    dst[sp * 2U + 1U] = q4 | (q5 << 8U) | (q6 << 16U) | (q7 << 24U);
+                }
+            }
+            if (dst_ref_acts) {
+                for (uint32_t sp = 0U; sp < 4U; ++sp) {
+                    uint32_t ox = dx * 2U + (sp & 1U);
+                    uint32_t oy = dy * 2U + (sp >> 1U);
+                    float *a = &dst_ref_acts[((size_t)oy * out_w + ox) * 8U];
+                    float l0 = logits[0U * 4U + sp];
+                    float ep = exp2f(l0 * log2e);
+                    float en = exp2f(-l0 * log2e);
+                    a[0] = (ep - en) / (ep + en);
+                    a[1] = 2.0F / (1.0F + exp2f(-logits[1U * 4U + sp] * log2e));
+                    a[2] = 2.0F / (1.0F + exp2f(-logits[2U * 4U + sp] * log2e));
+                    a[3] = 1.0F / (1.0F + exp2f(-logits[3U * 4U + sp] * log2e));
+                    for (uint32_t r = 0U; r < 4U; ++r) {
+                        a[4U + r] = 1.0F / (1.0F + exp2f(-logits[(4U + r) * 4U + sp] * log2e));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* Exact AMD FSR 4.1 postpass reconstruction from post-activation [rho, sx, sy, alpha, rec0..3] */
+static void run_postpass_recon(
+    const float *acts_8ch,   /* [out_h, out_w, 8]: rho, 2*sig(sx), 2*sig(sy), sig(alpha), sig(rec0..3) */
+    const float *in_rgb,     /* [out_h, out_w, 3] */
+    const float *hist_rgb,   /* [out_h, out_w, 3] */
+    uint32_t out_w, uint32_t out_h,
+    float *out_rgb,          /* [out_h, out_w, 3] */
+    float *out_rec           /* [out_h, out_w, 4] */)
+{
+    for (uint32_t y = 0U; y < out_h; ++y) {
+        for (uint32_t x = 0U; x < out_w; ++x) {
+            const float *a = &acts_8ch[((size_t)y * out_w + x) * 8U];
+            float rho = a[0];
+            float sx = a[1];
+            float sy = a[2];
+            float alpha = a[3];
+            for (uint32_t r = 0U; r < 4U; ++r) {
+                out_rec[((size_t)y * out_w + x) * 4U + r] = a[4U + r];
+            }
+            /* AMD FSR 4.1 anisotropic 3x3 Gaussian kernel: exp2(-3.26549339 * Q) */
+            float acc[3] = { 0.0F, 0.0F, 0.0F };
+            float wsum = 0.0F;
+            for (int dy = -1; dy <= 1; ++dy) {
+                int ny = (int)y + dy;
+                if (ny < 0) ny = 0;
+                if (ny >= (int)out_h) ny = (int)out_h - 1;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    int nx = (int)x + dx;
+                    if (nx < 0) nx = 0;
+                    if (nx >= (int)out_w) nx = (int)out_w - 1;
+                    float fx = (float)dx * 0.5F;
+                    float fy = (float)dy * 0.5F;
+                    float q = (fx * fx) * (sx * sx) + 2.0F * rho * sx * sy * fx * fy + (fy * fy) * (sy * sy);
+                    float w = exp2f(-3.26549339F * q);
+                    const float *c = &in_rgb[((size_t)ny * out_w + (size_t)nx) * 3U];
+                    acc[0] += w * c[0];
+                    acc[1] += w * c[1];
+                    acc[2] += w * c[2];
+                    wsum += w;
+                }
+            }
+            const float *h = &hist_rgb[((size_t)y * out_w + x) * 3U];
+            float *o = &out_rgb[((size_t)y * out_w + x) * 3U];
+            for (uint32_t k = 0U; k < 3U; ++k) {
+                float cur = acc[k] / wsum;
+                o[k] = (1.0F - alpha) * cur + alpha * h[k];
+            }
+        }
+    }
+}
+
+static void test_postpass_cmat_numerical_accuracy(void) {
+    /* 1. Verify exact rho(0.0) == 0.0 preservation in 0..254 unorm8 encoding */
+    {
+        uint32_t q_zero = pack_v2_rho_f16(0.0F);
+        CHECK(q_zero == 127U);
+        float rho_zero = ((float)q_zero / 255.0F) * (255.0F / 127.0F) - 1.0F;
+        CHECK(rho_zero == 0.0F);
+        uint32_t q_lo = pack_v2_rho_f16(-10.0F);
+        uint32_t q_hi = pack_v2_rho_f16(10.0F);
+        CHECK(q_lo == 0U && q_hi == 254U);
+    }
+
+    /* 2. Test full-frame FP16 cmat-8x8 v2 dec1_b1 + Head -> 32B packed unorm8 BDA -> patched postpass
+     *    vs exact FP32 reference, AND verify 0.000000 seam error across HYBRID_TILE + W-split! */
+    const uint32_t s1_w = 48U;
+    const uint32_t s1_h = 32U;
+    const uint32_t out_w = s1_w * 2U;
+    const uint32_t out_h = s1_h * 2U;
+
+    PostpassRefWeights *w = (PostpassRefWeights *)calloc(1, sizeof(*w));
+    float *src_feat = (float *)calloc((size_t)s1_w * s1_h * 16U, sizeof(float));
+    float *in_rgb = (float *)calloc((size_t)out_w * out_h * 3U, sizeof(float));
+    float *hist_rgb = (float *)calloc((size_t)out_w * out_h * 3U, sizeof(float));
+    uint32_t *head_cmat_full = (uint32_t *)calloc((size_t)s1_w * s1_h * 8U, sizeof(uint32_t));
+    uint32_t *head_cmat_tiled = (uint32_t *)calloc((size_t)s1_w * s1_h * 8U, sizeof(uint32_t));
+    float *acts_ref = (float *)calloc((size_t)out_w * out_h * 8U, sizeof(float));
+    float *acts_cmat = (float *)calloc((size_t)out_w * out_h * 8U, sizeof(float));
+    float *rgb_ref = (float *)calloc((size_t)out_w * out_h * 3U, sizeof(float));
+    float *rgb_cmat = (float *)calloc((size_t)out_w * out_h * 3U, sizeof(float));
+    float *rec_ref = (float *)calloc((size_t)out_w * out_h * 4U, sizeof(float));
+    float *rec_cmat = (float *)calloc((size_t)out_w * out_h * 4U, sizeof(float));
+    CHECK(w && src_feat && in_rgb && hist_rgb && head_cmat_full && head_cmat_tiled &&
+          acts_ref && acts_cmat && rgb_ref && rgb_cmat && rec_ref && rec_cmat);
+
+    uint32_t rng = 0x51A7F541U;
+    for (uint32_t oc = 0U; oc < 16U; ++oc) {
+        w->b_c3[oc] = det_weight(&rng, 0.25F);
+        w->b_con[oc] = det_weight(&rng, 0.20F);
+        for (uint32_t ic = 0U; ic < 16U; ++ic) {
+            for (uint32_t k = 0U; k < 9U; ++k) {
+                w->w_c3[oc][ic][k] = det_weight(&rng, 0.14F);
+            }
+        }
+        for (uint32_t ec = 0U; ec < 32U; ++ec) {
+            w->w_con[oc][ec] = det_weight(&rng, 0.18F);
+        }
+    }
+    for (uint32_t ec = 0U; ec < 32U; ++ec) {
+        w->b_exp[ec] = det_weight(&rng, 0.20F);
+        w->b_head[ec] = det_weight(&rng, 0.35F);
+        for (uint32_t ic = 0U; ic < 16U; ++ic) {
+            w->w_exp[ec][ic] = det_weight(&rng, 0.22F);
+            w->w_head[ec][ic] = det_weight(&rng, 0.25F);
+        }
+    }
+    for (size_t i = 0; i < (size_t)s1_w * s1_h * 16U; ++i) {
+        src_feat[i] = det_weight(&rng, 1.5F);
+    }
+    for (size_t i = 0; i < (size_t)out_w * out_h * 3U; ++i) {
+        in_rgb[i] = 0.5F + det_weight(&rng, 0.45F);
+        hist_rgb[i] = 0.5F + det_weight(&rng, 0.45F);
+    }
+
+    /* Full-frame FP32 exact reference vs FP16 cmat-8x8 v2 (32 B/px) */
+    run_cmat_head_bda_region(src_feat, s1_w, s1_h, 0U, 0U, 0U, 0U, s1_w, s1_h,
+                             s1_w, s1_h, w, false, NULL, acts_ref);
+    run_cmat_head_bda_region(src_feat, s1_w, s1_h, 0U, 0U, 0U, 0U, s1_w, s1_h,
+                             s1_w, s1_h, w, true, head_cmat_full, NULL);
+
+    /* HYBRID_TILE + W-Split simulation with poison padding rows */
+    const uint32_t split_s1 = 24U;
+    const uint32_t mid_x = 24U;
+    const uint32_t half_w = 28U;
+    const uint32_t ane_h = 16U;
+    float *ane_left = (float *)calloc((size_t)half_w * ane_h * 16U, sizeof(float));
+    float *ane_right = (float *)calloc((size_t)half_w * ane_h * 16U, sizeof(float));
+    CHECK(ane_left && ane_right);
+    for (uint32_t ry = 0U; ry < ane_h; ++ry) {
+        uint32_t gy = 20U + ry;
+        for (uint32_t rx = 0U; rx < half_w; ++rx) {
+            for (uint32_t c = 0U; c < 16U; ++c) {
+                ane_left[((size_t)ry * half_w + rx) * 16U + c] =
+                    (gy < s1_h) ? src_feat[((size_t)gy * s1_w + rx) * 16U + c] : 999.0F;
+                uint32_t gx_r = 20U + rx;
+                ane_right[((size_t)ry * half_w + rx) * 16U + c] =
+                    (gy < s1_h && gx_r < s1_w) ? src_feat[((size_t)gy * s1_w + gx_r) * 16U + c] : 999.0F;
+            }
+        }
+    }
+    run_cmat_head_bda_region(src_feat, s1_w, 28U, 0U, 0U, 0U, 0U, s1_w, split_s1,
+                             s1_w, s1_h, w, true, head_cmat_tiled, NULL);
+    run_cmat_head_bda_region(ane_left, half_w, ane_h, 0U, 4U, 0U, split_s1, mid_x, s1_h - split_s1,
+                             s1_w, s1_h, w, true, head_cmat_tiled, NULL);
+    run_cmat_head_bda_region(ane_right, half_w, ane_h, 4U, 4U, mid_x, split_s1, s1_w - mid_x, s1_h - split_s1,
+                             s1_w, s1_h, w, true, head_cmat_tiled, NULL);
+
+    /* Assert BIT-EXACT 0.000000 seam/border match between tiled W-split and full-frame cmat-8x8 v2! */
+    CHECK(memcmp(head_cmat_full, head_cmat_tiled, (size_t)s1_w * s1_h * 8U * sizeof(uint32_t)) == 0);
+
+    /* Unpack 32 B/px (2 uvec4) layout using the EXACT UnpackUnorm4x8 mapping from vk_postpass_spirv.c v2 */
+    const float rho_scale = 255.0F / 127.0F;
+    double act_mse = 0.0;
+    float act_max_err = 0.0F;
+    for (uint32_t sy = 0U; sy < s1_h; ++sy) {
+        for (uint32_t sx = 0U; sx < s1_w; ++sx) {
+            const uint32_t *pc = &head_cmat_tiled[((size_t)sy * s1_w + sx) * 8U];
+            for (uint32_t sp = 0U; sp < 4U; ++sp) {
+                uint32_t w_recon = pc[sp * 2U + 0U];
+                uint32_t w_rec   = pc[sp * 2U + 1U];
+                uint32_t ox = sx * 2U + (sp & 1U);
+                uint32_t oy = sy * 2U + (sp >> 1U);
+                float *ac = &acts_cmat[((size_t)oy * out_w + ox) * 8U];
+                const float *ar = &acts_ref[((size_t)oy * out_w + ox) * 8U];
+                ac[0] = ((float)((w_recon >> 0U)  & 0xFFU) / 255.0F) * rho_scale - 1.0F;
+                ac[1] = ((float)((w_recon >> 8U)  & 0xFFU) / 255.0F) * 2.0F;
+                ac[2] = ((float)((w_recon >> 16U) & 0xFFU) / 255.0F) * 2.0F;
+                ac[3] = ((float)((w_recon >> 24U) & 0xFFU) / 255.0F);
+                ac[4] = ((float)((w_rec   >> 0U)  & 0xFFU) / 255.0F);
+                ac[5] = ((float)((w_rec   >> 8U)  & 0xFFU) / 255.0F);
+                ac[6] = ((float)((w_rec   >> 16U) & 0xFFU) / 255.0F);
+                ac[7] = ((float)((w_rec   >> 24U) & 0xFFU) / 255.0F);
+                for (uint32_t ch = 0U; ch < 8U; ++ch) {
+                    float e = fabsf(ar[ch] - ac[ch]);
+                    if (e > act_max_err) act_max_err = e;
+                    act_mse += (double)e * (double)e;
+                }
+            }
+        }
+    }
+    act_mse /= (double)((size_t)out_w * out_h * 8U);
+    double act_psnr = (act_mse > 0.0) ? (10.0 * log10(1.0 / act_mse)) : 99.0;
+
+    run_postpass_recon(acts_ref, in_rgb, hist_rgb, out_w, out_h, rgb_ref, rec_ref);
+    run_postpass_recon(acts_cmat, in_rgb, hist_rgb, out_w, out_h, rgb_cmat, rec_cmat);
+
+    double rgb_mse = 0.0;
+    float rgb_max_err = 0.0F;
+    for (size_t i = 0; i < (size_t)out_w * out_h * 3U; ++i) {
+        float e = fabsf(rgb_ref[i] - rgb_cmat[i]);
+        if (e > rgb_max_err) rgb_max_err = e;
+        rgb_mse += (double)e * (double)e;
+    }
+    rgb_mse /= (double)((size_t)out_w * out_h * 3U);
+    double rgb_psnr = (rgb_mse > 0.0) ? (10.0 * log10(1.0 / rgb_mse)) : 99.0;
+
+    double rec_mse = 0.0;
+    float rec_max_err = 0.0F;
+    for (size_t i = 0; i < (size_t)out_w * out_h * 4U; ++i) {
+        float e = fabsf(rec_ref[i] - rec_cmat[i]);
+        if (e > rec_max_err) rec_max_err = e;
+        rec_mse += (double)e * (double)e;
+    }
+    rec_mse /= (double)((size_t)out_w * out_h * 4U);
+    double rec_psnr = (rec_mse > 0.0) ? (10.0 * log10(1.0 / rec_mse)) : 99.0;
+
+    printf("  [cmat-postpass v2 32B/px accuracy] acts PSNR=%.2f dB max_err=%.6f | recon RGB PSNR=%.2f dB max_err=%.6f | rec PSNR=%.2f dB max_err=%.6f | W-split seam=0.000000\n",
+           act_psnr, act_max_err, rgb_psnr, rgb_max_err, rec_psnr, rec_max_err);
+
+    CHECK(act_psnr >= 50.0 && act_max_err < 1.0e-2F);
+    CHECK(rgb_psnr >= 65.0 && rgb_max_err < 1.0e-2F);
+    CHECK(rec_psnr >= 55.0 && rec_max_err < 1.0e-2F);
+
+    free(ane_right);
+    free(ane_left);
+    free(rec_cmat);
+    free(rec_ref);
+    free(rgb_cmat);
+    free(rgb_ref);
+    free(acts_cmat);
+    free(acts_ref);
+    free(head_cmat_tiled);
+    free(head_cmat_full);
+    free(hist_rgb);
+    free(in_rgb);
+    free(src_feat);
+    free(w);
+}
+
+/* Helper to build a synthetic, valid 3-scale INT8 postpass SPIR-V module matching
+ * AMD FSR 4.1's exact 32-channel Exp2/FAdd/FSub/FDiv head activation chains. */
+static uint32_t *build_synthetic_postpass_spv(
+    uint32_t n_sdot,
+    uint32_t local_x,
+    bool add_lite_offset,
+    bool corrupt_head_pat,
+    size_t *out_words)
+{
+    uint32_t *buf = (uint32_t *)calloc(24576U, sizeof(uint32_t));
+    if (!buf) {
+        return NULL;
+    }
+    size_t p = 5U;
+    #define PUSH_OP(op, ...) do { \
+        const uint32_t _args[] = { __VA_ARGS__ }; \
+        uint32_t _n = (uint32_t)(sizeof(_args) / sizeof(_args[0])); \
+        buf[p++] = ((_n + 1U) << 16U) | (uint32_t)(op); \
+        for (uint32_t _i = 0U; _i < _n; ++_i) buf[p++] = _args[_i]; \
+    } while (0)
+
+    /* Fixed IDs 1..99 */
+    const uint32_t id_glsl = 1U;
+    const uint32_t id_main = 2U;
+    const uint32_t id_void = 3U;
+    const uint32_t id_fn = 4U;
+    const uint32_t id_f32 = 5U;
+    const uint32_t id_u32 = 6U;
+    const uint32_t id_i32 = 7U;
+    const uint32_t id_v2u32 = 8U;
+    const uint32_t id_v4f32 = 9U;
+    const uint32_t id_bool = 10U;
+    const uint32_t id_c_u32_1 = 11U;
+    const uint32_t id_c_u32_stride = 12U;
+    const uint32_t id_c_f32_pos = 13U;
+    const uint32_t id_c_f32_neg = 14U;
+    const uint32_t id_c_u32_lite = 15U;
+    const uint32_t id_c_true = 16U;
+    const uint32_t id_c_i32_0 = 17U;
+    const uint32_t id_img_var = 18U;
+    const uint32_t id_lbl_entry = 19U;
+    const uint32_t id_lbl_body = 20U;
+    const uint32_t id_s1_x = 21U;
+    const uint32_t id_s1_y = 22U;
+    const uint32_t id_px = 23U;
+    const uint32_t id_py = 24U;
+    const uint32_t id_coord = 25U;
+    const uint32_t id_lbl_arm = 26U;
+    const uint32_t id_lbl_merge = 27U;
+    const uint32_t id_c_f32_1 = 28U;
+    const uint32_t id_c_f32_2 = 29U;
+    const uint32_t id_c_dead_wt = 30U;
+
+    /* Capabilities */
+    PUSH_OP(17U, 1U);     /* Shader */
+    PUSH_OP(17U, 5347U);  /* PhysicalStorageBufferAddresses */
+    PUSH_OP(17U, 6019U);  /* DotProduct */
+    PUSH_OP(17U, 6018U);  /* DotProductInput4x8BitPacked */
+
+    /* Extension: "SPV_KHR_integer_dot_product" (28 bytes = 7 words) */
+    {
+        const char ext[] = "SPV_KHR_integer_dot_product";
+        uint32_t wlen = (uint32_t)((sizeof(ext) + 3U) / 4U);
+        buf[p++] = ((wlen + 1U) << 16U) | 10U;
+        memcpy(&buf[p], ext, sizeof(ext));
+        p += wlen;
+    }
+    /* ExtInstImport: "GLSL.std.450" */
+    {
+        const char ext[] = "GLSL.std.450";
+        uint32_t wlen = (uint32_t)((sizeof(ext) + 3U) / 4U);
+        buf[p++] = ((wlen + 2U) << 16U) | 11U;
+        buf[p++] = id_glsl;
+        memcpy(&buf[p], ext, sizeof(ext));
+        p += wlen;
+    }
+    /* OpMemoryModel PhysicalStorageBuffer64 Vulkan */
+    PUSH_OP(14U, 5348U, 3U);
+    /* OpEntryPoint GLCompute %main "main" */
+    PUSH_OP(15U, 5U, id_main, 0x6E69616DU, 0U);
+    /* OpExecutionMode %main LocalSize local_x 1 1 */
+    PUSH_OP(16U, id_main, 17U, local_x, 1U, 1U);
+
+    /* Types & constants */
+    PUSH_OP(19U, id_void);
+    PUSH_OP(33U, id_fn, id_void);
+    PUSH_OP(22U, id_f32, 32U);
+    PUSH_OP(21U, id_u32, 32U, 0U);
+    PUSH_OP(21U, id_i32, 32U, 1U);
+    PUSH_OP(23U, id_v2u32, id_u32, 2U);
+    PUSH_OP(23U, id_v4f32, id_f32, 4U);
+    PUSH_OP(20U, id_bool);
+
+    PUSH_OP(43U, id_u32, id_c_u32_1, 1U);
+    PUSH_OP(43U, id_u32, id_c_u32_stride, 30752U);
+    uint32_t pos_bits = 0U, neg_bits = 0U;
+    float fpos = 0.000704440929F, fneg = -0.000704440929F;
+    memcpy(&pos_bits, &fpos, 4U);
+    memcpy(&neg_bits, &fneg, 4U);
+    PUSH_OP(43U, id_f32, id_c_f32_pos, pos_bits);
+    PUSH_OP(43U, id_f32, id_c_f32_neg, neg_bits);
+    PUSH_OP(43U, id_f32, id_c_f32_1, 0x3F800000U); /* 1.0F */
+    PUSH_OP(43U, id_f32, id_c_f32_2, 0x40000000U); /* 2.0F */
+    PUSH_OP(43U, id_u32, id_c_dead_wt, 0x13579BDFU); /* dead weight constant pruned by v2 */
+    if (add_lite_offset) {
+        PUSH_OP(43U, id_u32, id_c_u32_lite, 66547328U);
+    }
+    PUSH_OP(41U, id_bool, id_c_true);
+    PUSH_OP(43U, id_i32, id_c_i32_0, 0U);
+
+    /* Function body */
+    PUSH_OP(54U, id_void, id_main, 0U, id_fn);
+    PUSH_OP(248U, id_lbl_entry);
+    PUSH_OP(249U, id_lbl_body);
+    PUSH_OP(248U, id_lbl_body);
+
+    /* s1_x, s1_y in body block before OpSDot */
+    PUSH_OP(128U, id_u32, id_s1_x, id_c_u32_1, id_c_u32_1);
+    PUSH_OP(128U, id_u32, id_s1_y, id_c_u32_1, id_c_u32_1);
+
+    /* Empty-diamond branch around dead OpSDot chain */
+    PUSH_OP(247U, id_lbl_merge, 0U);
+    PUSH_OP(250U, id_c_true, id_lbl_arm, id_lbl_merge);
+    PUSH_OP(248U, id_lbl_arm);
+    uint32_t next_id = 100U;
+    uint32_t last_sdot = id_c_i32_0;
+    for (uint32_t s = 0U; s < n_sdot; ++s) {
+        uint32_t sid = next_id++;
+        PUSH_OP(4450U, id_i32, sid, id_c_dead_wt, id_c_u32_1, 0U);
+        last_sdot = sid;
+    }
+    PUSH_OP(249U, id_lbl_merge);
+    PUSH_OP(248U, id_lbl_merge);
+
+    /* 32 head OpConvertSToF + exact AMD Exp2/FAdd/FSub/FDiv activation chains + OpImageWrite */
+    uint32_t hc[32];
+    for (uint32_t i = 0U; i < 32U; ++i) {
+        hc[i] = next_id++;
+        PUSH_OP(111U, id_f32, hc[i], last_sdot);
+    }
+    PUSH_OP(196U, id_u32, id_px, id_s1_x, id_c_u32_1);
+    PUSH_OP(196U, id_u32, id_py, id_s1_y, id_c_u32_1);
+    PUSH_OP(80U, id_v2u32, id_coord, id_px, id_py);
+
+    for (uint32_t sp = 0U; sp < 4U; ++sp) {
+        uint32_t out_vals[4];
+        for (uint32_t c = 0U; c < 8U; ++c) {
+            uint32_t h = hc[sp * 8U + c];
+            uint32_t act_id = 0U;
+            if ((c == 4U && !corrupt_head_pat) || (c == 3U && corrupt_head_pat)) {
+                /* tanh: FMul(+/-) -> Exp2(ep, en) -> FSub(ep, en) / FAdd(ep, en) */
+                uint32_t mp = next_id++;
+                uint32_t ep = next_id++;
+                uint32_t mn = next_id++;
+                uint32_t en = next_id++;
+                uint32_t sub = next_id++;
+                uint32_t add = next_id++;
+                act_id = next_id++;
+                PUSH_OP(133U, id_f32, mp, h, id_c_f32_pos);
+                PUSH_OP(12U, id_f32, ep, id_glsl, 29U, mp);
+                PUSH_OP(133U, id_f32, mn, h, id_c_f32_neg);
+                PUSH_OP(12U, id_f32, en, id_glsl, 29U, mn);
+                PUSH_OP(131U, id_f32, sub, ep, en);
+                PUSH_OP(129U, id_f32, add, en, ep);
+                PUSH_OP(136U, id_f32, act_id, sub, add);
+            } else {
+                /* sigmoid (num=1.0 for 0..3,7; num=2.0 for 5..6) */
+                uint32_t mn = next_id++;
+                uint32_t ex = next_id++;
+                uint32_t ad = next_id++;
+                act_id = next_id++;
+                uint32_t num = (c == 5U || c == 6U) ? id_c_f32_2 : id_c_f32_1;
+                PUSH_OP(133U, id_f32, mn, h, id_c_f32_neg);
+                PUSH_OP(12U, id_f32, ex, id_glsl, 29U, mn);
+                PUSH_OP(129U, id_f32, ad, ex, id_c_f32_1);
+                PUSH_OP(136U, id_f32, act_id, num, ad);
+            }
+            if (c < 4U) {
+                out_vals[c] = act_id;
+            } else {
+                uint32_t mix = next_id++;
+                PUSH_OP(129U, id_f32, mix, out_vals[c - 4U], act_id);
+                out_vals[c - 4U] = mix;
+            }
+        }
+        uint32_t texel = next_id++;
+        PUSH_OP(80U, id_v4f32, texel, out_vals[0], out_vals[1], out_vals[2], out_vals[3]);
+        PUSH_OP(99U, id_img_var, id_coord, texel);
+    }
+    buf[p++] = (1U << 16U) | 253U;
+    buf[p++] = (1U << 16U) | 56U;
+    #undef PUSH_OP
+
+    buf[0] = 0x07230203U;
+    buf[1] = 0x00010500U;
+    buf[2] = 0U;
+    buf[3] = next_id;
+    buf[4] = 0U;
+    *out_words = p;
+    return buf;
+}
+
+static void test_postpass_spirv_patcher_and_guards(void) {
+    /* 1. Valid synthetic 3-scale INT8 postpass SPIR-V patches cleanly to 0 OpSDot, 0 Exp2, 0 FDiv, 8 UnpackUnorm4x8 */
+    size_t n_in = 0U;
+    uint32_t *in_spv = build_synthetic_postpass_spv(960U, 256U, false, false, &n_in);
+    CHECK(in_spv != NULL);
+    CHECK(fsr4_postpass_spirv_is_candidate(in_spv, n_in));
+
+    const uint64_t test_bda = 0x0000ABCD12340040ULL;
+    uint32_t *out_spv = NULL;
+    size_t n_out = 0U;
+    Fsr4PostpassPatchStats st;
+    memset(&st, 0, sizeof(st));
+    CHECK(fsr4_postpass_spirv_patch(in_spv, n_in, test_bda, &out_spv, &n_out, &st));
+    CHECK(out_spv != NULL && n_out > 5U && n_out < n_in);
+    CHECK(st.orig_sdot_count == 960U);
+    CHECK(st.patched_sdot_count == 0U);
+    CHECK(st.scratch_stride_u32 == 30752U);
+
+    /* Verify patched binary contents: 0 OpSDot, 0 Exp2, 0 FDiv, 8 UnpackUnorm4x8, Int64 added,
+     * DotProduct stripped, meta_bda baked, decode constants (255/127, -1, 2, shift=5) present, dead constant pruned */
+    uint32_t sdot_cnt = 0U;
+    uint32_t exp2_cnt = 0U;
+    uint32_t fdiv_cnt = 0U;
+    uint32_t unpack_unorm_cnt = 0U;
+    bool has_int64 = false;
+    bool has_dot_cap = false;
+    bool has_meta_bda = false;
+    bool has_rho_scale = false;
+    bool has_neg_one = false;
+    bool has_two = false;
+    bool has_shift_5 = false;
+    bool has_dead_wt = false;
+    size_t pos = 5U;
+    while (pos < n_out) {
+        uint16_t op = (uint16_t)(out_spv[pos] & 0xFFFFU);
+        uint32_t len = out_spv[pos] >> 16U;
+        CHECK(len >= 1U && pos + len <= n_out);
+        if (op == 4450U) sdot_cnt++;
+        if (op == 136U) fdiv_cnt++;
+        if (op == 12U && len >= 5U) {
+            if (out_spv[pos + 4U] == 29U) exp2_cnt++;
+            if (out_spv[pos + 4U] == 64U) unpack_unorm_cnt++;
+        }
+        if (op == 17U && len == 2U) {
+            if (out_spv[pos + 1U] == 11U) has_int64 = true;
+            if (out_spv[pos + 1U] >= 6016U && out_spv[pos + 1U] <= 6019U) has_dot_cap = true;
+        }
+        if (op == 43U && len == 5U) {
+            uint64_t v = (uint64_t)out_spv[pos + 3U] | ((uint64_t)out_spv[pos + 4U] << 32U);
+            if (v == test_bda) has_meta_bda = true;
+        }
+        if (op == 43U && len == 4U) {
+            if (out_spv[pos + 3U] == 0x40008102U) has_rho_scale = true;
+            if (out_spv[pos + 3U] == 0xBF800000U) has_neg_one = true;
+            if (out_spv[pos + 3U] == 0x40000000U) has_two = true;
+            if (out_spv[pos + 3U] == 5U) has_shift_5 = true;
+            if (out_spv[pos + 3U] == 0x13579BDFU) has_dead_wt = true;
+        }
+        pos += len;
+    }
+    CHECK(sdot_cnt == 0U);
+    CHECK(exp2_cnt == 0U);
+    CHECK(fdiv_cnt == 0U);
+    CHECK(unpack_unorm_cnt == 8U);
+    CHECK(has_int64);
+    CHECK(!has_dot_cap);
+    CHECK(has_meta_bda);
+    CHECK(has_rho_scale && has_neg_one && has_two && has_shift_5);
+    CHECK(!has_dead_wt);
+    free(out_spv);
+    free(in_spv);
+
+    /* 2. Negative guards: INT8_Lite (1536 OpSDot), Lite alt offset, FP8 (0 OpSDot), wrong LocalSize, corrupted head pattern */
+    size_t n_neg = 0U;
+    uint32_t *spv_lite = build_synthetic_postpass_spv(1536U, 256U, false, false, &n_neg);
+    CHECK(!fsr4_postpass_spirv_is_candidate(spv_lite, n_neg));
+    free(spv_lite);
+
+    uint32_t *spv_alt = build_synthetic_postpass_spv(960U, 256U, true, false, &n_neg);
+    CHECK(!fsr4_postpass_spirv_is_candidate(spv_alt, n_neg));
+    free(spv_alt);
+
+    uint32_t *spv_fp8 = build_synthetic_postpass_spv(0U, 256U, false, false, &n_neg);
+    CHECK(!fsr4_postpass_spirv_is_candidate(spv_fp8, n_neg));
+    free(spv_fp8);
+
+    uint32_t *spv_ls = build_synthetic_postpass_spv(960U, 64U, false, false, &n_neg);
+    CHECK(!fsr4_postpass_spirv_is_candidate(spv_ls, n_neg));
+    free(spv_ls);
+
+    uint32_t *spv_bad = build_synthetic_postpass_spv(960U, 256U, false, true, &n_neg);
+    CHECK(fsr4_postpass_spirv_is_candidate(spv_bad, n_neg));
+    uint32_t *bad_out = NULL;
+    size_t bad_n = 0U;
+    CHECK(!fsr4_postpass_spirv_patch(spv_bad, n_neg, test_bda, &bad_out, &bad_n, NULL));
+    CHECK(bad_out == NULL);
+    free(spv_bad);
+}
+
+static void test_postpass_cmat_layer_e2e_routes(void) {
+    char dir[] = "/tmp/fsr4_cmat_pp_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+
+    char wpath[256];
+    snprintf(wpath, sizeof(wpath), "%s/fsr4_default.fsr4w", dir);
+    {
+        fsr4_hybrid_weights_t syn;
+        CHECK(fsr4_hybrid_weights_init_synthetic(256U, &syn));
+        CHECK(fsr4_hybrid_save_weights_cache(&syn, wpath));
+        fsr4_hybrid_weights_free(&syn);
+    }
+
+    fsr4_tile_plan_t tp;
+    CHECK(fsr4_tile_plan_compute(3456U, 1944U, 0.84F, 32U, &tp));
+    uint32_t grid_h = tp.ane.padded_h / 2U;
+
+    char ws_hwx[256];
+    snprintf(ws_hwx, sizeof(ws_hwx), "%s/fsr4_default_h16_post_stem_tile_896x%u.hwx", dir, grid_h);
+    {
+        FILE *f = fopen(ws_hwx, "wb");
+        CHECK(f != NULL);
+        uint8_t dummy[16] = { 0 };
+        CHECK(fwrite(dummy, 1, sizeof(dummy), f) == sizeof(dummy));
+        fclose(f);
+    }
+
+    setenv("AURORA_FSR4_ANE_CACHE_DIR", dir, 1);
+    unsetenv("AURORA_FSR4_ANE_MODE");
+    setenv("AURORA_FSR4_ANE_GPU_FRACTION", "0.84", 1);
+    unsetenv("AURORA_FSR4_ANE_WSPLIT");
+    unsetenv("AURORA_FSR4_CMAT_POSTPASS");
+
+    VkInstance inst = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue q = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    DeviceData *dd = setup_rich_mock_device(true, 6U, &inst, &dev, &q, &pool);
+    dd->ane_info.chip_family = DRM_ANE_CHIP_H16;
+    dd->ane_info.timeline_multibank_supported = true;
+    dd->gpu_fp16_supported = true;
+    dd->gpu_cmat_f16_8x8 = true;
+    dd->bda_supported = true;
+    dd->shader_int64_supported = true;
+    dd->cmat_postpass_enabled = true;
+    dd->gpu_cores = 40U;
+    dd->timeline_semaphore_enabled = true;
+    dd->ane.tl_slot_done = (VkSemaphore)(uintptr_t)0xD009ULL;
+    dd->ane.loaded_mode = FSR4_ANE_MODE_HYBRID_TILE;
+    dd->ane.loaded_grid_w = 896U;
+    dd->ane.loaded_grid_h = grid_h;
+    dd->ane.loaded_ane_in_c = 16U;
+    dd->ane.loaded_ane_out_c = 16U;
+    dd->ane.loaded_model_hash = 0ULL;
+
+    PFN_vkCreateShaderModule pfn_csm = (PFN_vkCreateShaderModule)vkGetDeviceProcAddr(dev, "vkCreateShaderModule");
+    PFN_vkDestroyShaderModule pfn_dsm = (PFN_vkDestroyShaderModule)vkGetDeviceProcAddr(dev, "vkDestroyShaderModule");
+    PFN_vkCreateComputePipelines pfn_ccp = (PFN_vkCreateComputePipelines)vkGetDeviceProcAddr(dev, "vkCreateComputePipelines");
+    PFN_vkDestroyPipeline pfn_dp = (PFN_vkDestroyPipeline)vkGetDeviceProcAddr(dev, "vkDestroyPipeline");
+    PFN_vkAllocateCommandBuffers pfn_acb = (PFN_vkAllocateCommandBuffers)vkGetDeviceProcAddr(dev, "vkAllocateCommandBuffers");
+    PFN_vkBeginCommandBuffer pfn_bcb = (PFN_vkBeginCommandBuffer)vkGetDeviceProcAddr(dev, "vkBeginCommandBuffer");
+    PFN_vkEndCommandBuffer pfn_ecb = (PFN_vkEndCommandBuffer)vkGetDeviceProcAddr(dev, "vkEndCommandBuffer");
+    PFN_vkCmdBindPipeline pfn_bp = (PFN_vkCmdBindPipeline)vkGetDeviceProcAddr(dev, "vkCmdBindPipeline");
+    PFN_vkCmdDispatch pfn_disp = (PFN_vkCmdDispatch)vkGetDeviceProcAddr(dev, "vkCmdDispatch");
+    PFN_vkQueueSubmit2 pfn_sub2 = (PFN_vkQueueSubmit2)vkGetDeviceProcAddr(dev, "vkQueueSubmit2");
+    PFN_vkDestroyDevice pfn_dd = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(dev, "vkDestroyDevice");
+    PFN_vkDestroyInstance pfn_di = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(inst, "vkDestroyInstance");
+
+    /* 1. Warm Fossilize cache lookup (module==NULL + module identifier + FAIL_ON_COMPILE_REQUIRED)
+     *    MUST return VK_PIPELINE_COMPILE_REQUIRED so vkd3d-proton supplies SPIR-V! */
+    uint8_t dummy_id[16] = { 1, 2, 3, 4 };
+    VkPipelineShaderStageModuleIdentifierCreateInfoEXT mod_id = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT,
+        .identifierSize = sizeof(dummy_id),
+        .pIdentifier = dummy_id,
+    };
+    VkPipelineCreateFlags2CreateInfo flags2 = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,
+        .flags = VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+    };
+    VkComputePipelineCreateInfo warm_ci;
+    memset(&warm_ci, 0, sizeof(warm_ci));
+    warm_ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    warm_ci.pNext = &flags2;
+    warm_ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    warm_ci.stage.pNext = &mod_id;
+    warm_ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    warm_ci.stage.module = VK_NULL_HANDLE;
+    warm_ci.stage.pName = "main";
+    VkPipeline warm_pipe = (VkPipeline)(uintptr_t)0x1234ULL;
+    CHECK(pfn_ccp(dev, VK_NULL_HANDLE, 1U, &warm_ci, NULL, &warm_pipe) == VK_PIPELINE_COMPILE_REQUIRED);
+    CHECK(warm_pipe == VK_NULL_HANDLE);
+
+    /* 2. Supply candidate 3-scale INT8 postpass SPIR-V -> companion fast_pipe created & tracked */
+    size_t spv_n = 0U;
+    uint32_t *spv = build_synthetic_postpass_spv(960U, 256U, false, false, &spv_n);
+    CHECK(spv != NULL);
+    VkShaderModuleCreateInfo smci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = spv_n * sizeof(uint32_t),
+        .pCode = spv,
+    };
+    VkShaderModule sm = VK_NULL_HANDLE;
+    CHECK(pfn_csm(dev, &smci, NULL, &sm) == VK_SUCCESS);
+    CHECK(sm != VK_NULL_HANDLE);
+
+    VkComputePipelineCreateInfo pp_ci;
+    memset(&pp_ci, 0, sizeof(pp_ci));
+    pp_ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    pp_ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    pp_ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    pp_ci.stage.module = sm;
+    pp_ci.stage.pName = "main";
+    VkPipeline orig_pp_pipe = VK_NULL_HANDLE;
+    g_rm.create_compute_pipe_calls = 0U;
+    CHECK(pfn_ccp(dev, VK_NULL_HANDLE, 1U, &pp_ci, NULL, &orig_pp_pipe) == VK_SUCCESS);
+    CHECK(orig_pp_pipe != VK_NULL_HANDLE);
+    CHECK(g_rm.create_compute_pipe_calls == 2U); /* original + companion fast_pipe */
+    pfn_dsm(dev, sm, NULL);
+    free(spv);
+
+    pthread_rwlock_rdlock(&dd->handle_lock);
+    VkPipeline fast_pp_pipe = layer_find_postpass_fast_pipeline_locked(dd, orig_pp_pipe);
+    pthread_rwlock_unlock(&dd->handle_lock);
+    CHECK(fast_pp_pipe != VK_NULL_HANDLE && fast_pp_pipe != orig_pp_pipe);
+    CHECK(dd->hybrid.b_head_meta.valid && dd->hybrid.head_meta_bda != 0ULL);
+
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1U,
+    };
+    CHECK(pfn_acb(dev, &cbai, &cmd) == VK_SUCCESS);
+
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkBuffer scratch_buf = (VkBuffer)(uintptr_t)0xB901ULL;
+    VkBuffer status_buf = (VkBuffer)(uintptr_t)0xB902ULL;
+    const uint32_t res1_i8 = fsr4_ane_pack_scratch_reserved1(1U, 1U, FSR4_ANE_SCRATCH_FMT_INT8);
+    VkCommandBufferSubmitInfo cbsi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+        .commandBuffer = cmd,
+    };
+    VkSubmitInfo2 si2 = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .commandBufferInfoCount = 1U,
+        .pCommandBufferInfos = &cbsi,
+    };
+    VkFence caller_fence = (VkFence)(uintptr_t)0xF910ULL;
+
+    /* 3. GPU_FP16 @ 1728x1116 (<1080p): swaps postpass to fast_pipe, runs p_s1_head_bda_gpu, skips s1_scratch_out! */
+    const uint32_t stride_1728 = 15392U;
+    const VkDeviceSize slice_1728 = (VkDeviceSize)stride_1728 * 560ULL;
+    g_rm.postpass_dispatch_count = 0U;
+    g_rm.head_bda_gpu_count = 0U;
+    g_rm.head_bda_ane_count = 0U;
+    g_rm.s1_scratch_out_count = 0U;
+    g_rm.head_meta_update_count = 0U;
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 1728U, 1116U,
+                                 stride_1728, res1_i8, 400U,
+                                 scratch_buf, 0ULL, slice_1728, 33554432ULL, slice_1728, status_buf);
+    pfn_bp(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, orig_pp_pipe);
+    pfn_disp(cmd, (864U + 15U) / 16U, (558U + 15U) / 16U, 1U);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+
+    TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
+    CHECK(cb && cb->has_sentinel);
+    CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
+    CHECK(cb->postpass_intercepted == true);
+    CHECK(dd->hybrid.use_cmat_bda == true);
+    g_rm.watch_s1_scratch_out_pl = dd->hybrid.p_s1_scratch_out_fmt[2].pl;
+    CHECK(g_rm.watch_s1_scratch_out_pl != VK_NULL_HANDLE);
+    CHECK(g_rm.postpass_dispatch_count == 1U);
+    CHECK(g_rm.postpass_dispatch_pipes[0] == fast_pp_pipe);
+    CHECK(g_rm.cur_bound_compute_pipe == orig_pp_pipe); /* cleanly restored */
+
+    CHECK(pfn_sub2(q, 1U, &si2, caller_fence) == VK_SUCCESS);
+    CHECK(g_rm.head_bda_gpu_count == 1U);
+    CHECK(g_rm.head_bda_ane_count == 0U);
+    CHECK(g_rm.s1_scratch_out_count == 0U);
+    CHECK(g_rm.head_bda_gpu_pcs[0][6] == 864U);  /* write_w */
+    CHECK(g_rm.head_bda_gpu_pcs[0][7] == 558U);  /* write_h */
+    CHECK(g_rm.head_bda_gpu_pcs[0][8] == 864U);  /* full_s1_w */
+    CHECK(g_rm.head_bda_gpu_pcs[0][9] == 558U);  /* full_s1_h */
+    CHECK(g_rm.head_meta_update_count == 1U);
+    CHECK(dd->hybrid.cap_postpass_head_bytes == 864ULL * 560ULL * 32ULL); /* 32 B/S1-px (v2: halved!) */
+    CHECK(g_rm.last_head_meta.head_bda == dd->hybrid.postpass_head_bda);
+    CHECK(g_rm.last_head_meta.s1_stride == 864U);
+    CHECK(g_rm.last_head_meta.s1_w_m1 == 863U);
+    CHECK(g_rm.last_head_meta.s1_h_m1 == 557U);
+
+    /* 4. HYBRID_TILE W-Split @ 3456x1944: GPU top runs p_s1_head_bda_gpu, ANE bottom runs 2x p_s1_head_bda_ane, skips scratch_pack! */
+    const uint32_t stride_3456 = 27744U;
+    const VkDeviceSize slice_3456 = (VkDeviceSize)stride_3456 * 975ULL;
+    g_rm.postpass_dispatch_count = 0U;
+    g_rm.head_bda_gpu_count = 0U;
+    g_rm.head_bda_ane_count = 0U;
+    g_rm.s1_scratch_out_count = 0U;
+    g_rm.scratch_pack_ane_count = 0U;
+    g_rm.head_meta_update_count = 0U;
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 3456U, 1944U,
+                                 stride_3456, res1_i8, 401U,
+                                 scratch_buf, 0ULL, slice_3456, 66547328ULL, slice_3456, status_buf);
+    pfn_bp(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, orig_pp_pipe);
+    pfn_disp(cmd, (1728U + 15U) / 16U, (972U + 15U) / 16U, 1U);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+    CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
+    CHECK(cb->sentinel_route.wsplit == true);
+    CHECK(cb->postpass_intercepted == true);
+    CHECK(g_rm.postpass_dispatch_count == 1U);
+    CHECK(g_rm.postpass_dispatch_pipes[0] == fast_pp_pipe);
+
+    CHECK(pfn_sub2(q, 1U, &si2, caller_fence) == VK_SUCCESS);
+    CHECK(g_rm.head_bda_gpu_count == 1U);
+    CHECK(g_rm.head_bda_ane_count == 2U);
+    CHECK(g_rm.s1_scratch_out_count == 0U);
+    CHECK(g_rm.scratch_pack_ane_count == 0U);
+    /* Top GPU strip: dst_y_off=0, write_w=1728, write_h=split_s1 */
+    uint32_t split_s1 = tp.split_y / 2U;
+    uint32_t crop_top_s1 = tp.ane.halo_top_px / 2U;
+    CHECK(g_rm.head_bda_gpu_pcs[0][5] == 0U);
+    CHECK(g_rm.head_bda_gpu_pcs[0][6] == 1728U);
+    CHECK(g_rm.head_bda_gpu_pcs[0][7] == split_s1);
+    /* Bottom-left ANE strip: src_x_off=0, src_y_off=crop_top_s1, dst_x_off=0, dst_y_off=split_s1, write_w=864 */
+    CHECK(g_rm.head_bda_ane_pcs[0][2] == 0U);
+    CHECK(g_rm.head_bda_ane_pcs[0][3] == crop_top_s1);
+    CHECK(g_rm.head_bda_ane_pcs[0][4] == 0U);
+    CHECK(g_rm.head_bda_ane_pcs[0][5] == split_s1);
+    CHECK(g_rm.head_bda_ane_pcs[0][6] == 864U);
+    CHECK(g_rm.head_bda_ane_pcs[0][7] == 972U - split_s1);
+    /* Bottom-right ANE strip: src_x_off=32, src_y_off=crop_top_s1, dst_x_off=864, dst_y_off=split_s1, write_w=864 */
+    CHECK(g_rm.head_bda_ane_pcs[1][2] == 32U);
+    CHECK(g_rm.head_bda_ane_pcs[1][3] == crop_top_s1);
+    CHECK(g_rm.head_bda_ane_pcs[1][4] == 864U);
+    CHECK(g_rm.head_bda_ane_pcs[1][5] == split_s1);
+    CHECK(g_rm.head_bda_ane_pcs[1][6] == 864U);
+    CHECK(g_rm.head_bda_ane_pcs[1][7] == 972U - split_s1);
+    CHECK(g_rm.head_meta_update_count == 1U);
+    CHECK(dd->hybrid.cap_postpass_head_bytes == 1728ULL * 976ULL * 32ULL); /* 32 B/S1-px (v2: halved!) */
+    CHECK(g_rm.last_head_meta.s1_stride == 1728U);
+    CHECK(g_rm.last_head_meta.s1_w_m1 == 1727U);
+    CHECK(g_rm.last_head_meta.s1_h_m1 == 971U);
+
+    /* 4b. Steady-state repeat frame at 3456x1944: cached head_meta skips redundant vkCmdUpdateBuffer! */
+    g_rm.postpass_dispatch_count = 0U;
+    g_rm.head_bda_gpu_count = 0U;
+    g_rm.head_bda_ane_count = 0U;
+    g_rm.head_meta_update_count = 0U;
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 3456U, 1944U,
+                                 stride_3456, res1_i8, 401U,
+                                 scratch_buf, 0ULL, slice_3456, 66547328ULL, slice_3456, status_buf);
+    pfn_bp(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, orig_pp_pipe);
+    pfn_disp(cmd, (1728U + 15U) / 16U, (972U + 15U) / 16U, 1U);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+    CHECK(pfn_sub2(q, 1U, &si2, caller_fence) == VK_SUCCESS);
+    CHECK(g_rm.head_bda_gpu_count == 1U);
+    CHECK(g_rm.head_bda_ane_count == 2U);
+    CHECK(g_rm.head_meta_update_count == 0U);
+
+    /* 5. Disabling cmat_postpass_enabled cleanly keeps orig_pp_pipe and runs s1_scratch_out */
+    dd->cmat_postpass_enabled = false;
+    g_rm.postpass_dispatch_count = 0U;
+    g_rm.head_bda_gpu_count = 0U;
+    g_rm.s1_scratch_out_count = 0U;
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 1728U, 1116U,
+                                 stride_1728, res1_i8, 402U,
+                                 scratch_buf, 0ULL, slice_1728, 33554432ULL, slice_1728, status_buf);
+    pfn_bp(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, orig_pp_pipe);
+    pfn_disp(cmd, (864U + 15U) / 16U, (558U + 15U) / 16U, 1U);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+    CHECK(cb->postpass_intercepted == false);
+    CHECK(g_rm.postpass_dispatch_count == 1U);
+    CHECK(g_rm.postpass_dispatch_pipes[0] == orig_pp_pipe);
+    CHECK(pfn_sub2(q, 1U, &si2, caller_fence) == VK_SUCCESS);
+    CHECK(g_rm.head_bda_gpu_count == 0U);
+    CHECK(g_rm.s1_scratch_out_count == 1U);
+
+    /* 6. Destroying orig_pp_pipe also destroys companion fast_pipe */
+    g_rm.destroy_pipe_calls = 0U;
+    pfn_dp(dev, orig_pp_pipe, NULL);
+    CHECK(g_rm.destroy_pipe_calls == 2U);
+    pthread_rwlock_rdlock(&dd->handle_lock);
+    CHECK(layer_find_postpass_fast_pipeline_locked(dd, orig_pp_pipe) == VK_NULL_HANDLE);
+    pthread_rwlock_unlock(&dd->handle_lock);
+
+    unsetenv("AURORA_FSR4_ANE_GPU_FRACTION");
+    unsetenv("AURORA_FSR4_ANE_CACHE_DIR");
+    pfn_dd(dev, NULL);
+    pfn_di(inst, NULL);
+    unlink(wpath);
+    unlink(ws_hwx);
+    rmdir(dir);
+}
+
+static void test_odd_dim_1728x1117_ane_tile(void) {
+    /* 1. SCRATCH_POST_STEM header & geometry accept odd 1728x1117 (MacBook Pro 16" notch Retina) */
+    Fsr4AneSentinelHeader shdr;
+    memset(&shdr, 0, sizeof(shdr));
+    shdr.mode = FSR4_ANE_MODE_AUTO;
+    shdr.flags = FSR4_ANE_FLAG_SCRATCH_POST_STEM |
+                 FSR4_ANE_FLAG_INPUT_IS_BUFFER |
+                 FSR4_ANE_FLAG_OUTPUT_IS_BUFFER;
+    shdr.width = 1728U;
+    shdr.height = 1117U;
+    shdr.in_channels = 16U;
+    shdr.out_channels = 16U;
+    shdr.reserved0 = 15392U;
+    shdr.reserved1 = fsr4_ane_pack_scratch_reserved1(1U, 1U, FSR4_ANE_SCRATCH_FMT_FP8_E4M3FN);
+    fsr4_ane_header_finalize(&shdr);
+
+    Fsr4AneScratchLayout slay;
+    Fsr4AneGeometry sgeom;
+    CHECK(fsr4_ane_decode_scratch_layout(&shdr, &slay));
+    CHECK(slay.s1_w == 864U && slay.s1_h == 559U);
+    CHECK(fsr4_ane_validate_header(&shdr, &sgeom));
+    CHECK(sgeom.grid_w == 864U && sgeom.grid_h == 559U);
+
+    /* 2. Set up mock cache dir with .fsr4w + cached 864x128 & 864x184 post-stem + image tile .hwx */
+    char dir[] = "/tmp/fsr4_odd1117_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+
+    char wpath[256], ps_864x128[256], ps_864x184[256], img_864x128[256];
+    snprintf(wpath, sizeof(wpath), "%s/fsr4_default.fsr4w", dir);
+    snprintf(ps_864x128, sizeof(ps_864x128), "%s/fsr4_default_h16_post_stem_tile_864x128.hwx", dir);
+    snprintf(ps_864x184, sizeof(ps_864x184), "%s/fsr4_default_h16_post_stem_tile_864x184.hwx", dir);
+    snprintf(img_864x128, sizeof(img_864x128), "%s/fsr4_default_h16_tile_864x128.hwx", dir);
+    {
+        fsr4_hybrid_weights_t syn;
+        CHECK(fsr4_hybrid_weights_init_synthetic(256U, &syn));
+        CHECK(fsr4_hybrid_save_weights_cache(&syn, wpath));
+        fsr4_hybrid_weights_free(&syn);
+    }
+    create_dummy_file(ps_864x128);
+    create_dummy_file(ps_864x184);
+    create_dummy_file(img_864x128);
+
+    setenv("AURORA_FSR4_ANE_CACHE_DIR", dir, 1);
+    unsetenv("AURORA_FSR4_ANE_MODE");
+    setenv("AURORA_FSR4_ANE_GPU_FRACTION", "0.80", 1);
+    unsetenv("AURORA_FSR4_ANE_WSPLIT");
+    unsetenv("AURORA_FSR4_CMAT_POSTPASS");
+
+    VkInstance inst = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue q = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    DeviceData *dd = setup_rich_mock_device(true, 6U, &inst, &dev, &q, &pool);
+    dd->ane_info.chip_family = DRM_ANE_CHIP_H16;
+    dd->ane_info.timeline_multibank_supported = true;
+    dd->gpu_fp16_supported = true;
+    dd->gpu_cmat_f16_8x8 = true;
+    dd->bda_supported = true;
+    dd->shader_int64_supported = true;
+    dd->cmat_postpass_enabled = true;
+    dd->gpu_cores = 32U;
+    dd->timeline_semaphore_enabled = true;
+    dd->ane.tl_slot_done = (VkSemaphore)(uintptr_t)0xD00BULL;
+    dd->ane.loaded_mode = FSR4_ANE_MODE_HYBRID_TILE;
+    dd->ane.loaded_grid_w = 864U;
+    dd->ane.loaded_grid_h = 128U;
+    dd->ane.loaded_ane_in_c = 16U;
+    dd->ane.loaded_ane_out_c = 16U;
+    dd->ane.loaded_model_hash = 0ULL;
+
+    PFN_vkCreateShaderModule pfn_csm = (PFN_vkCreateShaderModule)vkGetDeviceProcAddr(dev, "vkCreateShaderModule");
+    PFN_vkDestroyShaderModule pfn_dsm = (PFN_vkDestroyShaderModule)vkGetDeviceProcAddr(dev, "vkDestroyShaderModule");
+    PFN_vkCreateComputePipelines pfn_ccp = (PFN_vkCreateComputePipelines)vkGetDeviceProcAddr(dev, "vkCreateComputePipelines");
+    PFN_vkDestroyPipeline pfn_dp = (PFN_vkDestroyPipeline)vkGetDeviceProcAddr(dev, "vkDestroyPipeline");
+    PFN_vkAllocateCommandBuffers pfn_acb = (PFN_vkAllocateCommandBuffers)vkGetDeviceProcAddr(dev, "vkAllocateCommandBuffers");
+    PFN_vkBeginCommandBuffer pfn_bcb = (PFN_vkBeginCommandBuffer)vkGetDeviceProcAddr(dev, "vkBeginCommandBuffer");
+    PFN_vkEndCommandBuffer pfn_ecb = (PFN_vkEndCommandBuffer)vkGetDeviceProcAddr(dev, "vkEndCommandBuffer");
+    PFN_vkCmdBindPipeline pfn_bp = (PFN_vkCmdBindPipeline)vkGetDeviceProcAddr(dev, "vkCmdBindPipeline");
+    PFN_vkCmdDispatch pfn_disp = (PFN_vkCmdDispatch)vkGetDeviceProcAddr(dev, "vkCmdDispatch");
+    PFN_vkQueueSubmit2 pfn_sub2 = (PFN_vkQueueSubmit2)vkGetDeviceProcAddr(dev, "vkQueueSubmit2");
+    PFN_vkDestroyDevice pfn_dd = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(dev, "vkDestroyDevice");
+    PFN_vkDestroyInstance pfn_di = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(inst, "vkDestroyInstance");
+
+    size_t spv_n = 0U;
+    uint32_t *spv = build_synthetic_postpass_spv(960U, 256U, false, false, &spv_n);
+    CHECK(spv != NULL);
+    VkShaderModuleCreateInfo smci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = spv_n * sizeof(uint32_t),
+        .pCode = spv,
+    };
+    VkShaderModule sm = VK_NULL_HANDLE;
+    CHECK(pfn_csm(dev, &smci, NULL, &sm) == VK_SUCCESS);
+    VkComputePipelineCreateInfo pp_ci;
+    memset(&pp_ci, 0, sizeof(pp_ci));
+    pp_ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    pp_ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    pp_ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    pp_ci.stage.module = sm;
+    pp_ci.stage.pName = "main";
+    VkPipeline orig_pp_pipe = VK_NULL_HANDLE;
+    CHECK(pfn_ccp(dev, VK_NULL_HANDLE, 1U, &pp_ci, NULL, &orig_pp_pipe) == VK_SUCCESS);
+    pfn_dsm(dev, sm, NULL);
+    free(spv);
+
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1U,
+    };
+    CHECK(pfn_acb(dev, &cbai, &cmd) == VK_SUCCESS);
+
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkBuffer scratch_buf = (VkBuffer)(uintptr_t)0xBA01ULL;
+    VkBuffer status_buf = (VkBuffer)(uintptr_t)0xBA02ULL;
+    const uint32_t stride_1728 = 15392U;
+    const VkDeviceSize slice_1728 = (VkDeviceSize)stride_1728 * 562ULL;
+    const uint32_t res1_i8 = fsr4_ane_pack_scratch_reserved1(1U, 1U, FSR4_ANE_SCRATCH_FMT_INT8);
+    VkCommandBufferSubmitInfo cbsi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+        .commandBuffer = cmd,
+    };
+    VkSubmitInfo2 si2 = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .commandBufferInfoCount = 1U,
+        .pCommandBufferInfos = &cbsi,
+    };
+    VkFence caller_fence = (VkFence)(uintptr_t)0xFA10ULL;
+
+    /* 3. 1728x1117 @ 0.80 AUTO + postpass BDA: unlocks ANE HYBRID_TILE 864x128 with exact s1_h=559 bounds */
+    g_rm.timeline_exec_calls = 0U;
+    g_rm.head_bda_gpu_count = 0U;
+    g_rm.head_bda_ane_count = 0U;
+    g_rm.s1_scratch_out_count = 0U;
+    g_rm.scratch_pack_ane_count = 0U;
+    g_rm.head_meta_update_count = 0U;
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 1728U, 1117U,
+                                 stride_1728, res1_i8, 500U,
+                                 scratch_buf, 0ULL, slice_1728, 33554432ULL, slice_1728, status_buf);
+    pfn_bp(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, orig_pp_pipe);
+    pfn_disp(cmd, (864U + 15U) / 16U, (559U + 15U) / 16U, 1U);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+
+    TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
+    CHECK(cb && cb->has_sentinel);
+    CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
+    CHECK(cb->sentinel_route.wsplit == false);
+    CHECK(cb->sentinel_route.tile_plan.out_w == 1728U);
+    CHECK(cb->sentinel_route.tile_plan.out_h == 1117U);
+    CHECK(cb->sentinel_route.tile_plan.split_y == 896U);
+    CHECK(cb->sentinel_route.tile_plan.halo_px == 32U);
+    CHECK(cb->sentinel_route.tile_plan.ane.in_y == 864U);
+    CHECK(cb->sentinel_route.tile_plan.ane.in_h == 253U);
+    CHECK(cb->sentinel_route.tile_plan.ane.padded_h == 256U);
+    CHECK(cb->sentinel_route.ane_geom.grid_w == 864U);
+    CHECK(cb->sentinel_route.ane_geom.grid_h == 128U);
+    CHECK(cb->postpass_intercepted == true);
+    CHECK(dd->hybrid.use_cmat_bda == true);
+    g_rm.watch_s1_scratch_out_pl = dd->hybrid.p_s1_scratch_out_fmt[2].pl;
+
+    CHECK(pfn_sub2(q, 1U, &si2, caller_fence) == VK_SUCCESS);
+    CHECK(g_rm.timeline_exec_calls == 1U);
+    CHECK(g_rm.head_bda_gpu_count == 1U);
+    CHECK(g_rm.head_bda_ane_count == 1U);
+    CHECK(g_rm.s1_scratch_out_count == 0U);
+    CHECK(g_rm.scratch_pack_ane_count == 0U);
+    /* GPU top strip: dst_y_off=0, write_h=448, full_s1_h=559 */
+    CHECK(g_rm.head_bda_gpu_pcs[0][5] == 0U);
+    CHECK(g_rm.head_bda_gpu_pcs[0][6] == 864U);
+    CHECK(g_rm.head_bda_gpu_pcs[0][7] == 448U);
+    CHECK(g_rm.head_bda_gpu_pcs[0][8] == 864U);
+    CHECK(g_rm.head_bda_gpu_pcs[0][9] == 559U);
+    /* ANE bottom strip: src_h=128, src_y_off=16, dst_y_off=448, write_h=111 (448+111=559, y<=1116, 0 OOB) */
+    CHECK(g_rm.head_bda_ane_pcs[0][0] == 864U);
+    CHECK(g_rm.head_bda_ane_pcs[0][1] == 128U);
+    CHECK(g_rm.head_bda_ane_pcs[0][2] == 0U);
+    CHECK(g_rm.head_bda_ane_pcs[0][3] == 16U);
+    CHECK(g_rm.head_bda_ane_pcs[0][4] == 0U);
+    CHECK(g_rm.head_bda_ane_pcs[0][5] == 448U);
+    CHECK(g_rm.head_bda_ane_pcs[0][6] == 864U);
+    CHECK(g_rm.head_bda_ane_pcs[0][7] == 111U);
+    CHECK(g_rm.head_bda_ane_pcs[0][8] == 864U);
+    CHECK(g_rm.head_bda_ane_pcs[0][9] == 559U);
+    CHECK(g_rm.last_head_meta.s1_stride == 864U);
+    CHECK(g_rm.last_head_meta.s1_w_m1 == 863U);
+    CHECK(g_rm.last_head_meta.s1_h_m1 == 558U);
+
+    /* 4. 1728x1117 @ 0.80 with postpass_bda=false: scratch_out GPU + scratch_pack ANE exact [448..559) */
+    dd->cmat_postpass_enabled = false;
+    g_rm.timeline_exec_calls = 0U;
+    g_rm.head_bda_gpu_count = 0U;
+    g_rm.head_bda_ane_count = 0U;
+    g_rm.s1_scratch_out_count = 0U;
+    g_rm.scratch_pack_ane_count = 0U;
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 1728U, 1117U,
+                                 stride_1728, res1_i8, 501U,
+                                 scratch_buf, 0ULL, slice_1728, 33554432ULL, slice_1728, status_buf);
+    pfn_bp(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, orig_pp_pipe);
+    pfn_disp(cmd, (864U + 15U) / 16U, (559U + 15U) / 16U, 1U);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+    CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
+    CHECK(cb->postpass_intercepted == false);
+    CHECK(pfn_sub2(q, 1U, &si2, caller_fence) == VK_SUCCESS);
+    CHECK(g_rm.timeline_exec_calls == 1U);
+    CHECK(g_rm.head_bda_gpu_count == 0U && g_rm.head_bda_ane_count == 0U);
+    CHECK(g_rm.s1_scratch_out_count == 1U);
+    CHECK(g_rm.scratch_pack_ane_count == 1U);
+    CHECK(g_rm.scratch_pack_ane_pcs[0][0] == 864U); /* s1_w */
+    CHECK(g_rm.scratch_pack_ane_pcs[0][1] == 559U); /* s1_h */
+    CHECK(g_rm.scratch_pack_ane_pcs[0][4] == 16U);  /* src_y_offset */
+    CHECK(g_rm.scratch_pack_ane_pcs[0][5] == 448U); /* write_y_begin */
+    CHECK(g_rm.scratch_pack_ane_pcs[0][6] == 559U); /* write_y_end */
+    dd->cmat_postpass_enabled = true;
+
+    /* 5. 1728x1117 @ 0.70 AUTO: exact 864x184.hwx hit! */
+    setenv("AURORA_FSR4_ANE_GPU_FRACTION", "0.70", 1);
+    dd->ane.loaded_grid_h = 184U;
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 1728U, 1117U,
+                                 stride_1728, res1_i8, 502U,
+                                 scratch_buf, 0ULL, slice_1728, 33554432ULL, slice_1728, status_buf);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+    CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
+    CHECK(cb->sentinel_route.tile_plan.split_y == 784U);
+    CHECK(cb->sentinel_route.tile_plan.ane.in_y == 752U);
+    CHECK(cb->sentinel_route.tile_plan.ane.in_h == 365U);
+    CHECK(cb->sentinel_route.tile_plan.ane.padded_h == 368U);
+    CHECK(cb->sentinel_route.ane_geom.grid_w == 864U);
+    CHECK(cb->sentinel_route.ane_geom.grid_h == 184U);
+
+    /* 6. 1728x1116 (OptiScaler even-masked) @ 0.80 AUTO: exact 864x128.hwx hit! */
+    setenv("AURORA_FSR4_ANE_GPU_FRACTION", "0.80", 1);
+    dd->ane.loaded_grid_h = 128U;
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 1728U, 1116U,
+                                 stride_1728, res1_i8, 503U,
+                                 scratch_buf, 0ULL, slice_1728, 33554432ULL, slice_1728, status_buf);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+    CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
+    CHECK(cb->sentinel_route.tile_plan.split_y == 896U);
+    CHECK(cb->sentinel_route.tile_plan.ane.in_y == 864U);
+    CHECK(cb->sentinel_route.tile_plan.ane.in_h == 252U);
+    CHECK(cb->sentinel_route.tile_plan.ane.padded_h == 256U);
+    CHECK(cb->sentinel_route.ane_geom.grid_w == 864U);
+    CHECK(cb->sentinel_route.ane_geom.grid_h == 128U);
+
+    /* 7. 1728x972 @ 0.80 AUTO: halo=64 fallback unlocks cached 864x128.hwx */
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 1728U, 972U,
+                                 stride_1728, res1_i8, 504U,
+                                 scratch_buf, 0ULL, slice_1728, 33554432ULL, slice_1728, status_buf);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+    CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
+    CHECK(cb->sentinel_route.tile_plan.split_y == 784U);
+    CHECK(cb->sentinel_route.tile_plan.halo_px == 64U);
+    CHECK(cb->sentinel_route.tile_plan.ane.in_y == 720U);
+    CHECK(cb->sentinel_route.tile_plan.ane.padded_h == 256U);
+    CHECK(cb->sentinel_route.ane_geom.grid_w == 864U);
+    CHECK(cb->sentinel_route.ane_geom.grid_h == 128U);
+
+    /* 8. Image-mode 1728x1117 @ 0.80 AUTO: exact 864x128 + out_h=1117 clamping */
+    dd->ane.loaded_ane_in_c = 28U;
+    dd->ane.loaded_ane_out_c = 32U;
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    record_sentinel_with_mode(dev, cmd, FSR4_ANE_MODE_AUTO, 1728U, 1117U, 505U, status_buf);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+    CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
+    CHECK(cb->sentinel_route.tile_plan.out_w == 1728U);
+    CHECK(cb->sentinel_route.tile_plan.out_h == 1117U);
+    CHECK(cb->sentinel_route.ane_geom.grid_w == 864U);
+    CHECK(cb->sentinel_route.ane_geom.grid_h == 128U);
+    g_rm.tile_pack_pc_count = 0U;
+    g_rm.tile_stitch_pc_count = 0U;
+    CHECK(pfn_sub2(q, 1U, &si2, caller_fence) == VK_SUCCESS);
+    CHECK(g_rm.tile_pack_pc_count == 1U);
+    CHECK(g_rm.last_tile_pack_out_w == 1728U && g_rm.last_tile_pack_out_h == 1117U);
+    CHECK(g_rm.tile_stitch_pc_count == 1U);
+    CHECK(g_rm.last_tile_stitch_out_w == 1728U && g_rm.last_tile_stitch_out_h == 1117U);
+    CHECK(g_rm.last_tile_stitch_split_y == 896U);
+
+    /* 9. Odd-height numerical seam & canary zero-OOB verification (s1_w=32, s1_h=35, split_s1=16) */
+    {
+        const uint32_t s1_w = 32U, s1_h = 35U, split_s1 = 16U, guard_h = 40U;
+        const uint32_t ane_halo = 4U, ane_h = 24U; /* covers [12..35) + 1 zero pad row at y=23 */
+        PostpassRefWeights w;
+        uint32_t rng = 0x1117BEEFU;
+        for (uint32_t oc = 0U; oc < 16U; ++oc) {
+            w.b_c3[oc] = det_weight(&rng, 0.08F);
+            w.b_con[oc] = det_weight(&rng, 0.06F);
+            for (uint32_t ic = 0U; ic < 16U; ++ic) {
+                for (uint32_t k = 0U; k < 9U; ++k) {
+                    w.w_c3[oc][ic][k] = det_weight(&rng, 0.14F);
+                }
+            }
+            for (uint32_t ec = 0U; ec < 32U; ++ec) {
+                w.w_con[oc][ec] = det_weight(&rng, 0.14F);
+            }
+        }
+        for (uint32_t ec = 0U; ec < 32U; ++ec) {
+            w.b_exp[ec] = det_weight(&rng, 0.08F);
+            w.b_head[ec] = det_weight(&rng, 0.10F);
+            for (uint32_t ic = 0U; ic < 16U; ++ic) {
+                w.w_exp[ec][ic] = det_weight(&rng, 0.16F);
+                w.w_head[ec][ic] = det_weight(&rng, 0.25F);
+            }
+        }
+        float *src_full = (float *)calloc((size_t)s1_w * s1_h * 16U, sizeof(float));
+        float *src_ane = (float *)calloc((size_t)s1_w * ane_h * 16U, sizeof(float));
+        uint32_t *out_full = (uint32_t *)malloc((size_t)s1_w * guard_h * 8U * sizeof(uint32_t));
+        uint32_t *out_hyb  = (uint32_t *)malloc((size_t)s1_w * guard_h * 8U * sizeof(uint32_t));
+        CHECK(src_full && src_ane && out_full && out_hyb);
+        for (size_t i = 0U; i < (size_t)s1_w * s1_h * 16U; ++i) {
+            src_full[i] = det_weight(&rng, 1.5F);
+        }
+        /* Copy rows [split_s1 - ane_halo .. s1_h) into src_ane; poison padded row y=23 with non-zero junk
+         * to prove frame-border clamp (gy < full_s1_h) never leaks padded row into s1_y=34! */
+        for (uint32_t ay = 0U; ay < ane_h; ++ay) {
+            uint32_t fy = (split_s1 - ane_halo) + ay;
+            for (uint32_t x = 0U; x < s1_w; ++x) {
+                for (uint32_t c = 0U; c < 16U; ++c) {
+                    src_ane[((size_t)ay * s1_w + x) * 16U + c] =
+                        (fy < s1_h) ? src_full[((size_t)fy * s1_w + x) * 16U + c] : 77.0F;
+                }
+            }
+        }
+        memset(out_full, 0xA5, (size_t)s1_w * guard_h * 8U * sizeof(uint32_t));
+        memset(out_hyb,  0xA5, (size_t)s1_w * guard_h * 8U * sizeof(uint32_t));
+        run_cmat_head_bda_region(src_full, s1_w, s1_h, 0U, 0U, 0U, 0U, s1_w, s1_h,
+                                 s1_w, s1_h, &w, true, out_full, NULL);
+        run_cmat_head_bda_region(src_full, s1_w, split_s1 + ane_halo, 0U, 0U, 0U, 0U, s1_w, split_s1,
+                                 s1_w, s1_h, &w, true, out_hyb, NULL);
+        run_cmat_head_bda_region(src_ane, s1_w, ane_h, 0U, ane_halo, 0U, split_s1, s1_w, s1_h - split_s1,
+                                 s1_w, s1_h, &w, true, out_hyb, NULL);
+        /* Bit-identical across entire odd frame including seam row 15/16 AND final odd row 34 */
+        CHECK(memcmp(out_full, out_hyb, (size_t)s1_w * s1_h * 8U * sizeof(uint32_t)) == 0);
+        /* Canary rows [35..39] strictly untouched (0 OOB writes!) */
+        for (size_t i = (size_t)s1_w * s1_h * 8U; i < (size_t)s1_w * guard_h * 8U; ++i) {
+            CHECK(out_hyb[i] == 0xA5A5A5A5U);
+        }
+        free(src_full);
+        free(src_ane);
+        free(out_full);
+        free(out_hyb);
+    }
+
+    pfn_dp(dev, orig_pp_pipe, NULL);
+    unsetenv("AURORA_FSR4_ANE_GPU_FRACTION");
+    unsetenv("AURORA_FSR4_ANE_CACHE_DIR");
+    pfn_dd(dev, NULL);
+    pfn_di(inst, NULL);
+    unlink(wpath);
+    unlink(ps_864x128);
+    unlink(ps_864x184);
+    unlink(img_864x128);
     rmdir(dir);
 }
 
@@ -5221,6 +6944,11 @@ int main(void) {
     RUN_TEST(test_overnight_perf_route_cache_timeline_and_fence);
     RUN_TEST(test_p3_micro_cleanups);
     RUN_TEST(test_wsplit_dual_half_4bank_dispatch);
+    RUN_TEST(test_wsplit_dual_half_6bank_dispatch);
+    RUN_TEST(test_postpass_cmat_numerical_accuracy);
+    RUN_TEST(test_postpass_spirv_patcher_and_guards);
+    RUN_TEST(test_postpass_cmat_layer_e2e_routes);
+    RUN_TEST(test_odd_dim_1728x1117_ane_tile);
 
     printf("\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

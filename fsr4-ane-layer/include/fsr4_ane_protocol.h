@@ -293,8 +293,7 @@ static inline bool fsr4_ane_decode_scratch_layout(
         return false;
     }
     if (hdr->width == 0U || hdr->height == 0U ||
-        hdr->width > FSR4_ANE_MAX_DIM || hdr->height > FSR4_ANE_MAX_DIM ||
-        (hdr->width & 1U) != 0U || (hdr->height & 1U) != 0U) {
+        hdr->width > FSR4_ANE_MAX_DIM || hdr->height > FSR4_ANE_MAX_DIM) {
         return false;
     }
     uint32_t preset_byte = (hdr->reserved1 >> 24) & 0xFFU;
@@ -324,8 +323,8 @@ static inline bool fsr4_ane_decode_scratch_layout(
         return false;
     }
 
-    uint32_t s1_w = hdr->width / 2U;
-    uint32_t s1_h = hdr->height / 2U;
+    uint32_t s1_w = (hdr->width + 1U) / 2U;
+    uint32_t s1_h = (hdr->height + 1U) / 2U;
     uint32_t px_bytes = (elem_fmt == FSR4_ANE_SCRATCH_FMT_FP16) ? 32U : 16U;
     uint32_t min_row_stride = (s1_w + 2U * pad_x) * px_bytes;
     uint32_t row_stride = (hdr->reserved0 != 0U) ? hdr->reserved0 : min_row_stride;
@@ -376,18 +375,19 @@ static inline bool fsr4_ane_derive_geometry(
     }
 
     bool is_scratch_post_stem = (hdr->flags & FSR4_ANE_FLAG_SCRATCH_POST_STEM) != 0U;
+    bool has_explicit_tile = false;
     uint32_t active_w = hdr->width;
     uint32_t active_h = hdr->height;
 
     if (hdr->mode == FSR4_ANE_MODE_HYBRID_TILE) {
-        bool has_explicit_tile = (hdr->tile_x != 0U || hdr->tile_y != 0U ||
-                                  hdr->tile_w != 0U || hdr->tile_h != 0U);
+        has_explicit_tile = (hdr->tile_x != 0U || hdr->tile_y != 0U ||
+                             hdr->tile_w != 0U || hdr->tile_h != 0U);
         if (has_explicit_tile) {
             if (hdr->tile_w == 0U || hdr->tile_h == 0U) {
                 return false;
             }
             if ((hdr->tile_x & 1U) != 0U || (hdr->tile_y & 1U) != 0U ||
-                (hdr->tile_w & 1U) != 0U || (hdr->tile_h & 1U) != 0U) {
+                (!is_scratch_post_stem && ((hdr->tile_w & 1U) != 0U || (hdr->tile_h & 1U) != 0U))) {
                 return false;
             }
             if ((uint32_t)hdr->tile_x + (uint32_t)hdr->tile_w > hdr->width ||
@@ -418,9 +418,6 @@ static inline bool fsr4_ane_derive_geometry(
         if (hdr->in_channels != 16U || hdr->out_channels != 16U) {
             return false;
         }
-        if ((active_w & 1U) != 0U || (active_h & 1U) != 0U) {
-            return false;
-        }
         if (hdr->mode == FSR4_ANE_MODE_HYBRID_SCALE1 &&
             ((active_w & 3U) != 0U || (active_h & 3U) != 0U)) {
             return false;
@@ -429,8 +426,8 @@ static inline bool fsr4_ane_derive_geometry(
             return false;
         }
         s2d_factor = 1U;
-        grid_w = active_w / 2U;
-        grid_h = active_h / 2U;
+        grid_w = (active_w + 1U) / 2U;
+        grid_h = (active_h + 1U) / 2U;
         ane_in_c = hdr->in_channels;
         ane_out_c = hdr->out_channels;
     } else {
@@ -442,8 +439,14 @@ static inline bool fsr4_ane_derive_geometry(
 
         s2d_factor = is_planar_hybrid ? 1U : 2U;
         if (s2d_factor == 2U) {
-            /* 2x2 S2D / D2S requires even spatial dimensions and <= 8 RGBA16F texture channels */
-            if ((active_w & 1U) != 0U || (active_h & 1U) != 0U) {
+            /* 2x2 S2D / D2S requires even width and <= 8 RGBA16F texture channels.
+             * Unpadded odd heights (e.g. 1728x1117) are supported in AUTO / HYBRID_TILE
+             * (without an explicit tile) via padded planning with exact real-height clamping;
+             * PURE_ANE, HYBRID_SCALE1, and explicit tiles still require even height. */
+            bool allow_odd_h = !has_explicit_tile &&
+                               (hdr->mode == FSR4_ANE_MODE_AUTO ||
+                                hdr->mode == FSR4_ANE_MODE_HYBRID_TILE);
+            if ((active_w & 1U) != 0U || (!allow_odd_h && (active_h & 1U) != 0U)) {
                 return false;
             }
             if (hdr->mode == FSR4_ANE_MODE_HYBRID_SCALE1 &&
@@ -465,7 +468,7 @@ static inline bool fsr4_ane_derive_geometry(
         }
 
         grid_w = active_w / s2d_factor;
-        grid_h = active_h / s2d_factor;
+        grid_h = (active_h + (s2d_factor - 1U)) / s2d_factor;
         ane_in_c = (uint32_t)hdr->in_channels * (s2d_factor * s2d_factor);
         ane_out_c = (uint32_t)hdr->out_channels * (s2d_factor * s2d_factor);
     }

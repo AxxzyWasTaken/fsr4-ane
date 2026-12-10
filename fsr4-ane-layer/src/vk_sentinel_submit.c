@@ -1092,6 +1092,34 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
     if (groupCountX != 1U || groupCountY != 1U || groupCountZ != 1U) {
         if (cb->split_active) {
             cb->split_post_has_cmds = true;
+            if (cb->has_sentinel && !cb->postpass_intercepted &&
+                (cb->sentinel_hdr.flags & FSR4_ANE_FLAG_SCRATCH_POST_STEM) != 0U &&
+                dev->cmat_postpass_enabled &&
+                cb->bound_pipelines[1] != VK_NULL_HANDLE &&
+                groupCountZ == 1U && dev->vt.CmdBindPipeline) {
+                uint32_t s1_w = (cb->sentinel_hdr.width + 1U) / 2U;
+                uint32_t s1_h = (cb->sentinel_hdr.height + 1U) / 2U;
+                uint32_t exp_gx = (s1_w + 15U) / 16U;
+                uint32_t exp_gy = (s1_h + 15U) / 16U;
+                uint32_t exp_gy_even = ((cb->sentinel_hdr.height / 2U) + 15U) / 16U;
+                if (s1_w > 0U && s1_h > 0U &&
+                    groupCountX == exp_gx &&
+                    (groupCountY == exp_gy || groupCountY == exp_gy_even)) {
+                    VkPipeline orig_pipe = cb->bound_pipelines[1];
+                    pthread_rwlock_rdlock(&dev->handle_lock);
+                    VkPipeline fast_pipe = layer_find_postpass_fast_pipeline_locked(dev, orig_pipe);
+                    pthread_rwlock_unlock(&dev->handle_lock);
+                    if (fast_pipe != VK_NULL_HANDLE &&
+                        vk_hybrid_ensure_postpass_head_ready(dev, &cb->sentinel_hdr, s1_w, s1_h)) {
+                        dev->vt.CmdBindPipeline(dst, VK_PIPELINE_BIND_POINT_COMPUTE, fast_pipe);
+                        dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
+                        dev->vt.CmdBindPipeline(dst, VK_PIPELINE_BIND_POINT_COMPUTE, orig_pipe);
+                        cb->postpass_intercepted = true;
+                        cb->has_prior_cmds = true;
+                        return;
+                    }
+                }
+            }
         } else if (cb->has_sentinel) {
             cb->after_sentinel = true;
         }
@@ -1239,6 +1267,7 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
      * then transparently split subsequent recording onto cmd_post!
      */
     cb->has_sentinel = true;
+    cb->postpass_intercepted = false;
     cb->after_sentinel = false;
     cb->sentinel_program_gen = route_plan.ane_program_gen;
     cb->sentinel_route = route_plan;
@@ -1500,6 +1529,7 @@ static bool prepare_gpu_fp16_submit(
     VkCommandBuffer cmd_gpu = VK_NULL_HANDLE;
     if (!vk_hybrid_record_gpu_unet_cmd(
             dev, hslot, qf, 0U, sentinel_cb->sentinel_hdr.height, 0U, true, false,
+            sentinel_cb->postpass_intercepted,
             &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_res, &cmd_gpu)) {
         return false;
     }
@@ -1634,6 +1664,7 @@ static bool prepare_sentinel_submit(
     pthread_mutex_unlock(&dev->ane_lock);
 
     /* 4. Record hybrid / scratch-post-stem GPU command buffers OUTSIDE ane_lock (strict lock hierarchy) */
+    bool postpass_bda = sentinel_cb->postpass_intercepted;
     if (rec_ok && route == VK_HYBRID_ROUTE_PURE_ANE && is_scratch_post_stem) {
         rec_ok = vk_hybrid_record_scratch_pure_pack_cmd(
             dev, slot_idx, &bank_copy, bank_copy.in_foreign, qf,
@@ -1641,7 +1672,7 @@ static bool prepare_sentinel_submit(
             &sentinel_cb->sentinel_res, &cmd_s1);
         if (rec_ok) {
             rec_ok = vk_hybrid_record_scratch_pure_unpack_cmd(
-                dev, slot_idx, &bank_copy, qf,
+                dev, slot_idx, &bank_copy, qf, postpass_bda,
                 &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_route.ane_geom,
                 &sentinel_cb->sentinel_res, &cmd_s3);
         }
@@ -1656,12 +1687,12 @@ static bool prepare_sentinel_submit(
         if (rec_ok) {
             rec_ok = vk_hybrid_record_gpu_unet_cmd(
                 dev, slot_idx, qf, tp->gpu.in_y, tp->gpu.padded_h, tp->split_y, false,
-                is_scratch_post_stem,
+                is_scratch_post_stem, postpass_bda,
                 &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_res, &cmd_gpu);
         }
         if (rec_ok) {
             rec_ok = vk_hybrid_record_tile_unpack_wsplit_cmd(
-                dev, slot_idx, &bank_copy, &bank_right_copy, qf,
+                dev, slot_idx, &bank_copy, &bank_right_copy, qf, postpass_bda,
                 &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_route,
                 &sentinel_cb->sentinel_res, &cmd_s3);
         }
@@ -1674,12 +1705,12 @@ static bool prepare_sentinel_submit(
         if (rec_ok) {
             rec_ok = vk_hybrid_record_gpu_unet_cmd(
                 dev, slot_idx, qf, tp->gpu.in_y, tp->gpu.padded_h, tp->split_y, false,
-                is_scratch_post_stem,
+                is_scratch_post_stem, postpass_bda,
                 &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_res, &cmd_gpu);
         }
         if (rec_ok) {
             rec_ok = vk_hybrid_record_tile_unpack_cmd(
-                dev, slot_idx, &bank_copy, qf,
+                dev, slot_idx, &bank_copy, qf, postpass_bda,
                 &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_route.ane_geom,
                 tp, &sentinel_cb->sentinel_res, &cmd_s3);
         }
@@ -1690,7 +1721,7 @@ static bool prepare_sentinel_submit(
             &sentinel_cb->sentinel_res, &cmd_s1);
         if (rec_ok) {
             rec_ok = vk_hybrid_record_scale1_dec_cmd(
-                dev, slot_idx, bank_idx, &bank_copy, qf,
+                dev, slot_idx, bank_idx, &bank_copy, qf, postpass_bda,
                 &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_route.ane_geom,
                 &sentinel_cb->sentinel_res, &cmd_s3);
         }

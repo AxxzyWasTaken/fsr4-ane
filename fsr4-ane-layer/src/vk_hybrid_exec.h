@@ -56,6 +56,7 @@ typedef struct VkHybridBuffer {
     VkBuffer       buffer;
     VkDeviceMemory memory;
     VkDeviceSize   size;
+    uint64_t       bda;
     bool           valid;
 } VkHybridBuffer;
 
@@ -71,6 +72,13 @@ typedef struct VkHybridScratchDsCache {
     VkDeviceSize off[3];
     VkDeviceSize range[3];
 } VkHybridScratchDsCache;
+
+typedef struct VkHybridHeadBdaDsCache {
+    bool         valid;
+    VkBuffer     buf[4];
+    VkDeviceSize off[4];
+    VkDeviceSize range[4];
+} VkHybridHeadBdaDsCache;
 
 typedef struct VkHybridRouteCache {
     bool              valid;
@@ -120,6 +128,9 @@ typedef struct VkHybridFrameSlot {
     VkDescriptorSet ds_scratch_pack_ane_r;
     VkDescriptorSet ds_s1_scratch_in;
     VkDescriptorSet ds_s1_scratch_out;
+    VkDescriptorSet ds_s1_head_bda_gpu;
+    VkDescriptorSet ds_s1_head_bda_ane;
+    VkDescriptorSet ds_s1_head_bda_ane_r;
 
     VkHybridScratchDsCache ds_scratch_unpack_gpu_cache;
     VkHybridScratchDsCache ds_scratch_unpack_ane_cache;
@@ -129,6 +140,9 @@ typedef struct VkHybridFrameSlot {
     VkHybridScratchDsCache ds_scratch_pack_ane_r_cache;
     VkHybridScratchDsCache ds_s1_scratch_in_cache;
     VkHybridScratchDsCache ds_s1_scratch_out_cache;
+    VkHybridHeadBdaDsCache ds_s1_head_bda_gpu_cache;
+    VkHybridHeadBdaDsCache ds_s1_head_bda_ane_cache;
+    VkHybridHeadBdaDsCache ds_s1_head_bda_ane_r_cache;
 
     VkCommandBuffer cmd_gpu_unet;
     VkCommandBuffer cmd_tile_pack;
@@ -147,6 +161,7 @@ typedef struct VkHybridExecState {
 
     bool            pipelines_ready;
     bool            use_cmat;
+    bool            use_cmat_bda;
     VkDescriptorPool desc_pool;
 
     VkHybridPipe    p_stem_sampled;
@@ -168,8 +183,10 @@ typedef struct VkHybridExecState {
     VkHybridPipe    p_stitch;
     VkHybridPipe    p_scratch_unpack;
     VkHybridPipe    p_scratch_pack;
-    VkHybridPipe    p_s1_scratch_in;
-    VkHybridPipe    p_s1_scratch_out;
+    VkHybridPipe    p_s1_scratch_in_fmt[3];
+    VkHybridPipe    p_s1_scratch_out_fmt[3];
+    VkHybridPipe    p_s1_head_bda_gpu;
+    VkHybridPipe    p_s1_head_bda_ane;
 
     /* Cached GPU-packed weights per device & dll/model hash (+ optional preset) */
     bool                    weights_loaded;
@@ -201,6 +218,18 @@ typedef struct VkHybridExecState {
     VkHybridBuffer  b_s3_a;
     VkHybridBuffer  b_s3_b;
     VkHybridBuffer  b_dummy;
+
+    /* Native FP16 cmat-8x8 postpass BDA output (32 B/S1-px) + 64-byte indirect metadata block */
+    VkHybridBuffer  b_head_meta;
+    uint64_t        head_meta_bda;
+    VkHybridBuffer  b_postpass_head;
+    uint64_t        postpass_head_bda;
+    uint64_t        cap_postpass_head_bytes;
+    bool            head_meta_cached;
+    uint64_t        head_meta_cached_bda;
+    uint32_t        head_meta_cached_stride;
+    uint32_t        head_meta_cached_w_m1;
+    uint32_t        head_meta_cached_h_m1;
 
     /* Static descriptor sets referencing internal scratch + weight slices */
     VkDescriptorSet ds_e1_b0;
@@ -267,6 +296,16 @@ bool vk_hybrid_can_run_gpu_only(
 /* Capability flags bitmask for StatusBuf[1] */
 uint32_t vk_hybrid_capability_bits(const struct DeviceData *dev);
 
+/* Lazily allocate 64B indirect metadata BDA block for patched postpass shaders (0 on failure) */
+uint64_t vk_hybrid_ensure_postpass_meta(struct DeviceData *dev);
+
+/* Ensure cmat-8x8 postpass head pipelines, weights, metadata, and BDA head buffer are ready */
+bool vk_hybrid_ensure_postpass_head_ready(
+    struct DeviceData *dev,
+    const Fsr4AneSentinelHeader *hdr,
+    uint32_t s1_w,
+    uint32_t s1_h);
+
 /*
  * Select execution route (HYBRID_TILE / HYBRID_SCALE1 / PURE_ANE / GPU_FP16),
  * ensure weights, GPU scratch buffers, and ANE program (if applicable) are ready.
@@ -292,6 +331,7 @@ bool vk_hybrid_record_gpu_unet_cmd(
     uint32_t out_y_limit,
     bool write_status,
     bool skip_pre_barrier,
+    bool postpass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const struct Fsr4AneBoundResources *res,
     VkCommandBuffer *out_cmd);
@@ -315,6 +355,7 @@ bool vk_hybrid_record_tile_unpack_cmd(
     uint32_t slot_idx,
     const struct VkAneBankState *bank,
     uint32_t qf,
+    bool postpass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const Fsr4AneGeometry *ane_geom,
     const fsr4_tile_plan_t *plan,
@@ -342,6 +383,7 @@ bool vk_hybrid_record_tile_unpack_wsplit_cmd(
     const struct VkAneBankState *bank_left,
     const struct VkAneBankState *bank_right,
     uint32_t qf,
+    bool postpass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const VkHybridRoutePlan *route,
     const struct Fsr4AneBoundResources *res,
@@ -367,6 +409,7 @@ bool vk_hybrid_record_scale1_dec_cmd(
     uint32_t bank_idx,
     const struct VkAneBankState *bank,
     uint32_t qf,
+    bool postpass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const Fsr4AneGeometry *ane_geom,
     const struct Fsr4AneBoundResources *res,
@@ -390,6 +433,7 @@ bool vk_hybrid_record_scratch_pure_unpack_cmd(
     uint32_t slot_idx,
     const struct VkAneBankState *bank,
     uint32_t qf,
+    bool postpass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const Fsr4AneGeometry *ane_geom,
     const struct Fsr4AneBoundResources *res,

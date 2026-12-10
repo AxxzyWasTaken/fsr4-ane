@@ -202,7 +202,10 @@ static void test_tile_planner_and_stitching(void)
         { 32u,   32u   },
         { 64u,   64u   },
         { 1280u, 720u  },
+        { 1728u, 1117u }, /* MacBook Pro 16" notch Retina (odd height!) */
+        { 1729u, 1117u }, /* odd width + odd height */
         { 1920u, 1080u }, /* non-16-multiple height */
+        { 1921u, 1081u }, /* odd width + odd height */
         { 2560u, 1440u },
         { 3440u, 1440u },
         { 3840u, 2160u },
@@ -258,11 +261,37 @@ static void test_tile_planner_and_stitching(void)
     CHECK(p4k.ane.in_y == 1488u && p4k.ane.in_h == 672u && p4k.ane.padded_h == 672u);
     CHECK(p4k.ane.halo_top_px == 32u);
 
+    /* Spot-check 1728x1117 (MacBook Pro 16" notch Retina, odd height!) */
+    fsr4_tile_plan_t p_mbp80;
+    CHECK(fsr4_tile_plan_compute(1728u, 1117u, 0.80f, 32u, &p_mbp80));
+    CHECK(p_mbp80.split_y == 896u);
+    CHECK(p_mbp80.gpu_active && p_mbp80.ane_active);
+    CHECK(p_mbp80.gpu.out_y == 0u && p_mbp80.gpu.out_h == 896u);
+    CHECK(p_mbp80.gpu.in_y == 0u && p_mbp80.gpu.in_h == 928u && p_mbp80.gpu.padded_h == 928u);
+    CHECK(p_mbp80.ane.out_y == 896u && p_mbp80.ane.out_h == 221u);
+    CHECK(p_mbp80.ane.in_y == 864u && p_mbp80.ane.in_h == 253u && p_mbp80.ane.padded_h == 256u);
+    CHECK(p_mbp80.ane.halo_top_px == 32u);
+    /* Exact ANE geometry match for cached fsr4_default_h16_post_stem_tile_864x128.hwx */
+    CHECK(p_mbp80.ane.scale1.width == 864u && p_mbp80.ane.scale1.height == 128u);
+
+    fsr4_tile_plan_t p_mbp70;
+    CHECK(fsr4_tile_plan_compute(1728u, 1117u, 0.70f, 32u, &p_mbp70));
+    CHECK(p_mbp70.split_y == 784u);
+    CHECK(p_mbp70.ane.in_y == 752u && p_mbp70.ane.in_h == 365u && p_mbp70.ane.padded_h == 368u);
+    /* Exact ANE geometry match for cached fsr4_default_h16_post_stem_tile_864x184.hwx */
+    CHECK(p_mbp70.ane.scale1.width == 864u && p_mbp70.ane.scale1.height == 184u);
+
+    fsr4_tile_plan_t p_mbp75;
+    CHECK(fsr4_tile_plan_compute(1728u, 1117u, 0.75f, 32u, &p_mbp75));
+    CHECK(p_mbp75.split_y == 832u);
+    CHECK(p_mbp75.ane.in_y == 800u && p_mbp75.ane.in_h == 317u && p_mbp75.ane.padded_h == 320u);
+    CHECK(p_mbp75.ane.scale1.width == 864u && p_mbp75.ane.scale1.height == 160u);
+
     /* Reject invalid inputs */
     fsr4_tile_plan_t bad;
-    CHECK(!fsr4_tile_plan_compute(1921u, 1080u, 0.5f, 32u, &bad)); /* odd width */
-    CHECK(!fsr4_tile_plan_compute(1920u, 1081u, 0.5f, 32u, &bad)); /* odd height */
     CHECK(!fsr4_tile_plan_compute(16u, 16u, 0.5f, 32u, &bad));     /* < 32 */
+    CHECK(!fsr4_tile_plan_compute(31u, 1080u, 0.5f, 32u, &bad));   /* < 32 */
+    CHECK(!fsr4_tile_plan_compute(1920u, 31u, 0.5f, 32u, &bad));   /* < 32 */
     CHECK(!fsr4_tile_plan_compute(3840u, 2160u, -0.1f, 32u, &bad));
     CHECK(!fsr4_tile_plan_compute(3840u, 2160u, 1.1f, 32u, &bad));
     CHECK(!fsr4_tile_plan_compute(3840u, 2160u, NAN, 32u, &bad));
@@ -511,11 +540,11 @@ static void test_embedded_shaders_and_dispatches(void)
 
     d = fsr4_dispatch_cmat_16x16(960u, 540u);
     CHECK(d.groups_x == 60u && d.groups_y == 34u && d.groups_z == 1u);
-    CHECK(d.local_x == 32u && d.local_y == 4u && d.local_z == 1u);
+    CHECK(d.local_x == 32u && d.local_y == 8u && d.local_z == 1u);
 
     d = fsr4_dispatch_s3_block_cmat(240u, 135u);
     CHECK(d.groups_x == 30u && d.groups_y == 17u && d.groups_z == 1u);
-    CHECK(d.local_x == 32u && d.local_y == 4u && d.local_z == 1u);
+    CHECK(d.local_x == 32u && d.local_y == 8u && d.local_z == 1u);
 
     d = fsr4_dispatch_down2x2_packed(480u, 270u, 32u);
     CHECK(d.groups_x == 30u && d.groups_y == 17u && d.groups_z == 1u);

@@ -8,6 +8,7 @@ HOST_AR       ?= ar
 GLSLC         ?= glslc
 SPIRV_VAL     ?= spirv-val
 PYTHON3       ?= python3
+LAYER_DIR     ?= ../fsr4-ane-layer
 
 WARN_FLAGS    := -Wall -Wextra -Werror -Wpedantic
 COMMON_CFLAGS := -std=c11 -O2 -g $(WARN_FLAGS) -Iinclude -Ishaders/generated
@@ -49,8 +50,18 @@ SHADERS       := scale1_stem_enc \
                  gpu_unet_up2x2_ane_cmat \
                  gpu_unet_head_d2s
 
-SPV_FILES     := $(patsubst %,$(GEN_DIR)/%.spv,$(SHADERS))
-SPV_HEADERS   := $(patsubst %,$(GEN_DIR)/%_spv.h,$(SHADERS))
+BDA_SHADERS   := gpu_unet_s1_block_cmat_bda \
+                 gpu_unet_s1_block_down_cmat_bda \
+                 gpu_unet_s2_block_cmat_bda \
+                 gpu_unet_s2_block_down_cmat_bda \
+                 gpu_unet_s2_block_up_cmat_bda \
+                 gpu_unet_s3_block_cmat_bda \
+                 gpu_unet_s3_block_up_cmat_bda
+
+SPV_FILES     := $(patsubst %,$(GEN_DIR)/%.spv,$(SHADERS)) \
+                 $(patsubst %,$(GEN_DIR)/%.spv,$(BDA_SHADERS))
+SPV_HEADERS   := $(patsubst %,$(GEN_DIR)/%_spv.h,$(SHADERS)) \
+                 $(patsubst %,$(GEN_DIR)/%_spv.h,$(BDA_SHADERS))
 
 LIB_SRCS      := src/fsr4_hybrid_layout.c \
                  src/tile_planner.c \
@@ -72,6 +83,13 @@ HOST_TEST_BIN := $(BUILD_DIR)/test_fsr4_hybrid
 all: shaders arm64 bench test
 
 shaders: $(SPV_HEADERS)
+
+$(GEN_DIR)/%_bda.spv: shaders/%.comp shaders/common_fp16.glsl shaders/cmat8_fp16.glsl
+	@mkdir -p $(GEN_DIR)
+	$(GLSLC) --target-env=vulkan1.3 -O -DFSR4_USE_BDA=1 $< -o $@
+	@if command -v $(SPIRV_VAL) >/dev/null 2>&1; then \
+		$(SPIRV_VAL) --target-env vulkan1.3 $@; \
+	fi
 
 $(GEN_DIR)/%.spv: shaders/%.comp shaders/common_fp16.glsl shaders/cmat8_fp16.glsl
 	@mkdir -p $(GEN_DIR)
@@ -109,7 +127,7 @@ $(HOST_LIB): $(HOST_OBJS)
 
 $(HOST_TEST_BIN): tests/test_fsr4_hybrid.c $(HOST_LIB)
 	@mkdir -p $(BUILD_DIR)
-	$(HOST_CC) $(COMMON_CFLAGS) -I../fsr4-ane-layer/include $< $(HOST_LIB) -lm -o $@
+	$(HOST_CC) $(COMMON_CFLAGS) -I$(LAYER_DIR)/include $< $(HOST_LIB) -lm -o $@
 
 test: $(HOST_TEST_BIN)
 	./$(HOST_TEST_BIN)
