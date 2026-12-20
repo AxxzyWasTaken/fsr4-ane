@@ -1,0 +1,156 @@
+#version 460
+// SPDX-License-Identifier: MIT
+//
+// Fast coalesced ANE post_stem_head (32-ch pre-activated planar FP16 in [0, 1]) ->
+// Postpass v2 BDA packed unorm8 (32 B/S1-px = 2 uvec4/px) packer.
+//   - 1 warp/WG (32 threads) covers 256 horizontal S1 pixels x 1 row.
+//   - 100% coalesced 128-bit uvec4 reads across all 32 planar FP16 channels
+//     (lane k reads pixels wg_px0 + k*8 .. k*8+7).
+//   - Stages 512 uvec4 (8,192 B) in TG memory for 100% contiguous 128-bit BDA stores.
+//   - Channels 0..3 hold sigmoid(2*rho_logit) -> scaled by 254.0 + 0.5 (exact 127 at rho=0).
+//   - Channels 4..31 hold sigmoid(sx/sy/alpha/rec0..3) -> scaled by 255.0 + 0.5.
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_fp16.glsl"
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcPlanar {
+    uvec4 data[];
+} src_planar;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Uvec4WO {
+    uvec4 data[];
+};
+
+layout(push_constant) uniform AneHeadPackPC {
+    uint64_t dst_bda;
+    uint src_x_off;
+    uint src_y_off;
+    uint dst_x_off;
+    uint dst_y_off;
+    uint write_w;
+    uint write_h;
+    uint dst_s1_stride;
+    uint src_row_stride_f16;
+    uint src_plane_stride_f16;
+    uint _pad0;
+} pc;
+
+shared uvec4 sh_out[512];
+
+void pack_sp_pair(
+    uint sp_a, uint sp_b,
+    uint plane_v4, uint base_v4, bool lane_in,
+    uint lane, uint half_slot)
+{
+    uvec4 a_recon_lo = uvec4(0u), a_recon_hi = uvec4(0u);
+    uvec4 a_rec_lo   = uvec4(0u), a_rec_hi   = uvec4(0u);
+    uvec4 b_recon_lo = uvec4(0u), b_recon_hi = uvec4(0u);
+    uvec4 b_rec_lo   = uvec4(0u), b_rec_hi   = uvec4(0u);
+
+    if (lane_in) {
+        // Subpixel A: recon (ch 0..3)
+        f16vec4 l0, h0, l1, h1, l2, h2, l3, h3;
+        unpack_uvec4_2f16vec4(src_planar.data[(0u * 4u + sp_a) * plane_v4 + base_v4], l0, h0);
+        unpack_uvec4_2f16vec4(src_planar.data[(1u * 4u + sp_a) * plane_v4 + base_v4], l1, h1);
+        unpack_uvec4_2f16vec4(src_planar.data[(2u * 4u + sp_a) * plane_v4 + base_v4], l2, h2);
+        unpack_uvec4_2f16vec4(src_planar.data[(3u * 4u + sp_a) * plane_v4 + base_v4], l3, h3);
+        a_recon_lo = uvec4(clamp(vec4(l0), 0.0, 1.0) * 254.0 + 0.5)
+                   | (uvec4(clamp(vec4(l1), 0.0, 1.0) * 255.0 + 0.5) << 8u)
+                   | (uvec4(clamp(vec4(l2), 0.0, 1.0) * 255.0 + 0.5) << 16u)
+                   | (uvec4(clamp(vec4(l3), 0.0, 1.0) * 255.0 + 0.5) << 24u);
+        a_recon_hi = uvec4(clamp(vec4(h0), 0.0, 1.0) * 254.0 + 0.5)
+                   | (uvec4(clamp(vec4(h1), 0.0, 1.0) * 255.0 + 0.5) << 8u)
+                   | (uvec4(clamp(vec4(h2), 0.0, 1.0) * 255.0 + 0.5) << 16u)
+                   | (uvec4(clamp(vec4(h3), 0.0, 1.0) * 255.0 + 0.5) << 24u);
+
+        // Subpixel A: rec0..3 (ch 4..7)
+        unpack_uvec4_2f16vec4(src_planar.data[(4u * 4u + sp_a) * plane_v4 + base_v4], l0, h0);
+        unpack_uvec4_2f16vec4(src_planar.data[(5u * 4u + sp_a) * plane_v4 + base_v4], l1, h1);
+        unpack_uvec4_2f16vec4(src_planar.data[(6u * 4u + sp_a) * plane_v4 + base_v4], l2, h2);
+        unpack_uvec4_2f16vec4(src_planar.data[(7u * 4u + sp_a) * plane_v4 + base_v4], l3, h3);
+        a_rec_lo = uvec4(clamp(vec4(l0), 0.0, 1.0) * 255.0 + 0.5)
+                 | (uvec4(clamp(vec4(l1), 0.0, 1.0) * 255.0 + 0.5) << 8u)
+                 | (uvec4(clamp(vec4(l2), 0.0, 1.0) * 255.0 + 0.5) << 16u)
+                 | (uvec4(clamp(vec4(l3), 0.0, 1.0) * 255.0 + 0.5) << 24u);
+        a_rec_hi = uvec4(clamp(vec4(h0), 0.0, 1.0) * 255.0 + 0.5)
+                 | (uvec4(clamp(vec4(h1), 0.0, 1.0) * 255.0 + 0.5) << 8u)
+                 | (uvec4(clamp(vec4(h2), 0.0, 1.0) * 255.0 + 0.5) << 16u)
+                 | (uvec4(clamp(vec4(h3), 0.0, 1.0) * 255.0 + 0.5) << 24u);
+
+        // Subpixel B: recon (ch 0..3)
+        unpack_uvec4_2f16vec4(src_planar.data[(0u * 4u + sp_b) * plane_v4 + base_v4], l0, h0);
+        unpack_uvec4_2f16vec4(src_planar.data[(1u * 4u + sp_b) * plane_v4 + base_v4], l1, h1);
+        unpack_uvec4_2f16vec4(src_planar.data[(2u * 4u + sp_b) * plane_v4 + base_v4], l2, h2);
+        unpack_uvec4_2f16vec4(src_planar.data[(3u * 4u + sp_b) * plane_v4 + base_v4], l3, h3);
+        b_recon_lo = uvec4(clamp(vec4(l0), 0.0, 1.0) * 254.0 + 0.5)
+                   | (uvec4(clamp(vec4(l1), 0.0, 1.0) * 255.0 + 0.5) << 8u)
+                   | (uvec4(clamp(vec4(l2), 0.0, 1.0) * 255.0 + 0.5) << 16u)
+                   | (uvec4(clamp(vec4(l3), 0.0, 1.0) * 255.0 + 0.5) << 24u);
+        b_recon_hi = uvec4(clamp(vec4(h0), 0.0, 1.0) * 254.0 + 0.5)
+                   | (uvec4(clamp(vec4(h1), 0.0, 1.0) * 255.0 + 0.5) << 8u)
+                   | (uvec4(clamp(vec4(h2), 0.0, 1.0) * 255.0 + 0.5) << 16u)
+                   | (uvec4(clamp(vec4(h3), 0.0, 1.0) * 255.0 + 0.5) << 24u);
+
+        // Subpixel B: rec0..3 (ch 4..7)
+        unpack_uvec4_2f16vec4(src_planar.data[(4u * 4u + sp_b) * plane_v4 + base_v4], l0, h0);
+        unpack_uvec4_2f16vec4(src_planar.data[(5u * 4u + sp_b) * plane_v4 + base_v4], l1, h1);
+        unpack_uvec4_2f16vec4(src_planar.data[(6u * 4u + sp_b) * plane_v4 + base_v4], l2, h2);
+        unpack_uvec4_2f16vec4(src_planar.data[(7u * 4u + sp_b) * plane_v4 + base_v4], l3, h3);
+        b_rec_lo = uvec4(clamp(vec4(l0), 0.0, 1.0) * 255.0 + 0.5)
+                 | (uvec4(clamp(vec4(l1), 0.0, 1.0) * 255.0 + 0.5) << 8u)
+                 | (uvec4(clamp(vec4(l2), 0.0, 1.0) * 255.0 + 0.5) << 16u)
+                 | (uvec4(clamp(vec4(l3), 0.0, 1.0) * 255.0 + 0.5) << 24u);
+        b_rec_hi = uvec4(clamp(vec4(h0), 0.0, 1.0) * 255.0 + 0.5)
+                 | (uvec4(clamp(vec4(h1), 0.0, 1.0) * 255.0 + 0.5) << 8u)
+                 | (uvec4(clamp(vec4(h2), 0.0, 1.0) * 255.0 + 0.5) << 16u)
+                 | (uvec4(clamp(vec4(h3), 0.0, 1.0) * 255.0 + 0.5) << 24u);
+    }
+
+    uint dst_sh = lane * 16u + half_slot;
+    sh_out[dst_sh +  0u] = uvec4(a_recon_lo.x, a_rec_lo.x, b_recon_lo.x, b_rec_lo.x);
+    sh_out[dst_sh +  2u] = uvec4(a_recon_lo.y, a_rec_lo.y, b_recon_lo.y, b_rec_lo.y);
+    sh_out[dst_sh +  4u] = uvec4(a_recon_lo.z, a_rec_lo.z, b_recon_lo.z, b_rec_lo.z);
+    sh_out[dst_sh +  6u] = uvec4(a_recon_lo.w, a_rec_lo.w, b_recon_lo.w, b_rec_lo.w);
+    sh_out[dst_sh +  8u] = uvec4(a_recon_hi.x, a_rec_hi.x, b_recon_hi.x, b_rec_hi.x);
+    sh_out[dst_sh + 10u] = uvec4(a_recon_hi.y, a_rec_hi.y, b_recon_hi.y, b_rec_hi.y);
+    sh_out[dst_sh + 12u] = uvec4(a_recon_hi.z, a_rec_hi.z, b_recon_hi.z, b_rec_hi.z);
+    sh_out[dst_sh + 14u] = uvec4(a_recon_hi.w, a_rec_hi.w, b_recon_hi.w, b_rec_hi.w);
+}
+
+void main() {
+    uint y = gl_WorkGroupID.y;
+    if (y >= pc.write_h) {
+        return;
+    }
+
+    uint lane     = gl_LocalInvocationID.x;
+    uint wg_px0   = gl_WorkGroupID.x * 256u;
+    uint row_v4   = pc.src_row_stride_f16 >> 3u;
+    uint plane_v4 = pc.src_plane_stride_f16 >> 3u;
+    uint sx_v4    = (pc.src_x_off >> 3u) + gl_WorkGroupID.x * 32u + lane;
+    uint base_v4  = (pc.src_y_off + y) * row_v4 + sx_v4;
+    bool lane_in  = (wg_px0 + lane * 8u) < pc.write_w;
+
+    pack_sp_pair(0u, 1u, plane_v4, base_v4, lane_in, lane, 0u);
+    pack_sp_pair(2u, 3u, plane_v4, base_v4, lane_in, lane, 1u);
+
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+    Uvec4WO dst_head = Uvec4WO(pc.dst_bda);
+    uint dst_row_u4 = ((pc.dst_y_off + y) * pc.dst_s1_stride + pc.dst_x_off + wg_px0) * 2u;
+    for (uint i = lane; i < 512u; i += 32u) {
+        uint px = i >> 1u;
+        if (wg_px0 + px < pc.write_w) {
+            dst_head.data[dst_row_u4 + i] = sh_out[i];
+        }
+    }
+}

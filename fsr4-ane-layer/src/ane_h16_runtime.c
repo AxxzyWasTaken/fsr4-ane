@@ -827,25 +827,33 @@ int ane_cache_resolve_hwx(
 
     if (has_preset) {
         if (is_post_stem) {
+            bool strict_ch = (geom->ane_out_channels != 16U);
             if (hash64 != 0ULL) {
                 snprintf(candidates[count++], sizeof(candidates[0]),
                          "%s/fsr4_%016llx_p%u_%s_%s_%ux%u_c%uto%u.hwx",
                          cache_dir, (unsigned long long)hash64, preset, soc, short_mode,
                          geom->grid_w, geom->grid_h,
                          geom->ane_in_channels, geom->ane_out_channels);
-                if (res_tag) {
+                if (!strict_ch && res_tag) {
                     snprintf(candidates[count++], sizeof(candidates[0]),
                              "%s/fsr4_%016llx_p%u_%s_%s_%s.hwx",
                              cache_dir, (unsigned long long)hash64, preset, soc, short_mode, res_tag);
                 }
             }
-            snprintf(candidates[count++], sizeof(candidates[0]),
-                     "%s/fsr4_default_p%u_%s_%s_%ux%u.hwx",
-                     cache_dir, preset, soc, short_mode, geom->grid_w, geom->grid_h);
-            if (res_tag) {
+            if (!strict_ch) {
                 snprintf(candidates[count++], sizeof(candidates[0]),
-                         "%s/fsr4_default_p%u_%s_%s_%s.hwx",
-                         cache_dir, preset, soc, short_mode, res_tag);
+                         "%s/fsr4_default_p%u_%s_%s_%ux%u.hwx",
+                         cache_dir, preset, soc, short_mode, geom->grid_w, geom->grid_h);
+                if (res_tag) {
+                    snprintf(candidates[count++], sizeof(candidates[0]),
+                             "%s/fsr4_default_p%u_%s_%s_%s.hwx",
+                             cache_dir, preset, soc, short_mode, res_tag);
+                }
+            } else {
+                snprintf(candidates[count++], sizeof(candidates[0]),
+                         "%s/fsr4_default_p%u_%s_%s_%ux%u_c%uto%u.hwx",
+                         cache_dir, preset, soc, short_mode, geom->grid_w, geom->grid_h,
+                         geom->ane_in_channels, geom->ane_out_channels);
             }
         } else {
             if (hash64 != 0ULL) {
@@ -886,13 +894,14 @@ int ane_cache_resolve_hwx(
     }
 
     if (is_post_stem) {
+        bool strict_ch = (geom->ane_out_channels != 16U);
         if (hash64 != 0ULL) {
             snprintf(candidates[count++], sizeof(candidates[0]),
                      "%s/fsr4_%016llx_%s_%s_%ux%u_c%uto%u.hwx",
                      cache_dir, (unsigned long long)hash64, soc, short_mode,
                      geom->grid_w, geom->grid_h,
                      geom->ane_in_channels, geom->ane_out_channels);
-            if (res_tag) {
+            if (!strict_ch && res_tag) {
                 snprintf(candidates[count++], sizeof(candidates[0]),
                          "%s/fsr4_%016llx_%s_%s_%s.hwx",
                          cache_dir, (unsigned long long)hash64, soc, short_mode, res_tag);
@@ -905,18 +914,20 @@ int ane_cache_resolve_hwx(
                          geom->ane_in_channels, geom->ane_out_channels);
             }
         }
-        snprintf(candidates[count++], sizeof(candidates[0]),
-                 "%s/fsr4_default_%s_%s_%ux%u.hwx",
-                 cache_dir, soc, short_mode, geom->grid_w, geom->grid_h);
-        if (res_tag) {
+        if (!strict_ch) {
             snprintf(candidates[count++], sizeof(candidates[0]),
-                     "%s/fsr4_default_%s_%s_%s.hwx",
-                     cache_dir, soc, short_mode, res_tag);
-        }
-        if (hdr->mode == FSR4_ANE_MODE_HYBRID_TILE) {
-            snprintf(candidates[count++], sizeof(candidates[0]),
-                     "%s/fsr4_default_%s_post_stem_%ux%u.hwx",
-                     cache_dir, soc, geom->grid_w, geom->grid_h);
+                     "%s/fsr4_default_%s_%s_%ux%u.hwx",
+                     cache_dir, soc, short_mode, geom->grid_w, geom->grid_h);
+            if (res_tag) {
+                snprintf(candidates[count++], sizeof(candidates[0]),
+                         "%s/fsr4_default_%s_%s_%s.hwx",
+                         cache_dir, soc, short_mode, res_tag);
+            }
+            if (hdr->mode == FSR4_ANE_MODE_HYBRID_TILE) {
+                snprintf(candidates[count++], sizeof(candidates[0]),
+                         "%s/fsr4_default_%s_post_stem_%ux%u.hwx",
+                         cache_dir, soc, geom->grid_w, geom->grid_h);
+            }
         }
     } else {
         if (hash64 != 0ULL) {

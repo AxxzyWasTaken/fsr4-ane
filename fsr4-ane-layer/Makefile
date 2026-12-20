@@ -35,7 +35,8 @@ SPV_HEADERS   := $(GEN_DIR)/fsr4_pack_s2d_spv.h \
                  $(GEN_DIR)/gpu_unet_s1_block_scratch_in_cmat_bda_spv.h \
                  $(GEN_DIR)/gpu_unet_s1_block_scratch_out_cmat_bda_spv.h \
                  $(GEN_DIR)/gpu_unet_s1_block_head_bda_gpu_cmat_bda_spv.h \
-                 $(GEN_DIR)/gpu_unet_s1_block_head_bda_ane_cmat_bda_spv.h
+                 $(GEN_DIR)/gpu_unet_s1_block_head_bda_ane_cmat_bda_spv.h \
+                 $(GEN_DIR)/fsr4_ane_head_pack_spv.h
 
 E2E_SPV_HEADERS := $(E2E_GEN_DIR)/e2e_pre_marker_spv.h \
                    $(E2E_GEN_DIR)/e2e_post_marker_spv.h \
@@ -76,6 +77,13 @@ $(GEN_DIR)/fsr4_scratch_unpack.spv: shaders/fsr4_scratch_unpack.comp $(HYBRID_DI
 	$(GLSLC) -O --target-env=vulkan1.3 -I$(HYBRID_DIR)/shaders $< -o $@
 
 $(GEN_DIR)/fsr4_scratch_pack.spv: shaders/fsr4_scratch_pack.comp $(HYBRID_DIR)/shaders/common_fp16.glsl
+	@mkdir -p $(GEN_DIR)
+	$(GLSLC) -O --target-env=vulkan1.3 -I$(HYBRID_DIR)/shaders $< -o $@
+	@if command -v $(SPIRV_VAL) >/dev/null 2>&1; then \
+		$(SPIRV_VAL) --target-env vulkan1.3 $@; \
+	fi
+
+$(GEN_DIR)/fsr4_ane_head_pack.spv: shaders/fsr4_ane_head_pack.comp $(HYBRID_DIR)/shaders/common_fp16.glsl
 	@mkdir -p $(GEN_DIR)
 	$(GLSLC) -O --target-env=vulkan1.3 -I$(HYBRID_DIR)/shaders $< -o $@
 	@if command -v $(SPIRV_VAL) >/dev/null 2>&1; then \

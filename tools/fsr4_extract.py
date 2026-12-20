@@ -2142,10 +2142,11 @@ def build_onnx_model(
                 cur = add_fasternet_block(cur, f"dec2.b{i}", model.c2)
         inp_vi = _pb_value_info("input_s2", 10, inp_shape)
         out_vi = _pb_value_info(cur, 10, out_shape)
-    elif mode == "post_stem":
-        # Post-stem U-Net (pass1..pass12): [1, C1, H/2, W/2] -> [1, C1, H/2, W/2]
+    elif mode in ("post_stem", "post_stem_head"):
+        # Post-stem U-Net: [1, C1, H/2, W/2] -> [1, C1, H/2, W/2] (post_stem)
+        # or [1, 4*Cout=32, H/2, W/2] pre-activated sigmoid outputs in [0, 1] (post_stem_head).
         inp_shape = [1, model.c1, h2, w2]
-        out_shape = [1, model.c1, h2, w2]
+        out_shape = [1, model.out_channels * 4, h2, w2] if mode == "post_stem_head" else [1, model.c1, h2, w2]
         cur = "input_s1"
         for i in range(model.n1):
             cur = add_scale1_block(cur, f"enc1.b{i}", model.c1)
@@ -2178,8 +2179,33 @@ def build_onnx_model(
             add1 = "dec1_skip_add"
             nodes.append(_pb_node("Add", [cur, skip1], [add1], add1))
             cur = add1
-        for i in range(max(0, model.n1 - 1)):
+        n_dec1 = model.n1 if mode == "post_stem_head" else max(0, model.n1 - 1)
+        for i in range(n_dec1):
             cur = add_scale1_block(cur, f"dec1.b{i}", model.c1)
+        if mode == "post_stem_head":
+            head_w, head_b = lower_convtranspose2x2_to_conv1x1_d2s(
+                model.tensors["head.weight"].fp16,
+                model.tensors["head.bias"].fp16 if "head.bias" in model.tensors else None,
+            )
+            head_w = head_w.copy()
+            head_w[:4] = (head_w[:4].astype(np.float32) * 2.0).astype("<f2")
+            if head_b is not None:
+                head_b = head_b.copy()
+                head_b[:4] = (head_b[:4].astype(np.float32) * 2.0).astype("<f2")
+            cur = add_conv(
+                cur,
+                "head.weight",
+                "head.bias",
+                "head",
+                1,
+                1,
+                0,
+                w_override=head_w[:, :, None, None],
+                b_override=head_b,
+            )
+            sig_out = "head_sigmoid"
+            nodes.append(_pb_node("Sigmoid", [cur], [sig_out], sig_out))
+            cur = sig_out
         inp_vi = _pb_value_info("input_s1", 10, inp_shape)
         out_vi = _pb_value_info(cur, 10, out_shape)
     else:
@@ -2651,9 +2677,11 @@ def emit_vane_graph_dir(
                 cur = add2
             for i in range(model.n2):
                 cur = add_scale2_block(cur, f"dec2.b{i}", model.c2, h4, w4)
-    elif mode == "post_stem":
-        # Post-stem U-Net (pass1..pass12): [1, C1=16, H/2, W/2] -> [1, C1=16, H/2, W/2]
-        # Stops after dec1.b0 (pass12), immediately before AMD postpass (dec1.b1 + head).
+    elif mode in ("post_stem", "post_stem_head"):
+        # Post-stem U-Net: [1, C1=16, H/2, W/2] -> [1, C1=16, H/2, W/2] (post_stem)
+        # or [1, 32, H/2, W/2] pre-activated sigmoid head outputs (post_stem_head).
+        # For post_stem_head, channels 0..3 (rho) scale weights & bias by 2.0 so a single
+        # fused sigmoid produces (tanh(z) + 1) / 2 in [0, 1] alongside channels 4..31.
         inputs = [{"name": "x_s1", "c": model.c1, "h": h2, "w": w2}]
         cur = "x_s1"
         for i in range(model.n1):
@@ -2715,8 +2743,20 @@ def emit_vane_graph_dir(
             add1 = "dec1_skip_add"
             nodes.append({"id": add1, "op": "pe", "pe_op": "add", "inputs": [cur, skip1]})
             cur = add1
-        for i in range(max(0, model.n1 - 1)):
+        n_dec1 = model.n1 if mode == "post_stem_head" else max(0, model.n1 - 1)
+        for i in range(n_dec1):
             cur = add_scale1_block(cur, f"dec1.b{i}", model.c1)
+        if mode == "post_stem_head":
+            head_w, head_b = lower_convtranspose2x2_to_conv1x1_d2s(
+                model.tensors["head.weight"].fp16,
+                model.tensors["head.bias"].fp16 if "head.bias" in model.tensors else None,
+            )
+            head_w = head_w.copy()
+            head_w[:4] = (head_w[:4].astype(np.float32) * 2.0).astype("<f2")
+            if head_b is not None:
+                head_b = head_b.copy()
+                head_b[:4] = (head_b[:4].astype(np.float32) * 2.0).astype("<f2")
+            cur = add_conv1x1("head", cur, head_w, head_b, act="sigmoid")
     else:
         # Full Pure ANE U-Net (H/2 x W/2 S2D in -> H/2 x W/2 pre-D2S out)
         inputs = [{"name": "x", "c": model.in_channels * 4, "h": h2, "w": w2}]
@@ -3079,7 +3119,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_ext.add_argument("--out-w", type=int, default=1920, help="Target output width (multiple of 8)")
     p_ext.add_argument("--out-h", type=int, default=1080, help="Target output height (multiple of 8)")
     p_ext.add_argument("--target", choices=["h16", "h17"], default="h16")
-    p_ext.add_argument("--mode", choices=["pure_ane", "hybrid", "stock_scale1", "post_stem"], default="pure_ane")
+    p_ext.add_argument(
+        "--mode",
+        choices=["pure_ane", "hybrid", "stock_scale1", "post_stem", "post_stem_head"],
+        default="pure_ane",
+    )
     p_ext.add_argument("--preset", type=int, choices=range(6), default=1)
     p_ext.add_argument("--model", choices=["auto", "fp8", "int8", "int8_rdna2", "int8_lite"], default="auto")
     p_ext.add_argument("--schema", type=pathlib.Path, default=None, help="Optional JSON offset schema for raw t18 blob")

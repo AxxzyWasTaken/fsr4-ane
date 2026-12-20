@@ -190,6 +190,7 @@ typedef struct VkHybridExecState {
     VkHybridPipe    p_s1_scratch_out_fmt[3];
     VkHybridPipe    p_s1_head_bda_gpu;
     VkHybridPipe    p_s1_head_bda_ane;
+    VkHybridPipe    p_ane_head_pack;
 
     /* Cached GPU-packed weights per device & dll/model hash (+ optional preset) */
     bool                    weights_loaded;

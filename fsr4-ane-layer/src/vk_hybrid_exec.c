@@ -17,6 +17,7 @@
 #include "gpu_unet_s1_block_scratch_out_cmat_bda_spv.h"
 #include "gpu_unet_s1_block_head_bda_gpu_cmat_bda_spv.h"
 #include "gpu_unet_s1_block_head_bda_ane_cmat_bda_spv.h"
+#include "fsr4_ane_head_pack_spv.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -191,9 +192,24 @@ typedef struct Fsr4S1ScratchOutBdaPC {
     uint32_t _pad1;
 } Fsr4S1ScratchOutBdaPC;
 
+typedef struct Fsr4AneHeadPackPC {
+    uint64_t dst_bda;
+    uint32_t src_x_off;
+    uint32_t src_y_off;
+    uint32_t dst_x_off;
+    uint32_t dst_y_off;
+    uint32_t write_w;
+    uint32_t write_h;
+    uint32_t dst_s1_stride;
+    uint32_t src_row_stride_f16;
+    uint32_t src_plane_stride_f16;
+    uint32_t _pad0;
+} Fsr4AneHeadPackPC;
+
 _Static_assert(sizeof(Fsr4S1BlockHeadBda2PC) == 88U, "Fsr4S1BlockHeadBda2PC must be 88 bytes");
 _Static_assert(sizeof(Fsr4S1ScratchInBdaPC) == 64U, "Fsr4S1ScratchInBdaPC must be 64 bytes");
 _Static_assert(sizeof(Fsr4S1ScratchOutBdaPC) == 80U, "Fsr4S1ScratchOutBdaPC must be 80 bytes");
+_Static_assert(sizeof(Fsr4AneHeadPackPC) == 48U, "Fsr4AneHeadPackPC must be 48 bytes");
 
 /* -------------------------------------------------------------------------
  * Helpers: string matching, GPU core estimation, mode & weights resolution
@@ -1273,6 +1289,12 @@ static bool ensure_hybrid_pipelines_locked(DeviceData *dev) {
                     hs->use_cmat_bda ? 1U : 4U,
                     hs->use_cmat_bda ? (uint32_t)sizeof(Fsr4S1BlockHeadBda2PC) : (uint32_t)sizeof(Fsr4S1BlockHeadBdaPC),
                     &cmat_spec_block, &hs->p_s1_head_bda_ane) &&
+                (!hs->use_cmat_bda ||
+                 hybrid_pipe_create_words(
+                    dev, fsr4_ane_head_pack_spv_words,
+                    fsr4_ane_head_pack_spv_size / sizeof(uint32_t),
+                    t_1ssbo, 1U, (uint32_t)sizeof(Fsr4AneHeadPackPC),
+                    &hs->p_ane_head_pack)) &&
                 hybrid_pipe_create_id_spec(
                     dev, hs->use_cmat_bda ? FSR4_SHADER_GPU_UNET_S1_BLOCK_DOWN_CMAT_BDA
                                           : FSR4_SHADER_GPU_UNET_S1_BLOCK_DOWN_CMAT,
@@ -2019,6 +2041,7 @@ void vk_hybrid_exec_destroy(DeviceData *dev) {
     }
     hybrid_pipe_destroy(dev, &hs->p_s1_head_bda_gpu);
     hybrid_pipe_destroy(dev, &hs->p_s1_head_bda_ane);
+    hybrid_pipe_destroy(dev, &hs->p_ane_head_pack);
 
     hs->pipelines_ready = false;
     hs->weights_loaded = false;
@@ -2433,7 +2456,27 @@ static bool try_setup_scratch_hybrid_tile(
         ane_geom.s2d_factor = 1U;
 
         char hwx_probe[512];
-        if (ane_cache_resolve_hwx(NULL, dev->ane_info.chip_family, &ane_hdr, &ane_geom,
+        bool found_hwx = false;
+        /* Prefer pre-activated 32-ch post_stem_head tile (dec1_b1 + Head on ANE) when
+         * BDA postpass bypass is enabled so GPU avoids post-ANE dec1_b1+Head compute. */
+        const char *disable_bda = getenv("AURORA_FSR4_ANE_DISABLE_BDA");
+        bool bda_ok = dev->gpu_cmat_f16_8x8 && dev->bda_supported && dev->shader_int64_supported &&
+                      !(disable_bda && disable_bda[0] == '1');
+        if (dev->cmat_postpass_enabled && bda_ok) {
+            ane_geom.ane_out_channels = 32U;
+            ane_geom.out_surface_bytes = plan.ane.scale1.total_bytes * 2ULL;
+            if (ane_cache_resolve_hwx(NULL, dev->ane_info.chip_family, &ane_hdr, &ane_geom,
+                                      hwx_probe, sizeof(hwx_probe)) == 0) {
+                ane_hdr.out_channels = 32U;
+                fsr4_ane_header_finalize(&ane_hdr);
+                found_hwx = true;
+            } else {
+                ane_geom.ane_out_channels = 16U;
+                ane_geom.out_surface_bytes = plan.ane.scale1.total_bytes;
+            }
+        }
+        if (!found_hwx &&
+            ane_cache_resolve_hwx(NULL, dev->ane_info.chip_family, &ane_hdr, &ane_geom,
                                   hwx_probe, sizeof(hwx_probe)) != 0) {
             continue;
         }
@@ -4098,6 +4141,53 @@ static bool rec_s1_head_bda(
     return true;
 }
 
+static bool rec_ane_head_pack(
+    DeviceData *dev,
+    VkCommandBuffer cmd,
+    VkHybridExecState *hs,
+    VkDescriptorSet ds,
+    VkHybridHeadBdaDsCache *ds_cache,
+    VkBuffer src_planar,
+    uint32_t src_x_off,
+    uint32_t src_y_off,
+    uint32_t dst_x_off,
+    uint32_t dst_y_off,
+    uint32_t write_w,
+    uint32_t write_h,
+    uint32_t dst_s1_stride,
+    uint32_t src_row_stride_f16,
+    uint32_t src_plane_stride_f16)
+{
+    const VkHybridPipe *pipe = &hs->p_ane_head_pack;
+    if (pipe->pipe == VK_NULL_HANDLE || !hs->b_postpass_head.valid ||
+        src_planar == VK_NULL_HANDLE || write_w == 0U || write_h == 0U ||
+        (src_x_off & 7U) != 0U) {
+        return false;
+    }
+
+    VkDescriptorBufferInfo bi0 = { src_planar, 0U, VK_WHOLE_SIZE };
+    write_ds_head1_cached(dev, ds, ds_cache, &bi0);
+
+    Fsr4AneHeadPackPC pc;
+    memset(&pc, 0, sizeof(pc));
+    pc.dst_bda              = hs->postpass_head_bda;
+    pc.src_x_off            = src_x_off;
+    pc.src_y_off            = src_y_off;
+    pc.dst_x_off            = dst_x_off;
+    pc.dst_y_off            = dst_y_off;
+    pc.write_w              = write_w;
+    pc.write_h              = write_h;
+    pc.dst_s1_stride        = dst_s1_stride;
+    pc.src_row_stride_f16   = src_row_stride_f16;
+    pc.src_plane_stride_f16 = src_plane_stride_f16;
+
+    dev->vt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->pipe);
+    dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->pl, 0U, 1U, &ds, 0U, NULL);
+    dev->vt.CmdPushConstants(cmd, pipe->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
+    dev->vt.CmdDispatch(cmd, (write_w + 255U) / 256U, write_h, 1U);
+    return true;
+}
+
 static void emit_postpass_head_meta_update(
     DeviceData *dev,
     VkCommandBuffer cmd,
@@ -4511,7 +4601,20 @@ bool vk_hybrid_record_tile_unpack_cmd(
         uint32_t s1_h = (plan->out_h + 1U) / 2U;
         uint32_t crop_top_s1 = plan->ane.halo_top_px / 2U;
         if (postpass_bda && hs->use_cmat) {
-            if (!rec_s1_head_bda(dev, cmd, hs, sl->ds_s1_head_bda_ane, &sl->ds_s1_head_bda_ane_cache, 1U,
+            if (hs->use_cmat_bda && ane_geom->ane_out_channels == 32U &&
+                hs->p_ane_head_pack.pipe != VK_NULL_HANDLE) {
+                uint32_t plane_f16 = out_plane_f16 ? out_plane_f16 : (ane_geom->grid_h * out_row_f16);
+                if (!rec_ane_head_pack(dev, cmd, hs, sl->ds_s1_head_bda_ane, &sl->ds_s1_head_bda_ane_cache,
+                                       bank->out_gpu.buffer,
+                                       0U, crop_top_s1,
+                                       0U, split_s1,
+                                       s1_w, s1_h - split_s1,
+                                       postpass_head_s1_stride(s1_w),
+                                       out_row_f16, plane_f16)) {
+                    pthread_mutex_unlock(&hs->lock);
+                    return false;
+                }
+            } else if (!rec_s1_head_bda(dev, cmd, hs, sl->ds_s1_head_bda_ane, &sl->ds_s1_head_bda_ane_cache, 1U,
                                  VK_NULL_HANDLE, 0ULL, bank->out_gpu.buffer,
                                  ane_geom->grid_w, ane_geom->grid_h,
                                  0U, crop_top_s1,
