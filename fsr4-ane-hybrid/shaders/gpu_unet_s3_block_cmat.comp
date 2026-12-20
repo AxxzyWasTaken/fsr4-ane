@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: MIT
 //
 // Borealis Apple G17P (AGX3B) Wave-4 Native f16matmad8x8 Fused Scale-3 Block (64ch, g=2 PConv 32ch):
-//   - 8 warps/WG (256 thr, 8x8 tile, 1 row/warp), sh_in[256] = 4,096 B -> 4 WGs/core = 1,024 thr/core!
-//   - Cooperative TG weight caching (Phase 1 PConv + biases; Phase 2 136 uvec4 in 1 load/thr).
-//   - Cuts GPRs to ~80 (zero register throttling!), 62% fewer instructions, 85% fewer lddev.
+//   - 8 warps/WG (256 thr, 16x8 tile, 1 row of 16 px = 2 M-tiles/warp),
+//     sh_in[512] = 8,192 B -> 4 WGs/core = 1,024 thr/core!
+//   - 2x weight reuse across left/right 8-px halves in both 3x3 GPConv and PConv.
+//   - 2x eg8 batching (272 uvec4/iter) halves Phase-2 barriers (32 -> 16) with 100% load utilization.
 //   - Dual-mode: -DFSR4_USE_BDA=1 (zero-binding BDA) or 0 (SSBO fallback).
 
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -58,7 +59,7 @@ layout(push_constant) uniform S3BlockPC {
 #define W_ARR w_buf.w
 #endif
 
-shared uvec4 sh_in[256];
+shared uvec4 sh_in[512];
 
 void main() {
 #if FSR4_USE_BDA
@@ -68,142 +69,174 @@ void main() {
     bool add_res    = RESOLVE_ADD_RES(pc.flags);
     uint tid        = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
     uint wid        = gl_LocalInvocationID.y;
-    int wg_x        = int(gl_WorkGroupID.x * 8u);
+    int wg_x        = int(gl_WorkGroupID.x * 16u);
     int wg_y        = int(gl_WorkGroupID.y * 8u);
 
-    CMAT8_ACC mid0, mid1, mid2, mid3;
-    CMAT8_ACC oc0, oc1, oc2, oc3, oc4, oc5, oc6, oc7;
+    CMAT8_ACC mid_l[4], mid_r[4];
+    CMAT8_ACC oc_l[8], oc_r[8];
 
-    #define DO_S3_IC(IC, WBASE, MA, MB, OC, INIT_MID, BIAS_OFF) do { \
-        if (tid < 100u) { \
-            uint ty = tid / 10u; uint tx = tid % 10u; \
-            int sy = wg_y + int(ty) - 1; int sx = wg_x + int(tx) - 1; \
-            sh_in[tid] = (sy >= 0 && sx >= 0 && sy < int(pc.height) && sx < int(pc.width)) \
-                ? src_buf.data[gpu_packed_uvec4_idx(uint(sy), uint(sx), (IC), pc.width, 8u)] : uvec4(0u); \
-        } else if (tid < 244u) { \
-            uint i = tid - 100u; \
-            uint tap = i >> 4u; uint off = i & 15u; \
-            sh_in[tid] = W_ARR[(WBASE) + tap * 32u + ((IC) & 1u) * 16u + off]; \
-        } else if (tid < 252u) { \
-            sh_in[tid] = W_ARR[160u + (IC) * 8u + (tid - 244u)]; \
+    #define DO_S3_IC(IC, WBASE, MA, MB, OC_IDX, INIT_MID, BIAS_OFF) do { \
+        for (uint i = tid; i < 332u; i += 256u) { \
+            if (i < 180u) { \
+                uint ty = i / 18u; uint tx = i % 18u; \
+                int sy = wg_y + int(ty) - 1; int sx = wg_x + int(tx) - 1; \
+                sh_in[i] = (sy >= 0 && sx >= 0 && sy < int(pc.height) && sx < int(pc.width)) \
+                    ? src_buf.data[gpu_packed_uvec4_idx(uint(sy), uint(sx), (IC), pc.width, 8u)] : uvec4(0u); \
+            } else if (i < 324u) { \
+                uint j = i - 180u; \
+                uint tap = j >> 4u; uint off = j & 15u; \
+                sh_in[i] = W_ARR[(WBASE) + tap * 32u + ((IC) & 1u) * 16u + off]; \
+            } else { \
+                sh_in[i] = W_ARR[160u + (IC) * 8u + (i - 324u)]; \
+            } \
         } \
         barrier(); \
         if (INIT_MID) { \
-            CMAT8_LOAD_ACC(MA, W_ARR, (BIAS_OFF) + 0u, 1u); \
-            CMAT8_LOAD_ACC(MB, W_ARR, (BIAS_OFF) + 8u, 1u); \
+            CMAT8_ACC b0, b1; \
+            CMAT8_LOAD_ACC(b0, W_ARR, (BIAS_OFF) + 0u, 1u); \
+            CMAT8_LOAD_ACC(b1, W_ARR, (BIAS_OFF) + 8u, 1u); \
+            mid_l[MA] = b0; mid_r[MA] = b0; \
+            mid_l[MB] = b1; mid_r[MB] = b1; \
         } \
-        CMAT8_LOAD_ACC(OC, sh_in, 244u, 1u); \
+        CMAT8_ACC bc; \
+        CMAT8_LOAD_ACC(bc, sh_in, 324u, 1u); \
+        oc_l[OC_IDX] = bc; oc_r[OC_IDX] = bc; \
         for (uint ky = 0u; ky < 3u; ++ky) { \
             for (uint kx = 0u; kx < 3u; ++kx) { \
-                CMAT8_A r; \
-                CMAT8_LOAD_A(r, sh_in, (wid + ky) * 10u + kx, 1u); \
+                CMAT8_A rl, rr; \
+                CMAT8_LOAD_A(rl, sh_in, (wid + ky) * 18u + kx, 1u); \
+                CMAT8_LOAD_A(rr, sh_in, (wid + ky) * 18u + kx + 8u, 1u); \
                 if (add_res && kx == 1u && ky == 1u) { \
-                    CMAT8_ACC rr; CMAT8_A_TO_ACC(rr, r); CMAT8_ADD_ACC(OC, rr); \
+                    CMAT8_ACC r0, r1; \
+                    CMAT8_A_TO_ACC(r0, rl); CMAT8_ADD_ACC(oc_l[OC_IDX], r0); \
+                    CMAT8_A_TO_ACC(r1, rr); CMAT8_ADD_ACC(oc_r[OC_IDX], r1); \
                 } \
-                uint wp = 100u + (ky * 3u + kx) * 16u; \
+                uint wp = 180u + (ky * 3u + kx) * 16u; \
                 CMAT8_B w0, w1; \
                 CMAT8_LOAD_B(w0, sh_in, wp + 0u, 1u); \
                 CMAT8_LOAD_B(w1, sh_in, wp + 8u, 1u); \
-                MA = CMAT8_MAD(r, w0, MA); \
-                MB = CMAT8_MAD(r, w1, MB); \
+                mid_l[MA] = CMAT8_MAD(rl, w0, mid_l[MA]); \
+                mid_r[MA] = CMAT8_MAD(rr, w0, mid_r[MA]); \
+                mid_l[MB] = CMAT8_MAD(rl, w1, mid_l[MB]); \
+                mid_r[MB] = CMAT8_MAD(rr, w1, mid_r[MB]); \
             } \
         } \
         barrier(); \
     } while (false)
 
-    DO_S3_IC(0u, 224u, mid0, mid1, oc0, true,  0u);
-    DO_S3_IC(1u, 224u, mid0, mid1, oc1, false, 0u);
-    DO_S3_IC(2u, 512u, mid2, mid3, oc2, true,  16u);
-    DO_S3_IC(3u, 512u, mid2, mid3, oc3, false, 16u);
+    DO_S3_IC(0u, 224u, 0u, 1u, 0u, true,  0u);
+    DO_S3_IC(1u, 224u, 0u, 1u, 1u, false, 0u);
+    DO_S3_IC(2u, 512u, 2u, 3u, 2u, true,  16u);
+    DO_S3_IC(3u, 512u, 2u, 3u, 3u, false, 16u);
     #undef DO_S3_IC
 
-    CMAT8_A x0, x1, x2, x3, x4, x5, x6, x7;
-    CMAT8_ACC_TO_A(x0, mid0); CMAT8_ACC_TO_A(x1, mid1);
-    CMAT8_ACC_TO_A(x2, mid2); CMAT8_ACC_TO_A(x3, mid3);
+    CMAT8_A x_l[8], x_r[8];
+    for (uint c = 0u; c < 4u; ++c) {
+        CMAT8_ACC_TO_A(x_l[c], mid_l[c]);
+        CMAT8_ACC_TO_A(x_r[c], mid_r[c]);
+    }
 
-    CMAT8_LOAD_ACC(oc4, W_ARR, 192u, 1u);
-    CMAT8_LOAD_ACC(oc5, W_ARR, 200u, 1u);
-    CMAT8_LOAD_ACC(oc6, W_ARR, 208u, 1u);
-    CMAT8_LOAD_ACC(oc7, W_ARR, 216u, 1u);
+    for (uint c = 0u; c < 4u; ++c) {
+        CMAT8_ACC bc;
+        CMAT8_LOAD_ACC(bc, W_ARR, 192u + c * 8u, 1u);
+        oc_l[4u + c] = bc; oc_r[4u + c] = bc;
+    }
     {
         uint lane = gl_LocalInvocationID.x;
         uint px   = lane >> 2u; uint u4 = lane & 3u;
-        uint gx   = uint(wg_x) + px;
         uint gy   = uint(wg_y) + wid;
-        uint sh_w = wid * 32u;
-        sh_in[sh_w + lane] = (gx < pc.width && gy < pc.height)
-            ? src_buf.data[gpu_packed_uvec4_idx(gy, gx, 4u + u4, pc.width, 8u)] : uvec4(0u);
+        uint sh_w = wid * 64u;
+        uint gx_l = uint(wg_x) + px;
+        uint gx_r = uint(wg_x) + 8u + px;
+        sh_in[sh_w + lane] = (gx_l < pc.width && gy < pc.height)
+            ? src_buf.data[gpu_packed_uvec4_idx(gy, gx_l, 4u + u4, pc.width, 8u)] : uvec4(0u);
+        sh_in[sh_w + 32u + lane] = (gx_r < pc.width && gy < pc.height)
+            ? src_buf.data[gpu_packed_uvec4_idx(gy, gx_r, 4u + u4, pc.width, 8u)] : uvec4(0u);
         CMAT8_SUBGROUP_SHARED_BARRIER();
-        CMAT8_LOAD_A(x4, sh_in, sh_w + 0u, 4u); CMAT8_LOAD_A(x5, sh_in, sh_w + 1u, 4u);
-        CMAT8_LOAD_A(x6, sh_in, sh_w + 2u, 4u); CMAT8_LOAD_A(x7, sh_in, sh_w + 3u, 4u);
-        if (add_res) {
-            CMAT8_ACC r;
-            CMAT8_A_TO_ACC(r, x4); CMAT8_ADD_ACC(oc4, r);
-            CMAT8_A_TO_ACC(r, x5); CMAT8_ADD_ACC(oc5, r);
-            CMAT8_A_TO_ACC(r, x6); CMAT8_ADD_ACC(oc6, r);
-            CMAT8_A_TO_ACC(r, x7); CMAT8_ADD_ACC(oc7, r);
+        for (uint c = 0u; c < 4u; ++c) {
+            CMAT8_LOAD_A(x_l[4u + c], sh_in, sh_w + c, 4u);
+            CMAT8_LOAD_A(x_r[4u + c], sh_in, sh_w + 32u + c, 4u);
+            if (add_res) {
+                CMAT8_ACC rl, rr;
+                CMAT8_A_TO_ACC(rl, x_l[4u + c]); CMAT8_ADD_ACC(oc_l[4u + c], rl);
+                CMAT8_A_TO_ACC(rr, x_r[4u + c]); CMAT8_ADD_ACC(oc_r[4u + c], rr);
+            }
         }
         barrier();
     }
 
     uint block_act = CMAT8_RESOLVE_ACT(pc.act_type);
-    [[dont_unroll]] for (uint eg8 = 0u; eg8 < 16u; ++eg8) {
-        if (tid < 136u) {
+    [[dont_unroll]] for (uint eg2 = 0u; eg2 < 8u; ++eg2) {
+        if (eg2 > 0u) barrier();
+        for (uint i = tid; i < 272u; i += 256u) {
+            uint sub = (i >= 136u) ? 1u : 0u;
+            uint k   = (sub != 0u) ? (i - 136u) : i;
+            uint eg8 = eg2 * 2u + sub;
             uint src_idx;
-            if (tid < 8u) {
-                src_idx = 32u + eg8 * 8u + tid;
-            } else if (tid < 72u) {
-                uint j = tid - 8u;
-                uint ic8 = j >> 3u; uint k = j & 7u;
-                src_idx = 800u + (eg8 >> 1u) * 128u + (eg8 & 1u) * 8u + ic8 * 16u + k;
+            if (k < 8u) {
+                src_idx = 32u + eg8 * 8u + k;
+            } else if (k < 72u) {
+                uint j = k - 8u;
+                uint ic8 = j >> 3u; uint u = j & 7u;
+                src_idx = 800u + (eg8 >> 1u) * 128u + (eg8 & 1u) * 8u + ic8 * 16u + u;
             } else {
-                src_idx = 1824u + eg8 * 64u + (tid - 72u);
+                src_idx = 1824u + eg8 * 64u + (k - 72u);
             }
-            sh_in[tid] = W_ARR[src_idx];
+            sh_in[i] = W_ARR[src_idx];
         }
         barrier();
-        CMAT8_ACC e;
-        CMAT8_LOAD_ACC(e, sh_in, 0u, 1u);
-        CMAT8_B w;
-        CMAT8_LOAD_B(w, sh_in,  8u, 1u); e = CMAT8_MAD(x0, w, e);
-        CMAT8_LOAD_B(w, sh_in, 16u, 1u); e = CMAT8_MAD(x1, w, e);
-        CMAT8_LOAD_B(w, sh_in, 24u, 1u); e = CMAT8_MAD(x2, w, e);
-        CMAT8_LOAD_B(w, sh_in, 32u, 1u); e = CMAT8_MAD(x3, w, e);
-        CMAT8_LOAD_B(w, sh_in, 40u, 1u); e = CMAT8_MAD(x4, w, e);
-        CMAT8_LOAD_B(w, sh_in, 48u, 1u); e = CMAT8_MAD(x5, w, e);
-        CMAT8_LOAD_B(w, sh_in, 56u, 1u); e = CMAT8_MAD(x6, w, e);
-        CMAT8_LOAD_B(w, sh_in, 64u, 1u); e = CMAT8_MAD(x7, w, e);
-        CMAT8_ACT_ACC(e, block_act);
-        CMAT8_A ea;
-        CMAT8_ACC_TO_A(ea, e);
-        CMAT8_LOAD_B(w, sh_in,  72u, 1u); oc0 = CMAT8_MAD(ea, w, oc0);
-        CMAT8_LOAD_B(w, sh_in,  80u, 1u); oc1 = CMAT8_MAD(ea, w, oc1);
-        CMAT8_LOAD_B(w, sh_in,  88u, 1u); oc2 = CMAT8_MAD(ea, w, oc2);
-        CMAT8_LOAD_B(w, sh_in,  96u, 1u); oc3 = CMAT8_MAD(ea, w, oc3);
-        CMAT8_LOAD_B(w, sh_in, 104u, 1u); oc4 = CMAT8_MAD(ea, w, oc4);
-        CMAT8_LOAD_B(w, sh_in, 112u, 1u); oc5 = CMAT8_MAD(ea, w, oc5);
-        CMAT8_LOAD_B(w, sh_in, 120u, 1u); oc6 = CMAT8_MAD(ea, w, oc6);
-        CMAT8_LOAD_B(w, sh_in, 128u, 1u); oc7 = CMAT8_MAD(ea, w, oc7);
-        barrier();
+        for (uint sub = 0u; sub < 2u; ++sub) {
+            uint base = sub * 136u;
+            CMAT8_ACC el;
+            CMAT8_LOAD_ACC(el, sh_in, base, 1u);
+            CMAT8_ACC er = el;
+            for (uint c = 0u; c < 8u; ++c) {
+                CMAT8_B w;
+                CMAT8_LOAD_B(w, sh_in, base + 8u + c * 8u, 1u);
+                el = CMAT8_MAD(x_l[c], w, el);
+                er = CMAT8_MAD(x_r[c], w, er);
+            }
+            CMAT8_ACT_ACC(el, block_act);
+            CMAT8_ACT_ACC(er, block_act);
+            CMAT8_A eal, ear;
+            CMAT8_ACC_TO_A(eal, el);
+            CMAT8_ACC_TO_A(ear, er);
+            for (uint c = 0u; c < 8u; ++c) {
+                CMAT8_B w;
+                CMAT8_LOAD_B(w, sh_in, base + 72u + c * 8u, 1u);
+                oc_l[c] = CMAT8_MAD(eal, w, oc_l[c]);
+                oc_r[c] = CMAT8_MAD(ear, w, oc_r[c]);
+            }
+        }
     }
 
+    barrier();
 #if FSR4_USE_BDA
     Uvec4WO dst_buf = Uvec4WO(pc.dst_bda);
 #endif
     uint lane = gl_LocalInvocationID.x;
     uint px   = lane >> 2u; uint u4 = lane & 3u;
-    uint gx   = uint(wg_x) + px;
     uint gy   = uint(wg_y) + wid;
-    uint sh_w = wid * 32u;
-    bool v    = (gx < pc.width && gy < pc.height);
-    uint d    = v ? gpu_packed_uvec4_idx(gy, gx, 0u, pc.width, 8u) : 0u;
-    CMAT8_STORE_ACC(oc0, sh_in, sh_w + 0u, 4u); CMAT8_STORE_ACC(oc1, sh_in, sh_w + 1u, 4u);
-    CMAT8_STORE_ACC(oc2, sh_in, sh_w + 2u, 4u); CMAT8_STORE_ACC(oc3, sh_in, sh_w + 3u, 4u);
+    uint sh_w = wid * 64u;
+    uint gx_l = uint(wg_x) + px;
+    uint gx_r = uint(wg_x) + 8u + px;
+    bool vl   = (gx_l < pc.width && gy < pc.height);
+    bool vr   = (gx_r < pc.width && gy < pc.height);
+    uint dl   = vl ? gpu_packed_uvec4_idx(gy, gx_l, 0u, pc.width, 8u) : 0u;
+    uint dr   = vr ? gpu_packed_uvec4_idx(gy, gx_r, 0u, pc.width, 8u) : 0u;
+    for (uint c = 0u; c < 4u; ++c) {
+        CMAT8_STORE_ACC(oc_l[c], sh_in, sh_w + c, 4u);
+        CMAT8_STORE_ACC(oc_r[c], sh_in, sh_w + 32u + c, 4u);
+    }
     CMAT8_SUBGROUP_SHARED_BARRIER();
-    if (v) dst_buf.data[d + u4] = sh_in[sh_w + lane];
+    if (vl) dst_buf.data[dl + u4] = sh_in[sh_w + lane];
+    if (vr) dst_buf.data[dr + u4] = sh_in[sh_w + 32u + lane];
     CMAT8_SUBGROUP_SHARED_BARRIER();
-    CMAT8_STORE_ACC(oc4, sh_in, sh_w + 0u, 4u); CMAT8_STORE_ACC(oc5, sh_in, sh_w + 1u, 4u);
-    CMAT8_STORE_ACC(oc6, sh_in, sh_w + 2u, 4u); CMAT8_STORE_ACC(oc7, sh_in, sh_w + 3u, 4u);
+    for (uint c = 0u; c < 4u; ++c) {
+        CMAT8_STORE_ACC(oc_l[4u + c], sh_in, sh_w + c, 4u);
+        CMAT8_STORE_ACC(oc_r[4u + c], sh_in, sh_w + 32u + c, 4u);
+    }
     CMAT8_SUBGROUP_SHARED_BARRIER();
-    if (v) dst_buf.data[d + 4u + u4] = sh_in[sh_w + lane];
+    if (vl) dst_buf.data[dl + 4u + u4] = sh_in[sh_w + lane];
+    if (vr) dst_buf.data[dr + 4u + u4] = sh_in[sh_w + 32u + lane];
 }

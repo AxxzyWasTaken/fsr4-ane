@@ -519,7 +519,7 @@ fsr4_dispatch_dims_t fsr4_dispatch_s3_block_cmat(uint32_t width, uint32_t height
     d.local_x = 32u;
     d.local_y = 8u;
     d.local_z = 1u;
-    d.groups_x = fsr4_div_ceil_u32(width, 8u);
+    d.groups_x = fsr4_div_ceil_u32(width, 16u);
     d.groups_y = fsr4_div_ceil_u32(height, 8u);
     d.groups_z = 1u;
     return d;

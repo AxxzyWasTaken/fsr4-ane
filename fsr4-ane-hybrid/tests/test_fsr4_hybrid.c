@@ -543,7 +543,7 @@ static void test_embedded_shaders_and_dispatches(void)
     CHECK(d.local_x == 32u && d.local_y == 8u && d.local_z == 1u);
 
     d = fsr4_dispatch_s3_block_cmat(240u, 135u);
-    CHECK(d.groups_x == 30u && d.groups_y == 17u && d.groups_z == 1u);
+    CHECK(d.groups_x == 15u && d.groups_y == 17u && d.groups_z == 1u);
     CHECK(d.local_x == 32u && d.local_y == 8u && d.local_z == 1u);
 
     d = fsr4_dispatch_down2x2_packed(480u, 270u, 32u);
