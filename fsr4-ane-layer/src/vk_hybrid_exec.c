@@ -2325,7 +2325,7 @@ static bool try_setup_scratch_hybrid_tile(
             (wsplit_env > 0) &&
             dev->ane_info.timeline_multibank_supported &&
             dev->opaque_timeline_supported &&
-            (((plan.out_w + 1U) / 2U) > 1024U) &&
+            (((plan.out_w + 1U) / 2U) > 1280U) &&
             !(explicit_hwx && explicit_hwx[0] != '\0' && wsplit_env != 2);
 
         if (allow_wsplit) {
@@ -2644,18 +2644,19 @@ static bool try_setup_gpu_fp16(
 static float default_tile_gpu_fraction_for_cores(uint32_t gpu_cores) {
     /*
      * H16 ANE throughput is fixed across base/Pro/Max SKUs while Borealis GPU
-     * throughput scales with core count. Calibrated on M4 Max (32c -> 0.80);
-     * scale down on Pro/base GPUs so the slower GPU does not stay bottlenecked
-     * while the ANE sits underloaded.
+     * throughput scales with core count. With Wave-4 BDA + Winograd F(2x2,3x3)
+     * cmat shaders, 20c M4 Pro finishes the full GPU U-Net in ~3.00 ms @ 1080p
+     * and ~5.21 ms @ 1440p vs ~8.4/16.4 ms on H16 ANE, balancing GPU || ANE
+     * around gpu_fraction=0.75 (0.80 on >=30c Max/Ultra).
      */
     if (gpu_cores >= 30U) {
         return 0.80f;
     }
     if (gpu_cores >= 24U) {
-        return 0.70f;
+        return 0.78f;
     }
     if (gpu_cores >= 16U) {
-        return 0.50f;
+        return 0.75f;
     }
     return 0.35f;
 }
