@@ -6686,10 +6686,11 @@ static void test_postpass_cmat_layer_e2e_routes(void) {
     free(spv);
 
     pthread_rwlock_rdlock(&dd->handle_lock);
-    bool fast_is_fp8 = true;
-    VkPipeline fast_pp_pipe = layer_find_postpass_fast_pipeline_locked(dd, orig_pp_pipe, &fast_is_fp8);
+    TrackedCompanionKind ckind = TRACKED_COMPANION_NONE;
+    VkPipeline fast_pp_pipe = layer_find_postpass_fast_pipeline_locked(dd, orig_pp_pipe, &ckind);
     pthread_rwlock_unlock(&dd->handle_lock);
-    CHECK(fast_pp_pipe != VK_NULL_HANDLE && fast_pp_pipe != orig_pp_pipe && !fast_is_fp8);
+    CHECK(fast_pp_pipe != VK_NULL_HANDLE && fast_pp_pipe != orig_pp_pipe &&
+          ckind == TRACKED_COMPANION_POSTPASS_INT8);
     CHECK(dd->hybrid.b_head_meta.valid && dd->hybrid.head_meta_bda != 0ULL);
 
     VkCommandBuffer cmd = VK_NULL_HANDLE;

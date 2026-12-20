@@ -235,6 +235,20 @@ typedef struct VkHybridExecState {
     uint32_t        head_meta_cached_w_m1;
     uint32_t        head_meta_cached_h_m1;
 
+    /* Native FP16 cmat-8x8 prepass stem BDA output (32 B/S1-px) + 64-byte indirect metadata block */
+    VkHybridBuffer  b_prepass_meta;
+    uint64_t        prepass_meta_bda;
+    VkHybridBuffer  b_prepass_s1;
+    uint64_t        prepass_s1_bda;
+    uint64_t        cap_prepass_s1_bytes;
+    bool            prepass_bda_armed;
+    uint32_t        prepass_armed_s1_w;
+    uint32_t        prepass_armed_s1_h;
+    bool            prepass_meta_cached;
+    uint64_t        prepass_meta_cached_bda;
+    uint32_t        prepass_meta_cached_w;
+    uint32_t        prepass_meta_cached_h;
+
     /* Static descriptor sets referencing internal scratch + weight slices */
     VkDescriptorSet ds_e1_b0;
     VkDescriptorSet ds_e1_b1;
@@ -303,6 +317,21 @@ uint32_t vk_hybrid_capability_bits(const struct DeviceData *dev);
 /* Lazily allocate 64B indirect metadata BDA block for patched postpass shaders (0 on failure) */
 uint64_t vk_hybrid_ensure_postpass_meta(struct DeviceData *dev);
 
+/* Lazily allocate 64B indirect metadata BDA block for patched prepass shaders (0 on failure) */
+uint64_t vk_hybrid_ensure_prepass_meta(struct DeviceData *dev);
+
+/* Arm native 8x8 FP16 prepass BDA output buffer for (s1_w, s1_h) after sentinel confirms layout */
+bool vk_hybrid_arm_prepass_s1(struct DeviceData *dev, uint32_t s1_w, uint32_t s1_h);
+
+/* Check if prepass BDA is armed for (groupCountX*32, groupCountY) and emit meta update if needed */
+bool vk_hybrid_try_prepare_prepass_cmd(
+    struct DeviceData *dev,
+    VkCommandBuffer cmd,
+    uint32_t group_count_x,
+    uint32_t group_count_y,
+    uint32_t *out_s1_w,
+    uint32_t *out_s1_h);
+
 /* Ensure cmat-8x8 postpass head pipelines, weights, metadata, and BDA head buffer are ready */
 bool vk_hybrid_ensure_postpass_head_ready(
     struct DeviceData *dev,
@@ -335,6 +364,7 @@ bool vk_hybrid_record_gpu_unet_cmd(
     uint32_t out_y_limit,
     bool write_status,
     bool skip_pre_barrier,
+    bool prepass_bda,
     bool postpass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const struct Fsr4AneBoundResources *res,
@@ -347,6 +377,7 @@ bool vk_hybrid_record_tile_pack_cmd(
     const struct VkAneBankState *bank,
     bool acquire_in_foreign,
     uint32_t qf,
+    bool prepass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const Fsr4AneGeometry *ane_geom,
     const fsr4_tile_plan_t *plan,
@@ -375,6 +406,7 @@ bool vk_hybrid_record_tile_pack_wsplit_cmd(
     const struct VkAneBankState *bank_right,
     bool acquire_right_foreign,
     uint32_t qf,
+    bool prepass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const VkHybridRoutePlan *route,
     const struct Fsr4AneBoundResources *res,
@@ -401,6 +433,7 @@ bool vk_hybrid_record_scale1_enc_cmd(
     const struct VkAneBankState *bank,
     bool acquire_in_foreign,
     uint32_t qf,
+    bool prepass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const Fsr4AneGeometry *ane_geom,
     const struct Fsr4AneBoundResources *res,
@@ -426,6 +459,7 @@ bool vk_hybrid_record_scratch_pure_pack_cmd(
     const struct VkAneBankState *bank,
     bool acquire_in_foreign,
     uint32_t qf,
+    bool prepass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const Fsr4AneGeometry *ane_geom,
     const struct Fsr4AneBoundResources *res,

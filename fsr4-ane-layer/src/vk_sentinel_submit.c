@@ -1090,6 +1090,36 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
                               : commandBuffer;
 
     if (groupCountX != 1U || groupCountY != 1U || groupCountZ != 1U) {
+        if (!cb->split_active && !cb->has_sentinel && !cb->prepass_intercepted &&
+            dev->cmat_prepass_enabled &&
+            cb->bound_pipelines[1] != VK_NULL_HANDLE &&
+            groupCountZ == 1U && dev->vt.CmdBindPipeline) {
+            VkPipeline orig_pipe = cb->bound_pipelines[1];
+            TrackedCompanionKind ckind = TRACKED_COMPANION_NONE;
+            pthread_rwlock_rdlock(&dev->handle_lock);
+            VkPipeline fast_pipe = layer_find_postpass_fast_pipeline_locked(dev, orig_pipe, &ckind);
+            pthread_rwlock_unlock(&dev->handle_lock);
+            if (fast_pipe != VK_NULL_HANDLE && ckind == TRACKED_COMPANION_PREPASS_FP8) {
+                cb->saw_prepass_pipeline = true;
+                uint32_t pre_w = 0U, pre_h = 0U;
+                if (vk_hybrid_try_prepare_prepass_cmd(
+                        dev, dst, groupCountX, groupCountY, &pre_w, &pre_h)) {
+                    dev->vt.CmdBindPipeline(dst, VK_PIPELINE_BIND_POINT_COMPUTE, fast_pipe);
+                    dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
+                    dev->vt.CmdBindPipeline(dst, VK_PIPELINE_BIND_POINT_COMPUTE, orig_pipe);
+                    cb->prepass_intercepted = true;
+                    cb->prepass_s1_w = pre_w;
+                    cb->prepass_s1_h = pre_h;
+                    cb->has_prior_cmds = true;
+                    static _Atomic uint32_t logged_pre_intercept = 0U;
+                    if (atomic_exchange(&logged_pre_intercept, 1U) == 0U) {
+                        layer_log_info("Intercepted FSR4 3-scale FP8 WMMA prepass dispatch (%ux%u, s1=%ux%u)",
+                                       groupCountX, groupCountY, pre_w, pre_h);
+                    }
+                    return;
+                }
+            }
+        }
         if (cb->split_active) {
             cb->split_post_has_cmds = true;
             if (cb->has_sentinel && !cb->postpass_intercepted &&
@@ -1098,12 +1128,15 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
                 cb->bound_pipelines[1] != VK_NULL_HANDLE &&
                 groupCountZ == 1U && dev->vt.CmdBindPipeline) {
                 VkPipeline orig_pipe = cb->bound_pipelines[1];
-                bool fast_is_fp8 = false;
+                TrackedCompanionKind ckind = TRACKED_COMPANION_NONE;
                 pthread_rwlock_rdlock(&dev->handle_lock);
                 VkPipeline fast_pipe = layer_find_postpass_fast_pipeline_locked(
-                    dev, orig_pipe, &fast_is_fp8);
+                    dev, orig_pipe, &ckind);
                 pthread_rwlock_unlock(&dev->handle_lock);
-                if (fast_pipe != VK_NULL_HANDLE) {
+                if (fast_pipe != VK_NULL_HANDLE &&
+                    (ckind == TRACKED_COMPANION_POSTPASS_INT8 ||
+                     ckind == TRACKED_COMPANION_POSTPASS_FP8)) {
+                    bool fast_is_fp8 = (ckind == TRACKED_COMPANION_POSTPASS_FP8);
                     uint32_t s1_w = (cb->sentinel_hdr.width + 1U) / 2U;
                     uint32_t s1_h = (cb->sentinel_hdr.height + 1U) / 2U;
                     uint32_t s1_h_even = cb->sentinel_hdr.height / 2U;
@@ -1297,7 +1330,13 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
 
     dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
 
-    (void)layer_try_begin_cmd_post_split(dev, cb);
+    if (layer_try_begin_cmd_post_split(dev, cb) &&
+        (hdr.flags & FSR4_ANE_FLAG_SCRATCH_POST_STEM) != 0U &&
+        cb->saw_prepass_pipeline && dev->cmat_prepass_enabled) {
+        uint32_t s1_w = (hdr.width + 1U) / 2U;
+        uint32_t s1_h = (hdr.height + 1U) / 2U;
+        (void)vk_hybrid_arm_prepass_s1(dev, s1_w, s1_h);
+    }
 }
 
 static bool should_intercept_cb(const TrackedCommandBuffer *cb) {
@@ -1546,10 +1585,15 @@ static bool prepare_gpu_fp16_submit(
         return false;
     }
 
+    uint32_t s1_w = (sentinel_cb->sentinel_hdr.width + 1U) / 2U;
+    uint32_t s1_h = (sentinel_cb->sentinel_hdr.height + 1U) / 2U;
+    bool prepass_bda = sentinel_cb->prepass_intercepted &&
+                       sentinel_cb->prepass_s1_w == s1_w &&
+                       sentinel_cb->prepass_s1_h == s1_h;
     VkCommandBuffer cmd_gpu = VK_NULL_HANDLE;
     if (!vk_hybrid_record_gpu_unet_cmd(
             dev, hslot, qf, 0U, sentinel_cb->sentinel_hdr.height, 0U, true, false,
-            sentinel_cb->postpass_intercepted,
+            prepass_bda, sentinel_cb->postpass_intercepted,
             &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_res, &cmd_gpu)) {
         return false;
     }
@@ -1684,10 +1728,15 @@ static bool prepare_sentinel_submit(
     pthread_mutex_unlock(&dev->ane_lock);
 
     /* 4. Record hybrid / scratch-post-stem GPU command buffers OUTSIDE ane_lock (strict lock hierarchy) */
+    uint32_t s1_w_cb = (sentinel_cb->sentinel_hdr.width + 1U) / 2U;
+    uint32_t s1_h_cb = (sentinel_cb->sentinel_hdr.height + 1U) / 2U;
+    bool prepass_bda = sentinel_cb->prepass_intercepted &&
+                       sentinel_cb->prepass_s1_w == s1_w_cb &&
+                       sentinel_cb->prepass_s1_h == s1_h_cb;
     bool postpass_bda = sentinel_cb->postpass_intercepted;
     if (rec_ok && route == VK_HYBRID_ROUTE_PURE_ANE && is_scratch_post_stem) {
         rec_ok = vk_hybrid_record_scratch_pure_pack_cmd(
-            dev, slot_idx, &bank_copy, bank_copy.in_foreign, qf,
+            dev, slot_idx, &bank_copy, bank_copy.in_foreign, qf, prepass_bda,
             &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_route.ane_geom,
             &sentinel_cb->sentinel_res, &cmd_s1);
         if (rec_ok) {
@@ -1702,12 +1751,12 @@ static bool prepare_sentinel_submit(
             dev, slot_idx,
             &bank_copy, bank_copy.in_foreign,
             &bank_right_copy, bank_right_copy.in_foreign,
-            qf, &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_route,
+            qf, prepass_bda, &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_route,
             &sentinel_cb->sentinel_res, &cmd_s1);
         if (rec_ok) {
             rec_ok = vk_hybrid_record_gpu_unet_cmd(
                 dev, slot_idx, qf, tp->gpu.in_y, tp->gpu.padded_h, tp->split_y, false,
-                is_scratch_post_stem, postpass_bda,
+                is_scratch_post_stem, prepass_bda, postpass_bda,
                 &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_res, &cmd_gpu);
         }
         if (rec_ok) {
@@ -1719,13 +1768,13 @@ static bool prepare_sentinel_submit(
     } else if (rec_ok && route == VK_HYBRID_ROUTE_HYBRID_TILE) {
         const fsr4_tile_plan_t *tp = &sentinel_cb->sentinel_route.tile_plan;
         rec_ok = vk_hybrid_record_tile_pack_cmd(
-            dev, slot_idx, &bank_copy, bank_copy.in_foreign, qf,
+            dev, slot_idx, &bank_copy, bank_copy.in_foreign, qf, prepass_bda,
             &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_route.ane_geom,
             tp, &sentinel_cb->sentinel_res, &cmd_s1);
         if (rec_ok) {
             rec_ok = vk_hybrid_record_gpu_unet_cmd(
                 dev, slot_idx, qf, tp->gpu.in_y, tp->gpu.padded_h, tp->split_y, false,
-                is_scratch_post_stem, postpass_bda,
+                is_scratch_post_stem, prepass_bda, postpass_bda,
                 &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_res, &cmd_gpu);
         }
         if (rec_ok) {
@@ -1736,7 +1785,7 @@ static bool prepare_sentinel_submit(
         }
     } else if (rec_ok && route == VK_HYBRID_ROUTE_HYBRID_SCALE1) {
         rec_ok = vk_hybrid_record_scale1_enc_cmd(
-            dev, slot_idx, bank_idx, &bank_copy, bank_copy.in_foreign, qf,
+            dev, slot_idx, bank_idx, &bank_copy, bank_copy.in_foreign, qf, prepass_bda,
             &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_route.ane_geom,
             &sentinel_cb->sentinel_res, &cmd_s1);
         if (rec_ok) {

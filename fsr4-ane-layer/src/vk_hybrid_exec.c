@@ -1983,6 +1983,19 @@ void vk_hybrid_exec_destroy(DeviceData *dev) {
     hs->head_meta_cached_w_m1 = 0U;
     hs->head_meta_cached_h_m1 = 0U;
 
+    hybrid_buf_destroy(dev, &hs->b_prepass_meta);
+    hybrid_buf_destroy(dev, &hs->b_prepass_s1);
+    hs->prepass_meta_bda = 0ULL;
+    hs->prepass_s1_bda = 0ULL;
+    hs->cap_prepass_s1_bytes = 0ULL;
+    hs->prepass_bda_armed = false;
+    hs->prepass_armed_s1_w = 0U;
+    hs->prepass_armed_s1_h = 0U;
+    hs->prepass_meta_cached = false;
+    hs->prepass_meta_cached_bda = 0ULL;
+    hs->prepass_meta_cached_w = 0U;
+    hs->prepass_meta_cached_h = 0U;
+
     if (hs->cmd_pool != VK_NULL_HANDLE && dev->vt.DestroyCommandPool) {
         dev->vt.DestroyCommandPool(dev->device, hs->cmd_pool, NULL);
         hs->cmd_pool = VK_NULL_HANDLE;
@@ -2072,6 +2085,147 @@ uint64_t vk_hybrid_ensure_postpass_meta(DeviceData *dev) {
     uint64_t bda = hs->head_meta_bda;
     pthread_mutex_unlock(&hs->lock);
     return bda;
+}
+
+uint64_t vk_hybrid_ensure_prepass_meta(DeviceData *dev) {
+    if (!dev || !dev->cmat_prepass_enabled || !dev->bda_supported || !dev->hybrid.lock_init) {
+        return 0ULL;
+    }
+    VkHybridExecState *hs = &dev->hybrid;
+    pthread_mutex_lock(&hs->lock);
+    if (!hs->b_prepass_meta.valid) {
+        if (!hybrid_buf_create_bda(
+                dev, sizeof(Fsr4PrepassMeta),
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0U,
+                &hs->b_prepass_meta, &hs->prepass_meta_bda)) {
+            pthread_mutex_unlock(&hs->lock);
+            return 0ULL;
+        }
+        hs->prepass_meta_cached = false;
+    }
+    uint64_t bda = hs->prepass_meta_bda;
+    pthread_mutex_unlock(&hs->lock);
+    return bda;
+}
+
+bool vk_hybrid_arm_prepass_s1(DeviceData *dev, uint32_t s1_w, uint32_t s1_h) {
+    if (!dev || !dev->cmat_prepass_enabled || !dev->bda_supported || !dev->hybrid.lock_init ||
+        s1_w == 0U || s1_h == 0U || (s1_w & 31U) != 0U || (s1_h & 3U) != 0U) {
+        return false;
+    }
+    if (vk_hybrid_ensure_prepass_meta(dev) == 0ULL) {
+        return false;
+    }
+
+    uint64_t need_bytes = (uint64_t)s1_w * (uint64_t)s1_h * 32ULL;
+    VkHybridExecState *hs = &dev->hybrid;
+    pthread_mutex_lock(&hs->lock);
+    if (!hs->pipelines_ready || !hs->use_cmat_bda || !hs->b_prepass_meta.valid) {
+        pthread_mutex_unlock(&hs->lock);
+        return false;
+    }
+    if (hs->b_prepass_s1.valid && hs->cap_prepass_s1_bytes >= need_bytes) {
+        hs->prepass_armed_s1_w = s1_w;
+        hs->prepass_armed_s1_h = s1_h;
+        hs->prepass_bda_armed = true;
+        pthread_mutex_unlock(&hs->lock);
+        return true;
+    }
+    pthread_mutex_unlock(&hs->lock);
+
+    drain_all_gpu_slots_unlocked(dev);
+
+    pthread_mutex_lock(&hs->lock);
+    if (!hs->b_prepass_s1.valid || hs->cap_prepass_s1_bytes < need_bytes) {
+        hybrid_buf_destroy(dev, &hs->b_prepass_s1);
+        hs->prepass_s1_bda = 0ULL;
+        hs->cap_prepass_s1_bytes = 0ULL;
+        hs->prepass_meta_cached = false;
+        for (uint32_t i = 0U; i < HYBRID_FRAME_SLOTS; ++i) {
+            hs->slots[i].ds_scratch_unpack_gpu_cache.valid = false;
+            hs->slots[i].ds_scratch_unpack_ane_cache.valid = false;
+            hs->slots[i].ds_scratch_unpack_ane_r_cache.valid = false;
+        }
+        if (!hybrid_buf_create_bda(
+                dev, need_bytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0U,
+                &hs->b_prepass_s1, &hs->prepass_s1_bda)) {
+            hs->prepass_bda_armed = false;
+            pthread_mutex_unlock(&hs->lock);
+            layer_log_err("Failed to allocate prepass BDA S1 buffer (%llu bytes)",
+                          (unsigned long long)need_bytes);
+            return false;
+        }
+        hs->cap_prepass_s1_bytes = need_bytes;
+    }
+    hs->prepass_armed_s1_w = s1_w;
+    hs->prepass_armed_s1_h = s1_h;
+    hs->prepass_bda_armed = true;
+    pthread_mutex_unlock(&hs->lock);
+    return true;
+}
+
+bool vk_hybrid_try_prepare_prepass_cmd(
+    DeviceData *dev,
+    VkCommandBuffer cmd,
+    uint32_t group_count_x,
+    uint32_t group_count_y,
+    uint32_t *out_s1_w,
+    uint32_t *out_s1_h)
+{
+    if (!dev || !dev->cmat_prepass_enabled || !dev->hybrid.lock_init ||
+        group_count_x == 0U || group_count_y == 0U) {
+        return false;
+    }
+    VkHybridExecState *hs = &dev->hybrid;
+    uint32_t cand_w = group_count_x * 32U;
+    uint32_t cand_h = group_count_y;
+
+    pthread_mutex_lock(&hs->lock);
+    if (!hs->prepass_bda_armed || !hs->use_cmat_bda ||
+        !hs->b_prepass_meta.valid || !hs->b_prepass_s1.valid ||
+        hs->prepass_armed_s1_w != cand_w || hs->prepass_armed_s1_h != cand_h) {
+        pthread_mutex_unlock(&hs->lock);
+        return false;
+    }
+    if (!hs->prepass_meta_cached ||
+        hs->prepass_meta_cached_bda != hs->prepass_s1_bda ||
+        hs->prepass_meta_cached_w != cand_w ||
+        hs->prepass_meta_cached_h != cand_h) {
+        if (!dev->vt.CmdUpdateBuffer) {
+            pthread_mutex_unlock(&hs->lock);
+            return false;
+        }
+        Fsr4PrepassMeta meta;
+        memset(&meta, 0, sizeof(meta));
+        meta.s1_bda = hs->prepass_s1_bda;
+        meta.s1_w   = cand_w;
+        meta.s1_h   = cand_h;
+        meta.magic  = FSR4_PREPASS_META_MAGIC;
+        dev->vt.CmdUpdateBuffer(cmd, hs->b_prepass_meta.buffer, 0U, sizeof(meta), &meta);
+        if (dev->vt.CmdPipelineBarrier) {
+            VkMemoryBarrier mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            dev->vt.CmdPipelineBarrier(
+                cmd,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 1U, &mb, 0, NULL, 0, NULL);
+        }
+        hs->prepass_meta_cached = true;
+        hs->prepass_meta_cached_bda = meta.s1_bda;
+        hs->prepass_meta_cached_w = cand_w;
+        hs->prepass_meta_cached_h = cand_h;
+    }
+    pthread_mutex_unlock(&hs->lock);
+    if (out_s1_w) *out_s1_w = cand_w;
+    if (out_s1_h) *out_s1_h = cand_h;
+    return true;
 }
 
 bool vk_hybrid_ensure_postpass_head_ready(
@@ -3680,6 +3834,7 @@ static bool rec_scratch_unpack_x(
     const VkHybridExecState *hs,
     VkDescriptorSet ds,
     VkHybridScratchDsCache *ds_cache,
+    bool prepass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const Fsr4AneBoundResources *res,
     uint32_t strip_x0,
@@ -3697,9 +3852,16 @@ static bool rec_scratch_unpack_x(
         return false;
     }
 
+    bool use_prepass = prepass_bda && hs->b_prepass_s1.valid;
     VkDescriptorBufferInfo bi[3];
     uint32_t src_base_u32 = 0U;
-    make_aligned_ssbo_binding(dev, res->in_buffer, res->in_offset, res->in_range, &bi[0], &src_base_u32);
+    if (use_prepass) {
+        bi[0].buffer = hs->b_prepass_s1.buffer;
+        bi[0].offset = 0U;
+        bi[0].range = VK_WHOLE_SIZE;
+    } else {
+        make_aligned_ssbo_binding(dev, res->in_buffer, res->in_offset, res->in_range, &bi[0], &src_base_u32);
+    }
     bi[1].buffer = (dst_packed != VK_NULL_HANDLE) ? dst_packed : hs->b_dummy.buffer;
     bi[1].offset = 0U;
     bi[1].range = VK_WHOLE_SIZE;
@@ -3715,11 +3877,11 @@ static bool rec_scratch_unpack_x(
     pc.dst_w = dst_w;
     pc.dst_h = dst_h;
     pc.strip_y0 = strip_y0;
-    pc.pad_x = slay.pad_x;
-    pc.pad_y = slay.pad_y;
-    pc.src_row_stride_u32 = slay.row_stride_bytes / 4U;
+    pc.pad_x = use_prepass ? 0U : slay.pad_x;
+    pc.pad_y = use_prepass ? 0U : slay.pad_y;
+    pc.src_row_stride_u32 = use_prepass ? (slay.s1_w * 8U) : (slay.row_stride_bytes / 4U);
     pc.src_base_u32 = src_base_u32;
-    pc.elem_fmt = slay.elem_fmt;
+    pc.elem_fmt = use_prepass ? 1U : slay.elem_fmt;
     pc.out_mode = out_mode;
     pc.dst_row_stride_f16 = dst_row_stride_f16;
     pc.dst_plane_stride_f16 = dst_plane_stride_f16;
@@ -3742,6 +3904,7 @@ static bool rec_scratch_unpack(
     const VkHybridExecState *hs,
     VkDescriptorSet ds,
     VkHybridScratchDsCache *ds_cache,
+    bool prepass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const Fsr4AneBoundResources *res,
     uint32_t strip_y0,
@@ -3754,7 +3917,7 @@ static bool rec_scratch_unpack(
     uint32_t dst_plane_stride_f16)
 {
     return rec_scratch_unpack_x(
-        dev, cmd, hs, ds, ds_cache, hdr, res, 0U, strip_y0, dst_w, dst_h,
+        dev, cmd, hs, ds, ds_cache, prepass_bda, hdr, res, 0U, strip_y0, dst_w, dst_h,
         out_mode, dst_packed, dst_planar, dst_row_stride_f16, dst_plane_stride_f16);
 }
 
@@ -4232,6 +4395,7 @@ bool vk_hybrid_record_gpu_unet_cmd(
     uint32_t out_y_limit,
     bool write_status,
     bool skip_pre_barrier,
+    bool prepass_bda,
     bool postpass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const Fsr4AneBoundResources *res,
@@ -4269,10 +4433,13 @@ bool vk_hybrid_record_gpu_unet_cmd(
     }
 
     /* 1..2. Entry + Scale 1 Encoder b0:
+     *   - Scratch + prepass BDA: direct packed FP16 BDA read from b_prepass_s1 (0 FP8 decode!)
      *   - Scratch + cmat: fused scratch_unpack + e1_b0 (skips b_s1_a write/read + 1 barrier!)
      *   - Scratch + scalar: standalone fsr4_scratch_unpack -> e1_b0
      *   - Image mode: fused S2D + Stem -> e1_b0 */
-    if (is_scratch && hs->use_cmat) {
+    if (is_scratch && prepass_bda && strip_in_y == 0U && hs->use_cmat_bda && hs->b_prepass_s1.valid) {
+        rec_s1_blk(dev, cmd, hs, hs->ds_e1_b0, hs->b_prepass_s1.bda, FSR4_GPU_SLICE_E1_B0, hs->b_s1_b.bda, w1, h1);
+    } else if (is_scratch && hs->use_cmat) {
         if (!rec_s1_scratch_in(dev, cmd, hs, sl->ds_s1_scratch_in, &sl->ds_s1_scratch_in_cache,
                                hdr, res, strip_in_y / 2U, w1, h1)) {
             pthread_mutex_unlock(&hs->lock);
@@ -4280,7 +4447,7 @@ bool vk_hybrid_record_gpu_unet_cmd(
         }
     } else if (is_scratch) {
         if (!rec_scratch_unpack(dev, cmd, hs, sl->ds_scratch_unpack_gpu, &sl->ds_scratch_unpack_gpu_cache,
-                                hdr, res, strip_in_y / 2U, w1, h1, 0U,
+                                prepass_bda, hdr, res, strip_in_y / 2U, w1, h1, 0U,
                                 hs->b_s1_a.buffer, VK_NULL_HANDLE, 0U, 0U)) {
             pthread_mutex_unlock(&hs->lock);
             return false;
@@ -4438,6 +4605,7 @@ bool vk_hybrid_record_tile_pack_cmd(
     const VkAneBankState *bank,
     bool acquire_in_foreign,
     uint32_t qf,
+    bool prepass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const Fsr4AneGeometry *ane_geom,
     const fsr4_tile_plan_t *plan,
@@ -4475,7 +4643,7 @@ bool vk_hybrid_record_tile_pack_cmd(
                                 ane_geom->grid_w, ane_geom->grid_h,
                                 plan->ane.scale1.row_stride_f16, &row_f16, &plane_f16);
         if (!rec_scratch_unpack(dev, cmd, hs, sl->ds_scratch_unpack_ane, &sl->ds_scratch_unpack_ane_cache,
-                                hdr, res, plan->ane.in_y / 2U, ane_geom->grid_w, ane_geom->grid_h, 1U,
+                                prepass_bda, hdr, res, plan->ane.in_y / 2U, ane_geom->grid_w, ane_geom->grid_h, 1U,
                                 VK_NULL_HANDLE, bank->in_gpu.buffer, row_f16, plane_f16)) {
             pthread_mutex_unlock(&hs->lock);
             return false;
@@ -4714,6 +4882,7 @@ bool vk_hybrid_record_tile_pack_wsplit_cmd(
     const VkAneBankState *bank_right,
     bool acquire_right_foreign,
     uint32_t qf,
+    bool prepass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const VkHybridRoutePlan *route,
     const Fsr4AneBoundResources *res,
@@ -4757,13 +4926,13 @@ bool vk_hybrid_record_tile_pack_wsplit_cmd(
     /* Left half: x in [0, half_w) -> bank_left */
     bool ok = rec_scratch_unpack_x(
         dev, cmd, hs, sl->ds_scratch_unpack_ane, &sl->ds_scratch_unpack_ane_cache,
-        hdr, res, 0U, strip_y0, route->wsplit_half_w, ane_geom->grid_h, 1U,
+        prepass_bda, hdr, res, 0U, strip_y0, route->wsplit_half_w, ane_geom->grid_h, 1U,
         VK_NULL_HANDLE, bank_left->in_gpu.buffer, row_f16, plane_f16);
     /* Right half: x in [right_in_x0, right_in_x0 + half_w) -> bank_right */
     if (ok) {
         ok = rec_scratch_unpack_x(
             dev, cmd, hs, sl->ds_scratch_unpack_ane_r, &sl->ds_scratch_unpack_ane_r_cache,
-            hdr, res, route->wsplit_right_in_x0, strip_y0, route->wsplit_half_w, ane_geom->grid_h, 1U,
+            prepass_bda, hdr, res, route->wsplit_right_in_x0, strip_y0, route->wsplit_half_w, ane_geom->grid_h, 1U,
             VK_NULL_HANDLE, bank_right->in_gpu.buffer, row_f16, plane_f16);
     }
     if (!ok) {
@@ -4914,6 +5083,7 @@ bool vk_hybrid_record_scale1_enc_cmd(
     const VkAneBankState *bank,
     bool acquire_in_foreign,
     uint32_t qf,
+    bool prepass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const Fsr4AneGeometry *ane_geom,
     const Fsr4AneBoundResources *res,
@@ -4966,7 +5136,9 @@ bool vk_hybrid_record_scale1_enc_cmd(
     write_ds_ssbos(dev, sl->ds_s1_down_ane, bi_dn, 3U);
 
     /* 1..2. Entry + S1 Enc b0 */
-    if (is_scratch && hs->use_cmat) {
+    if (is_scratch && prepass_bda && hs->use_cmat_bda && hs->b_prepass_s1.valid) {
+        rec_s1_blk(dev, cmd, hs, hs->ds_e1_b0, hs->b_prepass_s1.bda, FSR4_GPU_SLICE_E1_B0, hs->b_s1_b.bda, s1_w, s1_h);
+    } else if (is_scratch && hs->use_cmat) {
         if (!rec_s1_scratch_in(dev, cmd, hs, sl->ds_s1_scratch_in, &sl->ds_s1_scratch_in_cache,
                                hdr, res, 0U, s1_w, s1_h)) {
             pthread_mutex_unlock(&hs->lock);
@@ -4974,7 +5146,7 @@ bool vk_hybrid_record_scale1_enc_cmd(
         }
     } else if (is_scratch) {
         if (!rec_scratch_unpack(dev, cmd, hs, sl->ds_scratch_unpack_gpu, &sl->ds_scratch_unpack_gpu_cache,
-                                hdr, res, 0U, s1_w, s1_h, 0U,
+                                prepass_bda, hdr, res, 0U, s1_w, s1_h, 0U,
                                 hs->b_s1_a.buffer, VK_NULL_HANDLE, 0U, 0U)) {
             pthread_mutex_unlock(&hs->lock);
             return false;
@@ -5206,6 +5378,7 @@ bool vk_hybrid_record_scratch_pure_pack_cmd(
     const VkAneBankState *bank,
     bool acquire_in_foreign,
     uint32_t qf,
+    bool prepass_bda,
     const Fsr4AneSentinelHeader *hdr,
     const Fsr4AneGeometry *ane_geom,
     const Fsr4AneBoundResources *res,
@@ -5241,7 +5414,7 @@ bool vk_hybrid_record_scratch_pure_pack_cmd(
                             row_f16, &row_f16, &plane_f16);
 
     if (!rec_scratch_unpack(dev, cmd, hs, sl->ds_scratch_unpack_ane, &sl->ds_scratch_unpack_ane_cache,
-                            hdr, res, 0U, ane_geom->grid_w, ane_geom->grid_h, 1U,
+                            prepass_bda, hdr, res, 0U, ane_geom->grid_w, ane_geom->grid_h, 1U,
                             VK_NULL_HANDLE, bank->in_gpu.buffer, row_f16, plane_f16)) {
         pthread_mutex_unlock(&hs->lock);
         return false;

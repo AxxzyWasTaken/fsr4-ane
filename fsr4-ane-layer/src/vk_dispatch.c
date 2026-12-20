@@ -492,6 +492,10 @@ static void reset_cmd_buf_state(TrackedCommandBuffer *cb) {
     memset(cb->bound_sets, 0, sizeof(cb->bound_sets));
     memset(cb->push_bindings, 0, sizeof(cb->push_bindings));
     cb->has_sentinel = false;
+    cb->saw_prepass_pipeline = false;
+    cb->prepass_intercepted = false;
+    cb->prepass_s1_w = 0U;
+    cb->prepass_s1_h = 0U;
     cb->postpass_intercepted = false;
     cb->sentinel_program_gen = 0;
     memset(&cb->sentinel_route, 0, sizeof(cb->sentinel_route));
@@ -1962,6 +1966,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
     dev->cmat_postpass_enabled =
         dev->gpu_cmat_f16_8x8 && dev->bda_supported &&
         dev->shader_int64_supported && !cmat_pp_disabled;
+    const char *cmat_pre_env = getenv("AURORA_FSR4_CMAT_PREPASS");
+    bool cmat_pre_disabled = (cmat_pre_env && cmat_pre_env[0] == '0');
+    dev->cmat_prepass_enabled =
+        dev->gpu_cmat_f16_8x8 && dev->bda_supported &&
+        dev->shader_int64_supported && !cmat_pre_disabled;
     dev->timeline_semaphore_enabled = en_tl && (dev->vt.WaitSemaphores != NULL);
 
     if (inst && inst->vt.GetPhysicalDeviceMemoryProperties) {
@@ -2715,9 +2724,9 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyImage(
 VkPipeline layer_find_postpass_fast_pipeline_locked(
     DeviceData *dev,
     VkPipeline orig_pipe,
-    bool *out_is_fp8_cmat) {
-    if (out_is_fp8_cmat) {
-        *out_is_fp8_cmat = false;
+    TrackedCompanionKind *out_kind) {
+    if (out_kind) {
+        *out_kind = TRACKED_COMPANION_NONE;
     }
     if (!dev || orig_pipe == VK_NULL_HANDLE) {
         return VK_NULL_HANDLE;
@@ -2726,8 +2735,8 @@ VkPipeline layer_find_postpass_fast_pipeline_locked(
     TrackedPostpassPipeline *it = dev->postpass_pipes[b];
     while (it) {
         if (it->orig_pipe == orig_pipe) {
-            if (out_is_fp8_cmat) {
-                *out_is_fp8_cmat = it->is_fp8_cmat;
+            if (out_kind) {
+                *out_kind = it->kind;
             }
             return it->fast_pipe;
         }
@@ -2806,12 +2815,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateShaderModule(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     VkResult res = dev->vt.CreateShaderModule(device, pCreateInfo, pAllocator, pShaderModule);
-    if (res == VK_SUCCESS && dev->cmat_postpass_enabled &&
+    if (res == VK_SUCCESS && (dev->cmat_postpass_enabled || dev->cmat_prepass_enabled) &&
         pShaderModule && *pShaderModule != VK_NULL_HANDLE &&
         pCreateInfo && pCreateInfo->pCode &&
         pCreateInfo->codeSize >= 20U && (pCreateInfo->codeSize & 3U) == 0U) {
         size_t word_count = pCreateInfo->codeSize / 4U;
-        if (fsr4_postpass_spirv_is_candidate(pCreateInfo->pCode, word_count)) {
+        bool is_post = dev->cmat_postpass_enabled &&
+                       fsr4_postpass_spirv_is_candidate(pCreateInfo->pCode, word_count);
+        bool is_pre = !is_post && dev->cmat_prepass_enabled &&
+                      fsr4_prepass_spirv_is_candidate(pCreateInfo->pCode, word_count);
+        if (is_post || is_pre) {
             uint32_t *copy = (uint32_t *)malloc(pCreateInfo->codeSize);
             TrackedPostpassShader *ps = (TrackedPostpassShader *)calloc(1, sizeof(*ps));
             if (copy && ps) {
@@ -2819,6 +2832,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateShaderModule(
                 ps->module = *pShaderModule;
                 ps->words = copy;
                 ps->word_count = word_count;
+                ps->is_prepass = is_pre;
                 size_t b = hash_u64((uint64_t)(uintptr_t)*pShaderModule);
                 pthread_rwlock_wrlock(&dev->handle_lock);
                 ps->next = dev->postpass_shaders[b];
@@ -2879,7 +2893,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateComputePipelines(
     /* On warm Fossilize caches, vkd3d-proton probes pipelines via VK_EXT_shader_module_identifier
      * without passing SPIR-V. Return VK_PIPELINE_COMPILE_REQUIRED so vkd3d-proton falls back to
      * supplying SPIR-V, allowing us to detect & patch 3-scale INT8 postpass shaders cleanly. */
-    if (dev->cmat_postpass_enabled && createInfoCount > 0U && pCreateInfos && pPipelines) {
+    if ((dev->cmat_postpass_enabled || dev->cmat_prepass_enabled) &&
+        createInfoCount > 0U && pCreateInfos && pPipelines) {
         bool all_warm_id = true;
         for (uint32_t i = 0U; i < createInfoCount; ++i) {
             if (!ci_is_warm_module_id_lookup(&pCreateInfos[i])) {
@@ -2897,7 +2912,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateComputePipelines(
 
     VkResult res = dev->vt.CreateComputePipelines(
         device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
-    if (res != VK_SUCCESS || !dev->cmat_postpass_enabled ||
+    if (res != VK_SUCCESS || (!dev->cmat_postpass_enabled && !dev->cmat_prepass_enabled) ||
         !pCreateInfos || !pPipelines ||
         !dev->vt.CreateShaderModule || !dev->vt.DestroyShaderModule) {
         return res;
@@ -2911,6 +2926,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateComputePipelines(
         uint32_t *spv_copy = NULL;
         const uint32_t *src_words = NULL;
         size_t src_word_count = 0U;
+        bool is_prepass = false;
 
         if (ci->stage.module != VK_NULL_HANDLE) {
             size_t b = hash_u64((uint64_t)(uintptr_t)ci->stage.module);
@@ -2923,6 +2939,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateComputePipelines(
                         memcpy(spv_copy, ps->words, ps->word_count * sizeof(uint32_t));
                         src_words = spv_copy;
                         src_word_count = ps->word_count;
+                        is_prepass = ps->is_prepass;
                     }
                     break;
                 }
@@ -2932,10 +2949,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateComputePipelines(
         } else {
             const uint32_t *inline_w = NULL;
             size_t inline_n = 0U;
-            if (stage_has_inline_shader_module(&ci->stage, &inline_w, &inline_n) &&
-                fsr4_postpass_spirv_is_candidate(inline_w, inline_n)) {
-                src_words = inline_w;
-                src_word_count = inline_n;
+            if (stage_has_inline_shader_module(&ci->stage, &inline_w, &inline_n)) {
+                if (dev->cmat_postpass_enabled && fsr4_postpass_spirv_is_candidate(inline_w, inline_n)) {
+                    src_words = inline_w;
+                    src_word_count = inline_n;
+                    is_prepass = false;
+                } else if (dev->cmat_prepass_enabled && fsr4_prepass_spirv_is_candidate(inline_w, inline_n)) {
+                    src_words = inline_w;
+                    src_word_count = inline_n;
+                    is_prepass = true;
+                }
             }
         }
 
@@ -2944,17 +2967,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateComputePipelines(
             continue;
         }
 
-        uint64_t meta_bda = vk_hybrid_ensure_postpass_meta(dev);
+        uint64_t meta_bda = is_prepass
+                                ? vk_hybrid_ensure_prepass_meta(dev)
+                                : vk_hybrid_ensure_postpass_meta(dev);
         uint32_t *patched_words = NULL;
         size_t patched_word_count = 0U;
         Fsr4PostpassPatchStats stats;
         memset(&stats, 0, sizeof(stats));
 
         bool patched_ok = (meta_bda != 0ULL) &&
-            fsr4_postpass_spirv_patch(src_words, src_word_count, meta_bda,
-                                      &patched_words, &patched_word_count, &stats);
+            (is_prepass
+                 ? fsr4_prepass_spirv_patch(src_words, src_word_count, meta_bda,
+                                            &patched_words, &patched_word_count, &stats)
+                 : fsr4_postpass_spirv_patch(src_words, src_word_count, meta_bda,
+                                             &patched_words, &patched_word_count, &stats));
         if (!patched_ok) {
-            layer_log_info("Postpass candidate patch failed (meta_bda=%llu, words=%zu)",
+            layer_log_info("%s candidate patch failed (meta_bda=%llu, words=%zu)",
+                           is_prepass ? "Prepass" : "Postpass",
                            (unsigned long long)meta_bda, src_word_count);
         }
         if (patched_ok) {
@@ -3001,26 +3030,37 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateComputePipelines(
                     if (tp) {
                         tp->orig_pipe = pPipelines[i];
                         tp->fast_pipe = fast_pipe;
-                        tp->is_fp8_cmat = stats.is_fp8_cmat;
+                        tp->kind = is_prepass
+                                       ? TRACKED_COMPANION_PREPASS_FP8
+                                       : (stats.is_fp8_cmat ? TRACKED_COMPANION_POSTPASS_FP8
+                                                            : TRACKED_COMPANION_POSTPASS_INT8);
                         size_t b = hash_u64((uint64_t)(uintptr_t)pPipelines[i]);
                         pthread_rwlock_wrlock(&dev->handle_lock);
                         tp->next = dev->postpass_pipes[b];
                         dev->postpass_pipes[b] = tp;
                         pthread_rwlock_unlock(&dev->handle_lock);
-                        layer_log_info("Patched FSR4 3-scale %s postpass pipeline %p -> %p "
-                                       "(%s %u -> %u, words %u -> %u, stride=%u)",
-                                       stats.is_fp8_cmat ? "FP8 WMMA" : "INT8",
-                                       (void *)pPipelines[i], (void *)fast_pipe,
-                                       stats.is_fp8_cmat ? "CoopMatMulAdd" : "OpSDot",
-                                       stats.orig_sdot_count, stats.patched_sdot_count,
-                                       stats.orig_word_count, stats.patched_word_count,
-                                       stats.scratch_stride_u32);
+                        if (is_prepass) {
+                            layer_log_info("Patched FSR4 3-scale FP8 WMMA prepass pipeline %p -> %p "
+                                           "(CoopMatMulAdd %u -> %u, words %u -> %u)",
+                                           (void *)pPipelines[i], (void *)fast_pipe,
+                                           stats.orig_sdot_count, stats.patched_sdot_count,
+                                           stats.orig_word_count, stats.patched_word_count);
+                        } else {
+                            layer_log_info("Patched FSR4 3-scale %s postpass pipeline %p -> %p "
+                                           "(%s %u -> %u, words %u -> %u, stride=%u)",
+                                           stats.is_fp8_cmat ? "FP8 WMMA" : "INT8",
+                                           (void *)pPipelines[i], (void *)fast_pipe,
+                                           stats.is_fp8_cmat ? "CoopMatMulAdd" : "OpSDot",
+                                           stats.orig_sdot_count, stats.patched_sdot_count,
+                                           stats.orig_word_count, stats.patched_word_count,
+                                           stats.scratch_stride_u32);
+                        }
                     } else if (dev->vt.DestroyPipeline) {
                         dev->vt.DestroyPipeline(device, fast_pipe, NULL);
                     }
                 } else {
-                    layer_log_warn("Companion cmat-8x8 postpass pipeline creation failed (res=%d); keeping original",
-                                   (int)fres);
+                    layer_log_warn("Companion cmat-8x8 %s pipeline creation failed (res=%d); keeping original",
+                                   is_prepass ? "prepass" : "postpass", (int)fres);
                 }
             }
             free(patched_words);

@@ -376,19 +376,27 @@ typedef struct CachedImageView {
     struct CachedImageView  *next;
 } CachedImageView;
 
-/* Tracked candidate AMD FSR 4.1 3-scale INT8 postpass shader SPIR-V */
+/* Tracked candidate AMD FSR 4.1 3-scale postpass or FP8 prepass shader SPIR-V */
+typedef enum TrackedCompanionKind {
+    TRACKED_COMPANION_NONE          = 0,
+    TRACKED_COMPANION_POSTPASS_INT8 = 1,
+    TRACKED_COMPANION_POSTPASS_FP8  = 2,
+    TRACKED_COMPANION_PREPASS_FP8   = 3,
+} TrackedCompanionKind;
+
 typedef struct TrackedPostpassShader {
     VkShaderModule                module;
     uint32_t                     *words;
     size_t                        word_count;
+    bool                          is_prepass;
     struct TrackedPostpassShader *next;
 } TrackedPostpassShader;
 
-/* Tracked companion BDA-bypass compute pipeline for a 3-scale INT8/FP8 postpass pipeline */
+/* Tracked companion BDA-bypass compute pipeline for a 3-scale postpass or FP8 prepass pipeline */
 typedef struct TrackedPostpassPipeline {
     VkPipeline                      orig_pipe;
     VkPipeline                      fast_pipe;
-    bool                            is_fp8_cmat;
+    TrackedCompanionKind            kind;
     struct TrackedPostpassPipeline *next;
 } TrackedPostpassPipeline;
 
@@ -644,6 +652,10 @@ typedef struct TrackedCommandBuffer {
 
     /* Captured sentinel dispatch (never mutates game cmdbuf; validated at submit time) */
     bool                          has_sentinel;
+    bool                          saw_prepass_pipeline;
+    bool                          prepass_intercepted;
+    uint32_t                      prepass_s1_w;
+    uint32_t                      prepass_s1_h;
     bool                          postpass_intercepted;
     uint64_t                      sentinel_program_gen;
     VkHybridRoutePlan             sentinel_route;
@@ -780,6 +792,7 @@ typedef struct DeviceData {
     bool                             bda_supported;
     bool                             shader_int64_supported;
     bool                             cmat_postpass_enabled;
+    bool                             cmat_prepass_enabled;
     uint32_t                         gpu_cores;
     bool                             dmabuf_importable;
     bool                             dmabuf_dedicated_only;
@@ -833,7 +846,8 @@ void layer_remove_desc_sets_for_pool_wrlocked(DeviceData *dev, VkDescriptorPool 
 uint32_t layer_find_cmd_pool_qf_locked(DeviceData *dev, VkCommandPool pool);
 
 TrackedImage *layer_find_image_locked(DeviceData *dev, VkImage image);
-VkPipeline layer_find_postpass_fast_pipeline_locked(DeviceData *dev, VkPipeline orig_pipe, bool *out_is_fp8_cmat);
+VkPipeline layer_find_postpass_fast_pipeline_locked(
+    DeviceData *dev, VkPipeline orig_pipe, TrackedCompanionKind *out_kind);
 VkImageView layer_get_or_create_cached_image_view(
     DeviceData *dev, VkImage image, VkFormat format_hint);
 void layer_destroy_all_cached_image_views(DeviceData *dev);
