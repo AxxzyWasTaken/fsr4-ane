@@ -90,26 +90,23 @@ const uint WG_THR = 256u;
 
 shared uvec4 sh_in[512];
 
-// 256/256 bit-exact OCP FP8 E4M3FN -> IEEE FP16 bit pattern (NaN -> +0.0).
-uint fp8_to_f16_bits(uint b) {
-    uint mag  = b & 0x7Fu;
-    uint sign = (b & 0x80u) << 8u;
-    uint lut  = (mag < 4u) ? 0x1E1C1800u : 0x23222120u;
-    uint sub  = ((lut >> ((mag & 3u) << 3u)) & 0xFFu) << 8u;
-    uint norm = (mag + 0x40u) << 7u;
-    return (mag == 0x7Fu) ? 0u : (sign | ((mag < 8u) ? sub : norm));
+// 256/256 bit-exact OCP FP8 E4M3FN -> IEEE FP16 bit pattern (NaN -> +0.0) via 1 exact mul by 2^8.
+uint fp8x2_to_f16x2(uint pair) {
+    uint b0 = pair & 0xFFu;
+    uint b1 = (pair >> 8u) & 0xFFu;
+    uint m0 = b0 & 0x7Fu;
+    uint m1 = b1 & 0x7Fu;
+    uint h0 = (m0 == 0x7Fu) ? 0u : (((b0 & 0x80u) << 8u) | (m0 << 7u));
+    uint h1 = (m1 == 0x7Fu) ? 0u : (((b1 & 0x80u) << 8u) | (m1 << 7u));
+    return packHalf2x16(unpackHalf2x16(h0 | (h1 << 16u)) * 256.0);
 }
 
 uvec4 decode_fp8x8_uvec4(uint w0, uint w1) {
-    uint h0 = fp8_to_f16_bits(w0 & 0xFFu);
-    uint h1 = fp8_to_f16_bits((w0 >> 8u) & 0xFFu);
-    uint h2 = fp8_to_f16_bits((w0 >> 16u) & 0xFFu);
-    uint h3 = fp8_to_f16_bits((w0 >> 24u) & 0xFFu);
-    uint h4 = fp8_to_f16_bits(w1 & 0xFFu);
-    uint h5 = fp8_to_f16_bits((w1 >> 8u) & 0xFFu);
-    uint h6 = fp8_to_f16_bits((w1 >> 16u) & 0xFFu);
-    uint h7 = fp8_to_f16_bits((w1 >> 24u) & 0xFFu);
-    return uvec4(h0 | (h1 << 16u), h2 | (h3 << 16u), h4 | (h5 << 16u), h6 | (h7 << 16u));
+    return uvec4(
+        fp8x2_to_f16x2(w0),
+        fp8x2_to_f16x2(w0 >> 16u),
+        fp8x2_to_f16x2(w1),
+        fp8x2_to_f16x2(w1 >> 16u));
 }
 
 // AMD FSR 4.1 INT8 prepass quantizes stem output with scale 2^-6 = 0.015625.
@@ -197,52 +194,21 @@ void main() {
                 }
             }
         }
-        if (tid < 144u) {
-            uint tap = tid >> 4u;
-            uint off = tid & 15u;
-            sh_in[324u + tid] = W_ARR[64u + tap * 32u + ic8 * 16u + off];
-        }
         if (ic8 == 0u) {
-            if (tid < 16u) sh_in[468u + tid] = W_ARR[tid];
-            if (tid >= 16u && tid < 32u) sh_in[468u + tid] = W_ARR[48u + (tid - 16u)];
+            if (tid < 16u) sh_in[324u + tid] = W_ARR[tid];
+            if (tid >= 16u && tid < 32u) sh_in[324u + tid] = W_ARR[48u + (tid - 16u)];
         }
         barrier();
         if (ic8 == 0u) {
             CMAT8_ACC b0, b1;
-            CMAT8_LOAD_ACC(b0, sh_in, 468u, 1u); CMAT8_LOAD_ACC(b1, sh_in, 476u, 1u);
+            CMAT8_LOAD_ACC(b0, sh_in, 324u, 1u); CMAT8_LOAD_ACC(b1, sh_in, 332u, 1u);
             for (uint m = 0u; m < 4u; ++m) { mid[m][0] = b0; mid[m][1] = b1; }
             CMAT8_ACC bc0, bc1;
-            CMAT8_LOAD_ACC(bc0, sh_in, 484u, 1u); CMAT8_LOAD_ACC(bc1, sh_in, 492u, 1u);
+            CMAT8_LOAD_ACC(bc0, sh_in, 340u, 1u); CMAT8_LOAD_ACC(bc1, sh_in, 348u, 1u);
             for (uint m = 0u; m < 4u; ++m) { out_c[m][0] = bc0; out_c[m][1] = bc1; }
         }
         uint wy = gl_LocalInvocationID.y * 2u;
-        for (uint kx = 0u; kx < 3u; ++kx) {
-            CMAT8_A r_cur0, r_cur1;
-            CMAT8_LOAD_A(r_cur0, sh_in, (wy + 0u) * IN_W + (0u + kx), 1u);
-            CMAT8_LOAD_A(r_cur1, sh_in, (wy + 0u) * IN_W + (8u + kx), 1u);
-            for (uint ky = 0u; ky < 3u; ++ky) {
-                CMAT8_A r_nxt0, r_nxt1;
-                CMAT8_LOAD_A(r_nxt0, sh_in, (wy + ky + 1u) * IN_W + (0u + kx), 1u);
-                CMAT8_LOAD_A(r_nxt1, sh_in, (wy + ky + 1u) * IN_W + (8u + kx), 1u);
-                if (add_res && kx == 1u && ky == 1u) {
-                    CMAT8_ACC rr0, rr1, rr2, rr3;
-                    CMAT8_A_TO_ACC(rr0, r_cur0); CMAT8_A_TO_ACC(rr1, r_cur1);
-                    CMAT8_A_TO_ACC(rr2, r_nxt0); CMAT8_A_TO_ACC(rr3, r_nxt1);
-                    CMAT8_ADD_ACC(out_c[0][ic8], rr0); CMAT8_ADD_ACC(out_c[1][ic8], rr1);
-                    CMAT8_ADD_ACC(out_c[2][ic8], rr2); CMAT8_ADD_ACC(out_c[3][ic8], rr3);
-                }
-                uint wp = 324u + (ky * 3u + kx) * 16u;
-                CMAT8_B w0;
-                CMAT8_LOAD_B(w0, sh_in, wp + 0u, 1u);
-                mid[0][0] = CMAT8_MAD(r_cur0, w0, mid[0][0]); mid[1][0] = CMAT8_MAD(r_cur1, w0, mid[1][0]);
-                mid[2][0] = CMAT8_MAD(r_nxt0, w0, mid[2][0]); mid[3][0] = CMAT8_MAD(r_nxt1, w0, mid[3][0]);
-                CMAT8_B w1;
-                CMAT8_LOAD_B(w1, sh_in, wp + 8u, 1u);
-                mid[0][1] = CMAT8_MAD(r_cur0, w1, mid[0][1]); mid[1][1] = CMAT8_MAD(r_cur1, w1, mid[1][1]);
-                mid[2][1] = CMAT8_MAD(r_nxt0, w1, mid[2][1]); mid[3][1] = CMAT8_MAD(r_nxt1, w1, mid[3][1]);
-                r_cur0 = r_nxt0; r_cur1 = r_nxt1;
-            }
-        }
+        CMAT8_WINOGRAD3X3_WAVE4_IC8(sh_in, W_ARR, 64u, wy, IN_W, ic8, mid, out_c, add_res);
         barrier();
     }
 
@@ -252,7 +218,7 @@ void main() {
         CMAT8_ACC_TO_A(x[m][1], mid[m][1]);
     }
     if (tid < 160u) {
-        uint src_idx = (tid < 32u) ? (16u + tid) : (352u + (tid - 32u));
+        uint src_idx = (tid < 32u) ? (16u + tid) : (576u + (tid - 32u));
         sh_in[tid] = W_ARR[src_idx];
     }
     barrier();
@@ -291,10 +257,14 @@ void main() {
     uint wid  = gl_LocalInvocationID.y;
     uint wy   = wid * 2u;
     uint sh_w = wid * 64u;
-    for (uint m = 0u; m < 4u; ++m) {
-        CMAT8_STORE_ACC(out_c[m][0], sh_in, sh_w + m * 16u + 0u, 2u);
-        CMAT8_STORE_ACC(out_c[m][1], sh_in, sh_w + m * 16u + 1u, 2u);
-    }
+    CMAT8_STORE_ACC(out_c[0][0], sh_in, sh_w +  0u, 4u);
+    CMAT8_STORE_ACC(out_c[0][1], sh_in, sh_w +  1u, 4u);
+    CMAT8_STORE_ACC(out_c[1][0], sh_in, sh_w +  2u, 4u);
+    CMAT8_STORE_ACC(out_c[1][1], sh_in, sh_w +  3u, 4u);
+    CMAT8_STORE_ACC(out_c[2][0], sh_in, sh_w + 32u, 4u);
+    CMAT8_STORE_ACC(out_c[2][1], sh_in, sh_w + 33u, 4u);
+    CMAT8_STORE_ACC(out_c[3][0], sh_in, sh_w + 34u, 4u);
+    CMAT8_STORE_ACC(out_c[3][1], sh_in, sh_w + 35u, 4u);
     CMAT8_SUBGROUP_SHARED_BARRIER();
     uint gy = uint(wg_y) + wy + (lane >> 4u);
     uint gx = uint(wg_x) + (lane & 15u);
