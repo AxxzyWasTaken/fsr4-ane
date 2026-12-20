@@ -746,16 +746,6 @@ static void pack_8x8_cols(uint16_t *dst, const uint16_t *W, uint32_t cin_stride,
     }
 }
 
-static void pack_8x8_k3(uint16_t *dst, const uint16_t *W, uint32_t cin,
-                        uint32_t oc0, uint32_t ic0, uint32_t ki)
-{
-    for (uint32_t k = 0u; k < 8u; ++k) {
-        for (uint32_t n = 0u; n < 8u; ++n) {
-            dst[k * 8u + n] = W[((size_t)(oc0 + n) * cin + (ic0 + k)) * 9u + ki];
-        }
-    }
-}
-
 static void pack_8x8_k2(uint16_t *dst, const uint16_t *W, uint32_t cin_stride,
                         uint32_t oc0, uint32_t ic0, uint32_t ph)
 {
@@ -1128,19 +1118,10 @@ static void pack_s3_block_cmat_weights(uint16_t *dst, const fsr4_hybrid_weights_
     for (uint32_t eg8 = 0u; eg8 < 16u; ++eg8) { pack_bias_8x8(dst + ptr, bexp, eg8 * 8u); ptr += 64u; }
     for (uint32_t oc8 = 0u; oc8 < 8u;  ++oc8) { pack_bias_8x8(dst + ptr, bcon, oc8 * 8u); ptr += 64u; }
 
-    for (uint32_t grp = 0u; grp < 2u; ++grp) {
-        for (uint32_t ky = 0u; ky < 3u; ++ky) {
-            for (uint32_t kx = 0u; kx < 3u; ++kx) {
-                uint32_t ki = ky * 3u + kx;
-                for (uint32_t ic8 = 0u; ic8 < 2u; ++ic8) {
-                    for (uint32_t oc8 = 0u; oc8 < 2u; ++oc8) {
-                        pack_8x8_k3(dst + ptr, wgp, 16u, grp * 16u + oc8 * 8u, ic8 * 8u, ki);
-                        ptr += 64u;
-                    }
-                }
-            }
-        }
-    }
+    pack_16x16_k3_winograd(dst + ptr, wgp, 16u);
+    ptr += 512u * 8u;
+    pack_16x16_k3_winograd(dst + ptr, wgp + 16u * 16u * 9u, 16u);
+    ptr += 512u * 8u;
     for (uint32_t eg16 = 0u; eg16 < 8u; ++eg16) {
         for (uint32_t ic8 = 0u; ic8 < 8u; ++ic8) {
             for (uint32_t eg_sub = 0u; eg_sub < 2u; ++eg_sub) {
@@ -1348,11 +1329,11 @@ bool fsr4_hybrid_pack_gpu_weights(
     }
 
     if (use_cmat) {
-        pack_s3_block_cmat_weights(gw_alloc_slice(out, FSR4_GPU_SLICE_B3_B0, &cursor, align, 2848u),
+        pack_s3_block_cmat_weights(gw_alloc_slice(out, FSR4_GPU_SLICE_B3_B0, &cursor, align, 3296u),
                                    fw, FSR4_LAYER_B3_B0_GP, FSR4_LAYER_B3_B0_EXP, FSR4_LAYER_B3_B0_CON);
-        pack_s3_block_cmat_weights(gw_alloc_slice(out, FSR4_GPU_SLICE_B3_B1, &cursor, align, 2848u),
+        pack_s3_block_cmat_weights(gw_alloc_slice(out, FSR4_GPU_SLICE_B3_B1, &cursor, align, 3296u),
                                    fw, FSR4_LAYER_B3_B1_GP, FSR4_LAYER_B3_B1_EXP, FSR4_LAYER_B3_B1_CON);
-        pack_s3_block_cmat_weights(gw_alloc_slice(out, FSR4_GPU_SLICE_B3_B2, &cursor, align, 2848u),
+        pack_s3_block_cmat_weights(gw_alloc_slice(out, FSR4_GPU_SLICE_B3_B2, &cursor, align, 3296u),
                                    fw, FSR4_LAYER_B3_B2_GP, FSR4_LAYER_B3_B2_EXP, FSR4_LAYER_B3_B2_CON);
     } else {
         pack_s3_block_weights(gw_alloc_slice(out, FSR4_GPU_SLICE_B3_B0, &cursor, align, 2652u),

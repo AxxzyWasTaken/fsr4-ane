@@ -89,69 +89,79 @@ void main() {
     int wg_x        = int(gl_WorkGroupID.x * 16u);
     int wg_y        = int(gl_WorkGroupID.y * 8u);
 
-    CMAT8_ACC mid_l[4], mid_r[4];
+    CMAT8_ACC mid[4][2];
     CMAT8_ACC oc_l[8], oc_r[8];
+    uint pair   = wid >> 1u;
+    uint grp    = wid & 1u;
+    uint wy_off = grp * 10u + pair * 2u;
+    uint w_base = 224u + grp * 512u;
 
-    #define DO_S3_IC(IC, WBASE, MA, MB, OC_IDX, INIT_MID, BIAS_OFF) do { \
-        for (uint i = tid; i < 332u; i += 256u) { \
-            if (i < 180u) { \
-                uint ty = i / 18u; uint tx = i % 18u; \
-                int sy = wg_y + int(ty) - 1; int sx = wg_x + int(tx) - 1; \
-                sh_in[i] = (sy >= 0 && sx >= 0 && sy < int(pc.in_h) && sx < int(pc.in_w)) \
-                    ? src_buf.data[gpu_packed_uvec4_idx(uint(sy), uint(sx), (IC), pc.in_w, 8u)] : uvec4(0u); \
-            } else if (i < 324u) { \
-                uint j = i - 180u; \
-                uint tap = j >> 4u; uint off = j & 15u; \
-                sh_in[i] = W_ARR[(WBASE) + tap * 32u + ((IC) & 1u) * 16u + off]; \
-            } else { \
-                sh_in[i] = W_ARR[160u + (IC) * 8u + (i - 324u)]; \
-            } \
-        } \
-        barrier(); \
-        if (INIT_MID) { \
-            CMAT8_ACC b0, b1; \
-            CMAT8_LOAD_ACC(b0, W_ARR, (BIAS_OFF) + 0u, 1u); \
-            CMAT8_LOAD_ACC(b1, W_ARR, (BIAS_OFF) + 8u, 1u); \
-            mid_l[MA] = b0; mid_r[MA] = b0; \
-            mid_l[MB] = b1; mid_r[MB] = b1; \
-        } \
-        CMAT8_ACC bc; \
-        CMAT8_LOAD_ACC(bc, sh_in, 324u, 1u); \
-        oc_l[OC_IDX] = bc; oc_r[OC_IDX] = bc; \
-        for (uint ky = 0u; ky < 3u; ++ky) { \
-            for (uint kx = 0u; kx < 3u; ++kx) { \
-                CMAT8_A rl, rr; \
-                CMAT8_LOAD_A(rl, sh_in, (wid + ky) * 18u + kx, 1u); \
-                CMAT8_LOAD_A(rr, sh_in, (wid + ky) * 18u + kx + 8u, 1u); \
-                if (add_res && kx == 1u && ky == 1u) { \
-                    CMAT8_ACC r0, r1; \
-                    CMAT8_A_TO_ACC(r0, rl); CMAT8_ADD_ACC(oc_l[OC_IDX], r0); \
-                    CMAT8_A_TO_ACC(r1, rr); CMAT8_ADD_ACC(oc_r[OC_IDX], r1); \
-                } \
-                uint wp = 180u + (ky * 3u + kx) * 16u; \
-                CMAT8_B w0, w1; \
-                CMAT8_LOAD_B(w0, sh_in, wp + 0u, 1u); \
-                CMAT8_LOAD_B(w1, sh_in, wp + 8u, 1u); \
-                mid_l[MA] = CMAT8_MAD(rl, w0, mid_l[MA]); \
-                mid_r[MA] = CMAT8_MAD(rr, w0, mid_r[MA]); \
-                mid_l[MB] = CMAT8_MAD(rl, w1, mid_l[MB]); \
-                mid_r[MB] = CMAT8_MAD(rr, w1, mid_r[MB]); \
-            } \
-        } \
-        barrier(); \
-    } while (false)
+    {
+        CMAT8_ACC b0, b1;
+        CMAT8_LOAD_ACC(b0, W_ARR, grp * 16u + 0u, 1u);
+        CMAT8_LOAD_ACC(b1, W_ARR, grp * 16u + 8u, 1u);
+        for (uint m = 0u; m < 4u; ++m) {
+            mid[m][0] = b0;
+            mid[m][1] = b1;
+        }
+    }
 
-    DO_S3_IC(0u, 224u, 0u, 1u, 0u, true,  0u);
-    DO_S3_IC(1u, 224u, 0u, 1u, 1u, false, 0u);
-    DO_S3_IC(2u, 512u, 2u, 3u, 2u, true,  16u);
-    DO_S3_IC(3u, 512u, 2u, 3u, 3u, false, 16u);
-    #undef DO_S3_IC
+    for (uint ic8 = 0u; ic8 < 2u; ++ic8) {
+        uint ic_g0 = ic8;
+        uint ic_g1 = 2u + ic8;
+        for (uint i = tid; i < 360u; i += 256u) {
+            uint g  = (i >= 180u) ? 1u : 0u;
+            uint k  = (g != 0u) ? (i - 180u) : i;
+            uint ty = k / 18u; uint tx = k % 18u;
+            int sy = wg_y + int(ty) - 1; int sx = wg_x + int(tx) - 1;
+            sh_in[i] = (sy >= 0 && sx >= 0 && sy < int(pc.in_h) && sx < int(pc.in_w))
+                ? src_buf.data[gpu_packed_uvec4_idx(uint(sy), uint(sx), (g != 0u) ? ic_g1 : ic_g0, pc.in_w, 8u)]
+                : uvec4(0u);
+        }
+        barrier();
+
+        CMAT8_ACC bc0, bc1;
+        CMAT8_LOAD_ACC(bc0, W_ARR, 160u + ic_g0 * 8u, 1u);
+        CMAT8_LOAD_ACC(bc1, W_ARR, 160u + ic_g1 * 8u, 1u);
+        oc_l[ic_g0] = bc0; oc_r[ic_g0] = bc0;
+        oc_l[ic_g1] = bc1; oc_r[ic_g1] = bc1;
+        if (add_res) {
+            CMAT8_A rl, rr; CMAT8_ACC al, ar;
+            CMAT8_LOAD_A(rl, sh_in, (wid + 1u) * 18u + 1u, 1u);
+            CMAT8_LOAD_A(rr, sh_in, (wid + 1u) * 18u + 9u, 1u);
+            CMAT8_A_TO_ACC(al, rl); CMAT8_ADD_ACC(oc_l[ic_g0], al);
+            CMAT8_A_TO_ACC(ar, rr); CMAT8_ADD_ACC(oc_r[ic_g0], ar);
+            CMAT8_LOAD_A(rl, sh_in, 180u + (wid + 1u) * 18u + 1u, 1u);
+            CMAT8_LOAD_A(rr, sh_in, 180u + (wid + 1u) * 18u + 9u, 1u);
+            CMAT8_A_TO_ACC(al, rl); CMAT8_ADD_ACC(oc_l[ic_g1], al);
+            CMAT8_A_TO_ACC(ar, rr); CMAT8_ADD_ACC(oc_r[ic_g1], ar);
+        }
+
+        CMAT8_WINOGRAD3X3_WAVE4_IC8(sh_in, W_ARR, w_base, wy_off, 18u, ic8, mid, mid, false);
+        barrier();
+    }
+
+    /* Handoff paired-warp Winograd outputs (even/odd X -> row-major left/right 8 px) in sh_in[0..511] */
+    {
+        uint r0 = (pair * 2u + 0u) * 64u + grp * 32u;
+        uint r1 = (pair * 2u + 1u) * 64u + grp * 32u;
+        CMAT8_STORE_ACC(mid[0][0], sh_in, r0 +  0u, 2u);
+        CMAT8_STORE_ACC(mid[1][0], sh_in, r0 +  1u, 2u);
+        CMAT8_STORE_ACC(mid[0][1], sh_in, r0 + 16u, 2u);
+        CMAT8_STORE_ACC(mid[1][1], sh_in, r0 + 17u, 2u);
+        CMAT8_STORE_ACC(mid[2][0], sh_in, r1 +  0u, 2u);
+        CMAT8_STORE_ACC(mid[3][0], sh_in, r1 +  1u, 2u);
+        CMAT8_STORE_ACC(mid[2][1], sh_in, r1 + 16u, 2u);
+        CMAT8_STORE_ACC(mid[3][1], sh_in, r1 + 17u, 2u);
+    }
+    barrier();
 
     CMAT8_A x_l[8], x_r[8];
     for (uint c = 0u; c < 4u; ++c) {
-        CMAT8_ACC_TO_A(x_l[c], mid_l[c]);
-        CMAT8_ACC_TO_A(x_r[c], mid_r[c]);
+        CMAT8_LOAD_A(x_l[c], sh_in, wid * 64u + c * 16u + 0u, 1u);
+        CMAT8_LOAD_A(x_r[c], sh_in, wid * 64u + c * 16u + 8u, 1u);
     }
+    barrier();
 
     for (uint c = 0u; c < 4u; ++c) {
         CMAT8_ACC bc;
@@ -195,9 +205,9 @@ void main() {
             } else if (k < 72u) {
                 uint j = k - 8u;
                 uint ic8 = j >> 3u; uint u = j & 7u;
-                src_idx = 800u + (eg8 >> 1u) * 128u + (eg8 & 1u) * 8u + ic8 * 16u + u;
+                src_idx = 1248u + (eg8 >> 1u) * 128u + (eg8 & 1u) * 8u + ic8 * 16u + u;
             } else {
-                src_idx = 1824u + eg8 * 64u + (k - 72u);
+                src_idx = 2272u + eg8 * 64u + (k - 72u);
             }
             sh_in[i] = W_ARR[src_idx];
         }
