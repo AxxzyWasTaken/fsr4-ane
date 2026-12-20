@@ -70,6 +70,7 @@ extern "C" {
 #define MAX_TRACKED_SETS            8U
 #define MAX_TRACKED_BINDINGS        16U
 #define HASH_BUCKETS                256U
+#define CMD_BUF_LOCK_SHARDS         64U
 #define LAYER_PUSH_SHADOW_SIZE      256U
 
 /* Per-in-flight-frame descriptor & command buffer ring (H2) */
@@ -159,6 +160,9 @@ typedef struct DeviceDispatch {
     PFN_vkDestroyFence                 DestroyFence;
     PFN_vkWaitForFences                WaitForFences;
     PFN_vkResetFences                  ResetFences;
+    PFN_vkCreateQueryPool              CreateQueryPool;
+    PFN_vkDestroyQueryPool             DestroyQueryPool;
+    PFN_vkGetQueryPoolResults          GetQueryPoolResults;
 
     PFN_vkCreateShaderModule           CreateShaderModule;
     PFN_vkDestroyShaderModule          DestroyShaderModule;
@@ -350,9 +354,10 @@ typedef struct TrackedDescriptorSet {
 } TrackedDescriptorSet;
 
 typedef struct TrackedCommandPool {
-    VkCommandPool              pool;
-    uint32_t                   queue_family_index;
-    struct TrackedCommandPool *next;
+    VkCommandPool                 pool;
+    uint32_t                      queue_family_index;
+    struct TrackedCommandBuffer  *pool_head;
+    struct TrackedCommandPool    *next;
 } TrackedCommandPool;
 
 /* Tracked VkImage metadata (populated at vkCreateImage, cleaned up at vkDestroyImage) */
@@ -644,6 +649,10 @@ typedef struct TrackedCommandBuffer {
     bool                          has_prior_cmds;
     bool                          after_sentinel;
     bool                          has_unreplayable_state;
+    bool                          has_push_desc_sets;
+    uint8_t                       bound_sets_mask;
+    uint8_t                       push_bindings_set_mask;
+    uint16_t                      push_bindings_valid_mask[MAX_TRACKED_SETS];
     uint8_t                       push_const_shadow[LAYER_PUSH_SHADOW_SIZE];
     uint32_t                      push_const_shadow_len;
 
@@ -662,6 +671,11 @@ typedef struct TrackedCommandBuffer {
     Fsr4AneSentinelHeader         sentinel_hdr;
     Fsr4AneGeometry               sentinel_geom;
     Fsr4AneBoundResources         sentinel_res;
+
+    /* Intrusive per-pool list guarded by dev->cmd_pool_lock */
+    TrackedCommandPool           *pool_node;
+    struct TrackedCommandBuffer  *pool_prev;
+    struct TrackedCommandBuffer  *pool_next;
 
     struct TrackedCommandBuffer  *next;
 } TrackedCommandBuffer;
@@ -809,12 +823,19 @@ typedef struct DeviceData {
 
     /*
      * Fine-grained locking (M3):
-     *   handle_lock (rwlock): guards ONLY desc_sets, cmd_pools, cmd_bufs;
-     *                         never held across driver submits, waits, or I/O.
-     *   ane_lock (mutex):     guards ONLY dev->ane metadata transitions;
-     *                         never held across QueueSubmit, WaitForFences,
-     *                         WaitSemaphores, DeviceWaitIdle, or poll().
+     *   cmd_pool_lock (mutex):   guards cmd_pools and each pool's intrusive cb list.
+     *   cmd_buf_locks[64] (rw):  sharded per-bucket locks for cmd_bufs (lock order:
+     *                            cmd_pool_lock -> cmd_buf_locks[shard]).
+     *   desc_lock (rwlock):      guards desc_sets ONLY (isolated from cmdbuf recording).
+     *   handle_lock (rwlock):    guards images, cached_views, postpass_shaders,
+     *                            postpass_pipes.
+     *   ane_lock (mutex):        guards ONLY dev->ane metadata transitions;
+     *                            never held across QueueSubmit, WaitForFences,
+     *                            WaitSemaphores, DeviceWaitIdle, or poll().
      */
+    pthread_mutex_t                  cmd_pool_lock;
+    pthread_rwlock_t                 cmd_buf_locks[CMD_BUF_LOCK_SHARDS];
+    pthread_rwlock_t                 desc_lock;
     pthread_rwlock_t                 handle_lock;
     TrackedDescriptorSet            *desc_sets[HASH_BUCKETS];
     TrackedCommandPool              *cmd_pools;
@@ -823,10 +844,32 @@ typedef struct DeviceData {
     CachedImageView                 *cached_views[HASH_BUCKETS];
     TrackedPostpassShader           *postpass_shaders[HASH_BUCKETS];
     TrackedPostpassPipeline         *postpass_pipes[HASH_BUCKETS];
+    _Atomic uint32_t                 postpass_pipe_count;
+    _Atomic uint32_t                 prepass_pipe_count;
+    _Atomic uintptr_t                fast_prepass_orig_pipe;
 
     pthread_mutex_t                  ane_lock;
     VkAneInteropState                ane;
     VkHybridExecState                hybrid;
+
+    /* Optional opt-in live profiler (FSR4_ANE_PROFILE=1, zero overhead when off) */
+    bool                             prof_enabled;
+    VkQueryPool                      prof_qp;
+    bool                             prof_slot_has_ts[ANE_FRAME_SLOTS];
+    uint64_t                         prof_frames;
+    uint64_t                         prof_wait_ns;
+    uint64_t                         prof_rec_ns;
+    uint64_t                         prof_s1_ns;
+    uint64_t                         prof_ane_ns;
+    uint64_t                         prof_sgpu_ns;
+    uint64_t                         prof_s3_ns;
+    uint64_t                         prof_gpu_pack_ns;
+    uint64_t                         prof_gpu_gap12_ns;
+    uint64_t                         prof_gpu_unet_ns;
+    uint64_t                         prof_gpu_wait_ane_ns;
+    uint64_t                         prof_gpu_unpack_ns;
+    uint64_t                         prof_gpu_total_ns;
+    uint64_t                         prof_gpu_samples;
 
     struct DeviceData               *next;
 } DeviceData;

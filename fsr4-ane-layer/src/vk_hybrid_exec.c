@@ -1467,6 +1467,8 @@ static bool ensure_hybrid_cmd_pool_locked(DeviceData *dev, uint32_t qf) {
             hs->slots[i].cmd_tile_unpack = VK_NULL_HANDLE;
             hs->slots[i].cmd_s1_enc = VK_NULL_HANDLE;
             hs->slots[i].cmd_s1_dec = VK_NULL_HANDLE;
+            hs->slots[i].cmd_gpu_unet_cache.valid = false;
+            hs->slots[i].cmd_tile_pack_cache.valid = false;
         }
     }
 
@@ -2135,6 +2137,9 @@ bool vk_hybrid_arm_prepass_s1(DeviceData *dev, uint32_t s1_w, uint32_t s1_h) {
     pthread_mutex_unlock(&hs->lock);
 
     drain_all_gpu_slots_unlocked(dev);
+    for (uint32_t i = 0; i < ANE_FRAME_SLOTS; ++i) {
+        (void)vk_ane_wait_slot_and_banks_unlocked(dev, i, UINT32_MAX, UINT32_MAX);
+    }
 
     pthread_mutex_lock(&hs->lock);
     if (!hs->b_prepass_s1.valid || hs->cap_prepass_s1_bytes < need_bytes) {
@@ -2146,6 +2151,8 @@ bool vk_hybrid_arm_prepass_s1(DeviceData *dev, uint32_t s1_w, uint32_t s1_h) {
             hs->slots[i].ds_scratch_unpack_gpu_cache.valid = false;
             hs->slots[i].ds_scratch_unpack_ane_cache.valid = false;
             hs->slots[i].ds_scratch_unpack_ane_r_cache.valid = false;
+            hs->slots[i].cmd_gpu_unet_cache.valid = false;
+            hs->slots[i].cmd_tile_pack_cache.valid = false;
         }
         if (!hybrid_buf_create_bda(
                 dev, need_bytes,
@@ -2268,8 +2275,11 @@ bool vk_hybrid_ensure_postpass_head_ready(
     }
     pthread_mutex_unlock(&hs->lock);
 
-    /* Drain any in-flight GPU work before growing the BDA head buffer */
+    /* Drain all in-flight GPU and HYBRID_TILE ANE slots before growing the BDA head buffer */
     drain_all_gpu_slots_unlocked(dev);
+    for (uint32_t i = 0; i < ANE_FRAME_SLOTS; ++i) {
+        (void)vk_ane_wait_slot_and_banks_unlocked(dev, i, UINT32_MAX, UINT32_MAX);
+    }
 
     pthread_mutex_lock(&hs->lock);
     if (!hs->b_postpass_head.valid || hs->cap_postpass_head_bytes < need_bytes) {
@@ -2281,6 +2291,7 @@ bool vk_hybrid_ensure_postpass_head_ready(
             hs->slots[i].ds_s1_head_bda_gpu_cache.valid = false;
             hs->slots[i].ds_s1_head_bda_ane_cache.valid = false;
             hs->slots[i].ds_s1_head_bda_ane_r_cache.valid = false;
+            hs->slots[i].cmd_gpu_unet_cache.valid = false;
         }
         if (!hybrid_buf_create_bda(
                 dev, need_bytes,
@@ -3671,6 +3682,21 @@ static bool begin_oneshot(DeviceData *dev, VkCommandBuffer cmd) {
     return dev->vt.BeginCommandBuffer(cmd, &bi) == VK_SUCCESS;
 }
 
+static bool begin_reusable(DeviceData *dev, VkCommandBuffer cmd) {
+    if (cmd == VK_NULL_HANDLE || !dev->vt.ResetCommandBuffer ||
+        !dev->vt.BeginCommandBuffer || !dev->vt.EndCommandBuffer) {
+        return false;
+    }
+    if (dev->vt.ResetCommandBuffer(cmd, 0U) != VK_SUCCESS) {
+        return false;
+    }
+    VkCommandBufferBeginInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = 0U;
+    return dev->vt.BeginCommandBuffer(cmd, &bi) == VK_SUCCESS;
+}
+
 static void resolve_hwx_f16_strides(
     const AneH16Program *prog,
     int surf_idx,
@@ -4443,9 +4469,43 @@ bool vk_hybrid_record_gpu_unet_cmd(
 
     VkHybridFrameSlot *sl = &hs->slots[slot_idx];
     VkCommandBuffer cmd = sl->cmd_gpu_unet;
-    if (!begin_oneshot(dev, cmd)) {
+    bool can_cache = is_scratch && !write_status && !dev->prof_enabled;
+    if (can_cache && sl->cmd_gpu_unet_cache.valid) {
+        const VkHybridGpuUnetCmdCache *cc = &sl->cmd_gpu_unet_cache;
+        if (cc->state_generation == hs->state_generation &&
+            cc->qf == qf &&
+            cc->width == hdr->width &&
+            cc->height == hdr->height &&
+            cc->flags == hdr->flags &&
+            cc->reserved0 == hdr->reserved0 &&
+            cc->reserved1 == hdr->reserved1 &&
+            cc->strip_in_y == strip_in_y &&
+            cc->strip_padded_h == strip_padded_h &&
+            cc->out_y_limit == out_y_limit &&
+            cc->skip_pre_barrier == skip_pre_barrier &&
+            cc->prepass_bda == prepass_bda &&
+            cc->prepass_s1_bda == (prepass_bda ? hs->prepass_s1_bda : 0ULL) &&
+            cc->postpass_bda == postpass_bda &&
+            cc->postpass_head_bda == hs->postpass_head_bda &&
+            cc->in_buffer == res->in_buffer &&
+            cc->in_offset == res->in_offset &&
+            cc->in_range == res->in_range &&
+            cc->out_buffer == res->out_buffer &&
+            cc->out_offset == res->out_offset &&
+            cc->out_range == res->out_range) {
+            pthread_mutex_unlock(&hs->lock);
+            *out_cmd = cmd;
+            return true;
+        }
+    }
+    sl->cmd_gpu_unet_cache.valid = false;
+    if (!(can_cache ? begin_reusable(dev, cmd) : begin_oneshot(dev, cmd))) {
         pthread_mutex_unlock(&hs->lock);
         return false;
+    }
+    if (dev->prof_enabled && dev->prof_qp != VK_NULL_HANDLE && dev->vt.CmdWriteTimestamp) {
+        dev->vt.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                  dev->prof_qp, slot_idx * 6U + 2U);
     }
 
     uint32_t exec_w = fsr4_align_up_u32(hdr->width, 8U);
@@ -4608,11 +4668,42 @@ bool vk_hybrid_record_gpu_unet_cmd(
     if (write_status) {
         emit_status_ok(dev, cmd, hdr, res);
         emit_post_all_barrier(dev, cmd, is_scratch);
+    } else if (postpass_bda && is_scratch) {
+        /* Make top-strip BDA head writes explicitly visible before Stage 3 postpass */
+        emit_compute_barrier(dev, cmd);
+    }
+    if (dev->prof_enabled && dev->prof_qp != VK_NULL_HANDLE && dev->vt.CmdWriteTimestamp) {
+        dev->vt.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                  dev->prof_qp, slot_idx * 6U + 3U);
     }
 
     bool ok = (dev->vt.EndCommandBuffer(cmd) == VK_SUCCESS);
     if (!ok) {
         hs->head_meta_cached = false;
+    } else if (can_cache) {
+        VkHybridGpuUnetCmdCache *cc = &sl->cmd_gpu_unet_cache;
+        cc->valid = true;
+        cc->state_generation = hs->state_generation;
+        cc->qf = qf;
+        cc->width = hdr->width;
+        cc->height = hdr->height;
+        cc->flags = hdr->flags;
+        cc->reserved0 = hdr->reserved0;
+        cc->reserved1 = hdr->reserved1;
+        cc->strip_in_y = strip_in_y;
+        cc->strip_padded_h = strip_padded_h;
+        cc->out_y_limit = out_y_limit;
+        cc->skip_pre_barrier = skip_pre_barrier;
+        cc->prepass_bda = prepass_bda;
+        cc->prepass_s1_bda = prepass_bda ? hs->prepass_s1_bda : 0ULL;
+        cc->postpass_bda = postpass_bda;
+        cc->postpass_head_bda = hs->postpass_head_bda;
+        cc->in_buffer = res->in_buffer;
+        cc->in_offset = res->in_offset;
+        cc->in_range = res->in_range;
+        cc->out_buffer = res->out_buffer;
+        cc->out_offset = res->out_offset;
+        cc->out_range = res->out_range;
     }
     pthread_mutex_unlock(&hs->lock);
     if (ok) {
@@ -4651,12 +4742,44 @@ bool vk_hybrid_record_tile_pack_cmd(
 
     VkHybridFrameSlot *sl = &hs->slots[slot_idx];
     VkCommandBuffer cmd = sl->cmd_tile_pack;
-    if (!begin_oneshot(dev, cmd)) {
+    bool is_scratch = (hdr->flags & FSR4_ANE_FLAG_SCRATCH_POST_STEM) != 0U;
+    bool can_cache = is_scratch && !dev->prof_enabled;
+    if (can_cache && sl->cmd_tile_pack_cache.valid) {
+        const VkHybridTilePackCmdCache *cc = &sl->cmd_tile_pack_cache;
+        if (cc->state_generation == hs->state_generation &&
+            cc->qf == qf &&
+            cc->width == hdr->width &&
+            cc->height == hdr->height &&
+            cc->flags == hdr->flags &&
+            cc->reserved0 == hdr->reserved0 &&
+            cc->reserved1 == hdr->reserved1 &&
+            cc->ane_in_y == plan->ane.in_y &&
+            cc->ane_grid_w == ane_geom->grid_w &&
+            cc->ane_grid_h == ane_geom->grid_h &&
+            cc->acquire_in_foreign == acquire_in_foreign &&
+            cc->prepass_bda == prepass_bda &&
+            cc->prepass_s1_bda == (prepass_bda ? hs->prepass_s1_bda : 0ULL) &&
+            cc->in_buffer == res->in_buffer &&
+            cc->in_offset == res->in_offset &&
+            cc->in_range == res->in_range &&
+            cc->bank_in_buffer == bank->in_gpu.buffer) {
+            pthread_mutex_unlock(&hs->lock);
+            *out_cmd = cmd;
+            return true;
+        }
+    }
+    sl->cmd_tile_pack_cache.valid = false;
+    if (!(can_cache ? begin_reusable(dev, cmd) : begin_oneshot(dev, cmd))) {
         pthread_mutex_unlock(&hs->lock);
         return false;
     }
+    if (dev->prof_enabled && dev->prof_qp != VK_NULL_HANDLE &&
+        dev->vt.CmdResetQueryPool && dev->vt.CmdWriteTimestamp) {
+        dev->vt.CmdResetQueryPool(cmd, dev->prof_qp, slot_idx * 6U, 6U);
+        dev->vt.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                  dev->prof_qp, slot_idx * 6U + 0U);
+    }
 
-    bool is_scratch = (hdr->flags & FSR4_ANE_FLAG_SCRATCH_POST_STEM) != 0U;
     emit_pre_compute_barrier(dev, cmd, is_scratch);
     if (acquire_in_foreign) {
         emit_foreign_acquire_buf(dev, cmd, bank->in_gpu.buffer, qf);
@@ -4742,8 +4865,33 @@ bool vk_hybrid_record_tile_pack_cmd(
     }
 
     emit_foreign_release_buf(dev, cmd, bank->in_gpu.buffer, qf);
+    if (dev->prof_enabled && dev->prof_qp != VK_NULL_HANDLE && dev->vt.CmdWriteTimestamp) {
+        dev->vt.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                  dev->prof_qp, slot_idx * 6U + 1U);
+    }
 
     bool ok = (dev->vt.EndCommandBuffer(cmd) == VK_SUCCESS);
+    if (ok && can_cache) {
+        VkHybridTilePackCmdCache *cc = &sl->cmd_tile_pack_cache;
+        cc->valid = true;
+        cc->state_generation = hs->state_generation;
+        cc->qf = qf;
+        cc->width = hdr->width;
+        cc->height = hdr->height;
+        cc->flags = hdr->flags;
+        cc->reserved0 = hdr->reserved0;
+        cc->reserved1 = hdr->reserved1;
+        cc->ane_in_y = plan->ane.in_y;
+        cc->ane_grid_w = ane_geom->grid_w;
+        cc->ane_grid_h = ane_geom->grid_h;
+        cc->acquire_in_foreign = acquire_in_foreign;
+        cc->prepass_bda = prepass_bda;
+        cc->prepass_s1_bda = prepass_bda ? hs->prepass_s1_bda : 0ULL;
+        cc->in_buffer = res->in_buffer;
+        cc->in_offset = res->in_offset;
+        cc->in_range = res->in_range;
+        cc->bank_in_buffer = bank->in_gpu.buffer;
+    }
     pthread_mutex_unlock(&hs->lock);
     if (ok) {
         *out_cmd = cmd;
@@ -4779,6 +4927,10 @@ bool vk_hybrid_record_tile_unpack_cmd(
     if (!begin_oneshot(dev, cmd)) {
         pthread_mutex_unlock(&hs->lock);
         return false;
+    }
+    if (dev->prof_enabled && dev->prof_qp != VK_NULL_HANDLE && dev->vt.CmdWriteTimestamp) {
+        dev->vt.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                  dev->prof_qp, slot_idx * 6U + 4U);
     }
 
     emit_foreign_acquire_buf(dev, cmd, bank->out_gpu.buffer, qf);
@@ -4888,6 +5040,10 @@ bool vk_hybrid_record_tile_unpack_cmd(
     emit_foreign_release_buf(dev, cmd, bank->out_gpu.buffer, qf);
     emit_status_ok(dev, cmd, hdr, res);
     emit_post_all_barrier(dev, cmd, is_scratch);
+    if (dev->prof_enabled && dev->prof_qp != VK_NULL_HANDLE && dev->vt.CmdWriteTimestamp) {
+        dev->vt.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                  dev->prof_qp, slot_idx * 6U + 5U);
+    }
 
     bool ok = (dev->vt.EndCommandBuffer(cmd) == VK_SUCCESS);
     if (!ok) {
@@ -5382,6 +5538,10 @@ bool vk_hybrid_record_scale1_dec_cmd(
     emit_foreign_release_buf(dev, cmd, bank->out_gpu.buffer, qf);
     emit_status_ok(dev, cmd, hdr, res);
     emit_post_all_barrier(dev, cmd, is_scratch);
+    if (dev->prof_enabled && dev->prof_qp != VK_NULL_HANDLE && dev->vt.CmdWriteTimestamp) {
+        dev->vt.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                  dev->prof_qp, slot_idx * 6U + 5U);
+    }
 
     bool ok = (dev->vt.EndCommandBuffer(cmd) == VK_SUCCESS);
     if (!ok) {
@@ -5483,6 +5643,10 @@ bool vk_hybrid_record_scratch_pure_unpack_cmd(
     if (!begin_oneshot(dev, cmd)) {
         pthread_mutex_unlock(&hs->lock);
         return false;
+    }
+    if (dev->prof_enabled && dev->prof_qp != VK_NULL_HANDLE && dev->vt.CmdWriteTimestamp) {
+        dev->vt.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                  dev->prof_qp, slot_idx * 6U + 4U);
     }
 
     emit_foreign_acquire_buf(dev, cmd, bank->out_gpu.buffer, qf);

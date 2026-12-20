@@ -80,6 +80,52 @@ typedef struct VkHybridHeadBdaDsCache {
     VkDeviceSize range[4];
 } VkHybridHeadBdaDsCache;
 
+typedef struct VkHybridGpuUnetCmdCache {
+    bool         valid;
+    uint64_t     state_generation;
+    uint32_t     qf;
+    uint32_t     width;
+    uint32_t     height;
+    uint32_t     flags;
+    uint32_t     reserved0;
+    uint32_t     reserved1;
+    uint32_t     strip_in_y;
+    uint32_t     strip_padded_h;
+    uint32_t     out_y_limit;
+    bool         skip_pre_barrier;
+    bool         prepass_bda;
+    uint64_t     prepass_s1_bda;
+    bool         postpass_bda;
+    uint64_t     postpass_head_bda;
+    VkBuffer     in_buffer;
+    VkDeviceSize in_offset;
+    VkDeviceSize in_range;
+    VkBuffer     out_buffer;
+    VkDeviceSize out_offset;
+    VkDeviceSize out_range;
+} VkHybridGpuUnetCmdCache;
+
+typedef struct VkHybridTilePackCmdCache {
+    bool         valid;
+    uint64_t     state_generation;
+    uint32_t     qf;
+    uint32_t     width;
+    uint32_t     height;
+    uint32_t     flags;
+    uint32_t     reserved0;
+    uint32_t     reserved1;
+    uint32_t     ane_in_y;
+    uint32_t     ane_grid_w;
+    uint32_t     ane_grid_h;
+    bool         acquire_in_foreign;
+    bool         prepass_bda;
+    uint64_t     prepass_s1_bda;
+    VkBuffer     in_buffer;
+    VkDeviceSize in_offset;
+    VkDeviceSize in_range;
+    VkBuffer     bank_in_buffer;
+} VkHybridTilePackCmdCache;
+
 typedef struct VkHybridRouteCache {
     bool              valid;
     uint32_t          width;
@@ -152,6 +198,9 @@ typedef struct VkHybridFrameSlot {
     VkCommandBuffer cmd_tile_unpack;
     VkCommandBuffer cmd_s1_enc;
     VkCommandBuffer cmd_s1_dec;
+
+    VkHybridGpuUnetCmdCache  cmd_gpu_unet_cache;
+    VkHybridTilePackCmdCache cmd_tile_pack_cache;
 
     VkFence         recycle_fence;
     bool            recycle_fence_pending;

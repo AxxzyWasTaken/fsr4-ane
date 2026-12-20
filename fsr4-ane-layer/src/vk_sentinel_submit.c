@@ -4,9 +4,116 @@
 #include "layer_internal.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+
+static inline uint64_t prof_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void prof_ensure_query_pool(DeviceData *dev) {
+    if (!dev->prof_enabled || dev->prof_qp != VK_NULL_HANDLE || !dev->vt.CreateQueryPool) {
+        return;
+    }
+    VkQueryPoolCreateInfo ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    ci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    ci.queryCount = ANE_FRAME_SLOTS * 6U;
+    (void)dev->vt.CreateQueryPool(dev->device, &ci, NULL, &dev->prof_qp);
+}
+
+static void prof_harvest_slot_ts(DeviceData *dev, uint32_t slot_idx) {
+    if (!dev->prof_enabled || slot_idx >= ANE_FRAME_SLOTS ||
+        !dev->prof_slot_has_ts[slot_idx] || dev->prof_qp == VK_NULL_HANDLE ||
+        !dev->vt.GetQueryPoolResults) {
+        return;
+    }
+    dev->prof_slot_has_ts[slot_idx] = false;
+    uint64_t ts[6];
+    memset(ts, 0, sizeof(ts));
+    VkResult r = dev->vt.GetQueryPoolResults(
+        dev->device, dev->prof_qp, slot_idx * 6U, 6U,
+        sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+    if (r != VK_SUCCESS) {
+        return;
+    }
+    double period = (double)dev->phys_props.limits.timestampPeriod;
+    if (period <= 0.0) {
+        period = 1.0;
+    }
+    if (ts[1] >= ts[0] && ts[3] >= ts[2] && ts[5] >= ts[4] && ts[5] >= ts[0]) {
+        dev->prof_gpu_pack_ns += (uint64_t)((double)(ts[1] - ts[0]) * period);
+        dev->prof_gpu_gap12_ns += (ts[2] >= ts[1]) ? (uint64_t)((double)(ts[2] - ts[1]) * period) : 0ULL;
+        dev->prof_gpu_unet_ns += (uint64_t)((double)(ts[3] - ts[2]) * period);
+        dev->prof_gpu_wait_ane_ns += (ts[4] >= ts[3]) ? (uint64_t)((double)(ts[4] - ts[3]) * period) : 0ULL;
+        dev->prof_gpu_unpack_ns += (uint64_t)((double)(ts[5] - ts[4]) * period);
+        dev->prof_gpu_total_ns += (uint64_t)((double)(ts[5] - ts[0]) * period);
+        dev->prof_gpu_samples++;
+    }
+}
+
+static void prof_record_frame(
+    DeviceData *dev,
+    VkHybridExecRoute route,
+    uint32_t w,
+    uint32_t h,
+    uint64_t wait_ns,
+    uint64_t rec_ns,
+    uint64_t s1_ns,
+    uint64_t ane_ns,
+    uint64_t sgpu_ns,
+    uint64_t s3_ns)
+{
+    dev->prof_frames++;
+    dev->prof_wait_ns += wait_ns;
+    dev->prof_rec_ns += rec_ns;
+    dev->prof_s1_ns += s1_ns;
+    dev->prof_ane_ns += ane_ns;
+    dev->prof_sgpu_ns += sgpu_ns;
+    dev->prof_s3_ns += s3_ns;
+    if ((dev->prof_frames % 120ULL) == 0ULL) {
+        double n = 120.0;
+        double gn = dev->prof_gpu_samples ? (double)dev->prof_gpu_samples : 1.0;
+        fprintf(stderr,
+                "[fsr4-ane-prof] f=%llu route=%s %ux%u | "
+                "cpu_us: wait=%.1f rec=%.1f s1=%.1f ane=%.1f sgpu=%.1f s3=%.1f | "
+                "gpu_ms(n=%llu): pack=%.3f gap12=%.3f unet=%.3f wait_ane=%.3f unpack=%.3f total=%.3f\n",
+                (unsigned long long)dev->prof_frames,
+                vk_hybrid_route_name(route), w, h,
+                (double)dev->prof_wait_ns / (n * 1e3),
+                (double)dev->prof_rec_ns / (n * 1e3),
+                (double)dev->prof_s1_ns / (n * 1e3),
+                (double)dev->prof_ane_ns / (n * 1e3),
+                (double)dev->prof_sgpu_ns / (n * 1e3),
+                (double)dev->prof_s3_ns / (n * 1e3),
+                (unsigned long long)dev->prof_gpu_samples,
+                (double)dev->prof_gpu_pack_ns / (gn * 1e6),
+                (double)dev->prof_gpu_gap12_ns / (gn * 1e6),
+                (double)dev->prof_gpu_unet_ns / (gn * 1e6),
+                (double)dev->prof_gpu_wait_ane_ns / (gn * 1e6),
+                (double)dev->prof_gpu_unpack_ns / (gn * 1e6),
+                (double)dev->prof_gpu_total_ns / (gn * 1e6));
+        dev->prof_wait_ns = 0ULL;
+        dev->prof_rec_ns = 0ULL;
+        dev->prof_s1_ns = 0ULL;
+        dev->prof_ane_ns = 0ULL;
+        dev->prof_sgpu_ns = 0ULL;
+        dev->prof_s3_ns = 0ULL;
+        dev->prof_gpu_pack_ns = 0ULL;
+        dev->prof_gpu_gap12_ns = 0ULL;
+        dev->prof_gpu_unet_ns = 0ULL;
+        dev->prof_gpu_wait_ane_ns = 0ULL;
+        dev->prof_gpu_unpack_ns = 0ULL;
+        dev->prof_gpu_total_ns = 0ULL;
+        dev->prof_gpu_samples = 0ULL;
+    }
+}
 
 #define FSR4_STATUS_WORD_LAYER_ACK    FSR4_ANE_STATUS_LAYER_ACK
 #define FSR4_STATUS_WORD_LAYER_OK     FSR4_ANE_STATUS_LAYER_OK
@@ -58,11 +165,32 @@ VKAPI_ATTR void VKAPI_CALL layer_vkUpdateDescriptorSets(
         return;
     }
 
-    if ((descriptorWriteCount > 0U && pDescriptorWrites) ||
-        (descriptorCopyCount > 0U && pDescriptorCopies)) {
-        pthread_rwlock_wrlock(&dev->handle_lock);
+    bool need_track = false;
+    if (pDescriptorWrites) {
+        for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
+            if (pDescriptorWrites[i].dstBinding < MAX_TRACKED_BINDINGS &&
+                pDescriptorWrites[i].descriptorCount > 0U) {
+                need_track = true;
+                break;
+            }
+        }
+    }
+    if (!need_track && pDescriptorCopies) {
+        for (uint32_t i = 0; i < descriptorCopyCount; ++i) {
+            if (pDescriptorCopies[i].srcBinding < MAX_TRACKED_BINDINGS &&
+                pDescriptorCopies[i].dstBinding < MAX_TRACKED_BINDINGS) {
+                need_track = true;
+                break;
+            }
+        }
+    }
+    if (need_track) {
+        pthread_rwlock_wrlock(&dev->desc_lock);
         for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
             const VkWriteDescriptorSet *w = &pDescriptorWrites[i];
+            if (w->dstBinding >= MAX_TRACKED_BINDINGS || w->descriptorCount == 0U) {
+                continue;
+            }
             TrackedDescriptorSet *ds =
                 layer_find_or_create_desc_set_wrlocked(dev, w->dstSet, VK_NULL_HANDLE);
             if (ds) {
@@ -82,7 +210,7 @@ VKAPI_ATTR void VKAPI_CALL layer_vkUpdateDescriptorSets(
                 dst->bindings[c->dstBinding] = src->bindings[c->srcBinding];
             }
         }
-        pthread_rwlock_unlock(&dev->handle_lock);
+        pthread_rwlock_unlock(&dev->desc_lock);
     }
 
     dev->vt.UpdateDescriptorSets(
@@ -117,7 +245,8 @@ static void record_ds_bind_state(
             uint32_t idx = firstSet + i;
             if (idx < MAX_TRACKED_SETS) {
                 cb->bound_sets[idx] = pDescriptorSets[i];
-                memset(cb->push_bindings[idx], 0, sizeof(cb->push_bindings[idx]));
+                cb->bound_sets_mask |= (uint8_t)(1U << idx);
+                cb->push_bindings_set_mask &= (uint8_t)~(1U << idx);
             }
         }
     }
@@ -129,10 +258,12 @@ static void record_ds_bind_state(
         }
         return;
     }
-    for (uint32_t i = 0; i < descriptorSetCount; ++i) {
-        uint32_t idx = firstSet + i;
-        if (idx < MAX_TRACKED_SETS) {
-            layer_free_push_desc_set(&cb->push_desc_sets[bpi][idx]);
+    if (__builtin_expect(cb->has_push_desc_sets, 0)) {
+        for (uint32_t i = 0; i < descriptorSetCount; ++i) {
+            uint32_t idx = firstSet + i;
+            if (idx < MAX_TRACKED_SETS) {
+                layer_free_push_desc_set(&cb->push_desc_sets[bpi][idx]);
+            }
         }
     }
     uint32_t cnt = (descriptorSetCount > MAX_TRACKED_SETS) ? MAX_TRACKED_SETS : descriptorSetCount;
@@ -274,6 +405,7 @@ static void shadow_push_descriptor_set(
     }
     pds->layout = layout;
     pds->valid = true;
+    cb->has_push_desc_sets = true;
 
     for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
         const VkWriteDescriptorSet *w = &pDescriptorWrites[i];
@@ -408,8 +540,16 @@ static void handle_push_descriptor_set(
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
         set < MAX_TRACKED_SETS && pDescriptorWrites) {
         if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
+            if ((cb->push_bindings_set_mask & (uint8_t)(1U << set)) == 0U) {
+                cb->push_bindings_valid_mask[set] = 0U;
+                cb->push_bindings_set_mask |= (uint8_t)(1U << set);
+            }
             for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
-                apply_descriptor_write(cb->push_bindings[set], &pDescriptorWrites[i]);
+                const VkWriteDescriptorSet *w = &pDescriptorWrites[i];
+                if (w->dstBinding < MAX_TRACKED_BINDINGS && w->descriptorCount > 0U) {
+                    apply_descriptor_write(cb->push_bindings[set], w);
+                    cb->push_bindings_valid_mask[set] |= (uint16_t)(1U << w->dstBinding);
+                }
             }
         }
         shadow_push_descriptor_set(
@@ -490,6 +630,18 @@ static void shadow_push_constant_entry(
         return;
     }
     uint32_t copy_len = (size > LAYER_PUSH_SHADOW_SIZE) ? LAYER_PUSH_SHADOW_SIZE : size;
+
+    /* Fast path: common vkd3d pattern updates the most recent push constant range in place */
+    if (cb->push_const_entry_count > 0U) {
+        TrackedPushConstantEntry *last = &cb->push_const_entries[cb->push_const_entry_count - 1U];
+        if (__builtin_expect(
+                last->stage_flags == stageFlags && last->offset == offset && last->size == copy_len,
+                1)) {
+            last->layout = layout;
+            memcpy(last->data, pValues, copy_len);
+            return;
+        }
+    }
 
     /* Remove matching (stage_flags, offset, size) so the updated entry lands at tail in order */
     for (uint32_t i = 0; i < cb->push_const_entry_count; ++i) {
@@ -744,8 +896,13 @@ static const TrackedBinding *lookup_binding_rdlocked(
     if (set_idx >= MAX_TRACKED_SETS || bind_idx >= MAX_TRACKED_BINDINGS) {
         return NULL;
     }
-    if (cb->push_bindings[set_idx][bind_idx].valid) {
+    if ((cb->push_bindings_set_mask & (uint8_t)(1U << set_idx)) != 0U &&
+        (cb->push_bindings_valid_mask[set_idx] & (uint16_t)(1U << bind_idx)) != 0U &&
+        cb->push_bindings[set_idx][bind_idx].valid) {
         return &cb->push_bindings[set_idx][bind_idx];
+    }
+    if ((cb->bound_sets_mask & (uint8_t)(1U << set_idx)) == 0U) {
+        return NULL;
     }
     VkDescriptorSet set = cb->bound_sets[set_idx];
     if (set == VK_NULL_HANDLE) {
@@ -889,9 +1046,9 @@ static void resolve_status_buffer(
         return;
     }
 
-    pthread_rwlock_rdlock(&dev->handle_lock);
+    pthread_rwlock_rdlock(&dev->desc_lock);
     find_status_buffer_rdlocked(dev, cb, hdr, out_buf, out_off, out_range);
-    pthread_rwlock_unlock(&dev->handle_lock);
+    pthread_rwlock_unlock(&dev->desc_lock);
 }
 
 static void emit_status_fill_and_barrier(
@@ -1096,9 +1253,18 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
             groupCountZ == 1U && dev->vt.CmdBindPipeline) {
             VkPipeline orig_pipe = cb->bound_pipelines[1];
             TrackedCompanionKind ckind = TRACKED_COMPANION_NONE;
-            pthread_rwlock_rdlock(&dev->handle_lock);
-            VkPipeline fast_pipe = layer_find_postpass_fast_pipeline_locked(dev, orig_pipe, &ckind);
-            pthread_rwlock_unlock(&dev->handle_lock);
+            VkPipeline fast_pipe = VK_NULL_HANDLE;
+            uint32_t pre_cnt = atomic_load_explicit(&dev->prepass_pipe_count, memory_order_acquire);
+            if (__builtin_expect(pre_cnt > 0U, 0)) {
+                uintptr_t fast_orig = (pre_cnt == 1U)
+                    ? atomic_load_explicit(&dev->fast_prepass_orig_pipe, memory_order_acquire)
+                    : 0U;
+                if (fast_orig == 0U || fast_orig == (uintptr_t)orig_pipe) {
+                    pthread_rwlock_rdlock(&dev->handle_lock);
+                    fast_pipe = layer_find_postpass_fast_pipeline_locked(dev, orig_pipe, &ckind);
+                    pthread_rwlock_unlock(&dev->handle_lock);
+                }
+            }
             if (fast_pipe != VK_NULL_HANDLE && ckind == TRACKED_COMPANION_PREPASS_FP8) {
                 cb->saw_prepass_pipeline = true;
                 uint32_t pre_w = 0U, pre_h = 0U;
@@ -1129,10 +1295,13 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
                 groupCountZ == 1U && dev->vt.CmdBindPipeline) {
                 VkPipeline orig_pipe = cb->bound_pipelines[1];
                 TrackedCompanionKind ckind = TRACKED_COMPANION_NONE;
-                pthread_rwlock_rdlock(&dev->handle_lock);
-                VkPipeline fast_pipe = layer_find_postpass_fast_pipeline_locked(
-                    dev, orig_pipe, &ckind);
-                pthread_rwlock_unlock(&dev->handle_lock);
+                VkPipeline fast_pipe = VK_NULL_HANDLE;
+                if (atomic_load_explicit(&dev->postpass_pipe_count, memory_order_acquire) > 0U) {
+                    pthread_rwlock_rdlock(&dev->handle_lock);
+                    fast_pipe = layer_find_postpass_fast_pipeline_locked(
+                        dev, orig_pipe, &ckind);
+                    pthread_rwlock_unlock(&dev->handle_lock);
+                }
                 if (fast_pipe != VK_NULL_HANDLE &&
                     (ckind == TRACKED_COMPANION_POSTPASS_INT8 ||
                      ckind == TRACKED_COMPANION_POSTPASS_FP8)) {
@@ -1288,9 +1457,9 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
         have_res = resolve_handles_ext_resources(dev, cb, &hdr, &ext, &res);
     }
     if (!have_res) {
-        pthread_rwlock_rdlock(&dev->handle_lock);
+        pthread_rwlock_rdlock(&dev->desc_lock);
         have_res = extract_bound_resources_rdlocked(dev, cb, &hdr, &res);
-        pthread_rwlock_unlock(&dev->handle_lock);
+        pthread_rwlock_unlock(&dev->desc_lock);
     }
     if (!have_res) {
         layer_log_warn("Sentinel missing required input/output bindings/handles; passthrough");
@@ -1563,6 +1732,8 @@ typedef struct PreparedSubmitCtx {
     uint32_t          ane_signal_syncobj;
     uint64_t          tl_point;
     uint64_t          tl_point_out;
+    uint64_t          prof_wait_ns;
+    uint64_t          prof_rec_ns;
 } PreparedSubmitCtx;
 
 static bool prepare_gpu_fp16_submit(
@@ -1678,6 +1849,7 @@ static bool prepare_sentinel_submit(
         (sentinel_cb->sentinel_hdr.flags & FSR4_ANE_FLAG_SCRATCH_POST_STEM) != 0U;
 
     /* 2. Wait for slot recycle_fence/tl_slot_done and prior bank(s) ANE fence OUTSIDE locks (M3) */
+    uint64_t t_wait0 = dev->prof_enabled ? prof_now_ns() : 0ULL;
     if (!vk_ane_wait_slot_and_banks_unlocked(dev, slot_idx, bank_idx, bank_right_idx)) {
         return false;
     }
@@ -1685,6 +1857,11 @@ static bool prepare_sentinel_submit(
         if (!vk_hybrid_wait_gpu_slot_unlocked(dev, slot_idx)) {
             return false;
         }
+    }
+    uint64_t t_wait1 = dev->prof_enabled ? prof_now_ns() : 0ULL;
+    if (dev->prof_enabled) {
+        prof_ensure_query_pool(dev);
+        prof_harvest_slot_ts(dev, slot_idx);
     }
 
     /* 3. Re-validate generation & snapshot bank/timeline state under ane_lock */
@@ -1754,9 +1931,15 @@ static bool prepare_sentinel_submit(
             qf, prepass_bda, &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_route,
             &sentinel_cb->sentinel_res, &cmd_s1);
         if (rec_ok) {
+            /* Always emit pre-compute barrier on Stage 2b (skip_pre_barrier=false):
+             * Stage 2b is submitted separately from Stage 1 with 0 wait semaphores;
+             * without an explicit initial COMPUTE->COMPUTE barrier, drivers with
+             * sibling compute queues (Borealis G17P) may dispatch Stage 2b concurrently
+             * with Stage 1 (pass0_post) or Frame N-1 Stage 3 (postpass), racing on
+             * scratch and single-buffered b_postpass_head. */
             rec_ok = vk_hybrid_record_gpu_unet_cmd(
                 dev, slot_idx, qf, tp->gpu.in_y, tp->gpu.padded_h, tp->split_y, false,
-                is_scratch_post_stem, prepass_bda, postpass_bda,
+                false, prepass_bda, postpass_bda,
                 &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_res, &cmd_gpu);
         }
         if (rec_ok) {
@@ -1772,9 +1955,15 @@ static bool prepare_sentinel_submit(
             &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_route.ane_geom,
             tp, &sentinel_cb->sentinel_res, &cmd_s1);
         if (rec_ok) {
+            /* Always emit pre-compute barrier on Stage 2b (skip_pre_barrier=false):
+             * Stage 2b is submitted separately from Stage 1 with 0 wait semaphores;
+             * without an explicit initial COMPUTE->COMPUTE barrier, drivers with
+             * sibling compute queues (Borealis G17P) may dispatch Stage 2b concurrently
+             * with Stage 1 (pass0_post) or Frame N-1 Stage 3 (postpass), racing on
+             * scratch and single-buffered b_postpass_head. */
             rec_ok = vk_hybrid_record_gpu_unet_cmd(
                 dev, slot_idx, qf, tp->gpu.in_y, tp->gpu.padded_h, tp->split_y, false,
-                is_scratch_post_stem, prepass_bda, postpass_bda,
+                false, prepass_bda, postpass_bda,
                 &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_res, &cmd_gpu);
         }
         if (rec_ok) {
@@ -1834,6 +2023,11 @@ static bool prepare_sentinel_submit(
     out_ctx->ane_signal_syncobj = sig_so;
     out_ctx->tl_point = tl_pt;
     out_ctx->tl_point_out = tl_pt_out;
+    if (dev->prof_enabled) {
+        uint64_t t_rec1 = prof_now_ns();
+        out_ctx->prof_wait_ns = t_wait1 - t_wait0;
+        out_ctx->prof_rec_ns = t_rec1 - t_wait1;
+    }
     return true;
 }
 
@@ -2226,7 +2420,9 @@ static VkResult submit_one_with_sentinel_v1(
     s1.signalSemaphoreCount = 1U;
     s1.pSignalSemaphores = &s1_sig_sem;
 
+    uint64_t t_s1_0 = dev->prof_enabled ? prof_now_ns() : 0ULL;
     VkResult res = dev->vt.QueueSubmit(queue, 1U, &s1, VK_NULL_HANDLE);
+    uint64_t t_s1_1 = dev->prof_enabled ? prof_now_ns() : 0ULL;
     if (pre_cmds != stack_pre) {
         free(pre_cmds);
     }
@@ -2251,10 +2447,12 @@ static VkResult submit_one_with_sentinel_v1(
 
     /* Stage 2: ANE bridge (timeline on v3.3, SYNC_FD on v3.2), OUTSIDE locks */
     bool gpu_sem_consumed = false;
+    uint64_t t_ane_0 = dev->prof_enabled ? prof_now_ns() : 0ULL;
     bool bridge_ok = execute_ane_bridge_unlocked(
         dev, ctx.slot, ctx.bank_idx, ctx.is_wsplit, ctx.bank_right_idx,
         ctx.use_timeline, ctx.ane_wait_syncobj, ctx.ane_signal_syncobj,
         ctx.tl_point, ctx.tl_point_out, &gpu_sem_consumed);
+    uint64_t t_ane_1 = dev->prof_enabled ? prof_now_ns() : 0ULL;
 
     /* M2: Never queue Stage 3 behind a quarantined session or failed ANE bridge */
     bool quarantined =
@@ -2331,6 +2529,7 @@ static VkResult submit_one_with_sentinel_v1(
     }
 
     /* Stage 2b (HYBRID_TILE): Run top-strip Borealis GPU U-Net concurrently with ANE */
+    uint64_t t_sgpu_0 = dev->prof_enabled ? prof_now_ns() : 0ULL;
     if (ctx.cmd_gpu_concurrent != VK_NULL_HANDLE) {
         VkSubmitInfo s_gpu;
         memset(&s_gpu, 0, sizeof(s_gpu));
@@ -2342,6 +2541,7 @@ static VkResult submit_one_with_sentinel_v1(
             layer_log_err("HYBRID_TILE concurrent GPU top-strip submit failed: %d", (int)rg);
         }
     }
+    uint64_t t_sgpu_1 = dev->prof_enabled ? prof_now_ns() : 0ULL;
 
     /* Stage 3: wait ANE->GPU semaphore -> [cmd_stage3, (cmd_post), trailing] -> caller signals + fence */
     VkTimelineSemaphoreSubmitInfo tl3;
@@ -2367,10 +2567,21 @@ static VkResult submit_one_with_sentinel_v1(
     s3.signalSemaphoreCount = si->signalSemaphoreCount;
     s3.pSignalSemaphores = si->pSignalSemaphores;
 
+    uint64_t t_s3_0 = dev->prof_enabled ? prof_now_ns() : 0ULL;
     res = submit_v1_with_slot_recycle(
         dev, queue, &s3, si->pNext, orig_tl, need_tl3 ? &tl3 : NULL, caller_fence,
         ctx.slot->recycle_fence, dev->ane.tl_slot_done, &dev->ane.tl_slot_seq,
         &dev->ane_lock, &ctx.slot->recycle_fence_pending, &ctx.slot->slot_done_point);
+    uint64_t t_s3_1 = dev->prof_enabled ? prof_now_ns() : 0ULL;
+    if (dev->prof_enabled && res == VK_SUCCESS) {
+        if (ctx.route == VK_HYBRID_ROUTE_HYBRID_TILE && !ctx.is_wsplit &&
+            ctx.slot_idx < ANE_FRAME_SLOTS && dev->prof_qp != VK_NULL_HANDLE) {
+            dev->prof_slot_has_ts[ctx.slot_idx] = true;
+        }
+        prof_record_frame(dev, ctx.route, sentinel_cb->sentinel_hdr.width, sentinel_cb->sentinel_hdr.height,
+                          ctx.prof_wait_ns, ctx.prof_rec_ns,
+                          t_s1_1 - t_s1_0, t_ane_1 - t_ane_0, t_sgpu_1 - t_sgpu_0, t_s3_1 - t_s3_0);
+    }
     if (post_cmds != stack_post) {
         free(post_cmds);
     }
@@ -2650,7 +2861,9 @@ static VkResult submit_one_with_sentinel_v2(
     s1.signalSemaphoreInfoCount = 1U;
     s1.pSignalSemaphoreInfos = &sig_ane;
 
+    uint64_t t_s1_0 = dev->prof_enabled ? prof_now_ns() : 0ULL;
     VkResult res = dev->vt.QueueSubmit2(queue, 1U, &s1, VK_NULL_HANDLE);
+    uint64_t t_s1_1 = dev->prof_enabled ? prof_now_ns() : 0ULL;
     if (pre_cmds != stack_pre) {
         free(pre_cmds);
     }
@@ -2674,10 +2887,12 @@ static VkResult submit_one_with_sentinel_v2(
     pthread_mutex_unlock(&dev->ane_lock);
 
     bool gpu_sem_consumed = false;
+    uint64_t t_ane_0 = dev->prof_enabled ? prof_now_ns() : 0ULL;
     bool bridge_ok = execute_ane_bridge_unlocked(
         dev, ctx.slot, ctx.bank_idx, ctx.is_wsplit, ctx.bank_right_idx,
         ctx.use_timeline, ctx.ane_wait_syncobj, ctx.ane_signal_syncobj,
         ctx.tl_point, ctx.tl_point_out, &gpu_sem_consumed);
+    uint64_t t_ane_1 = dev->prof_enabled ? prof_now_ns() : 0ULL;
 
     bool quarantined =
         atomic_load_explicit(&dev->ane.session_quarantined, memory_order_acquire) ||
@@ -2742,6 +2957,7 @@ static VkResult submit_one_with_sentinel_v2(
     }
 
     /* Stage 2b (HYBRID_TILE): Run top-strip Borealis GPU U-Net concurrently with ANE */
+    uint64_t t_sgpu_0 = dev->prof_enabled ? prof_now_ns() : 0ULL;
     if (ctx.cmd_gpu_concurrent != VK_NULL_HANDLE) {
         VkCommandBufferSubmitInfo cbi_gpu;
         memset(&cbi_gpu, 0, sizeof(cbi_gpu));
@@ -2759,6 +2975,7 @@ static VkResult submit_one_with_sentinel_v2(
             layer_log_err("HYBRID_TILE concurrent GPU top-strip submit2 failed: %d", (int)rg);
         }
     }
+    uint64_t t_sgpu_1 = dev->prof_enabled ? prof_now_ns() : 0ULL;
 
     VkSemaphoreSubmitInfo wait_ane;
     memset(&wait_ane, 0, sizeof(wait_ane));
@@ -2779,10 +2996,21 @@ static VkResult submit_one_with_sentinel_v2(
     s3.signalSemaphoreInfoCount = si->signalSemaphoreInfoCount;
     s3.pSignalSemaphoreInfos = si->pSignalSemaphoreInfos;
 
+    uint64_t t_s3_0 = dev->prof_enabled ? prof_now_ns() : 0ULL;
     res = submit_v2_with_slot_recycle(
         dev, queue, &s3, caller_fence,
         ctx.slot->recycle_fence, dev->ane.tl_slot_done, &dev->ane.tl_slot_seq,
         &dev->ane_lock, &ctx.slot->recycle_fence_pending, &ctx.slot->slot_done_point);
+    uint64_t t_s3_1 = dev->prof_enabled ? prof_now_ns() : 0ULL;
+    if (dev->prof_enabled && res == VK_SUCCESS) {
+        if (ctx.route == VK_HYBRID_ROUTE_HYBRID_TILE && !ctx.is_wsplit &&
+            ctx.slot_idx < ANE_FRAME_SLOTS && dev->prof_qp != VK_NULL_HANDLE) {
+            dev->prof_slot_has_ts[ctx.slot_idx] = true;
+        }
+        prof_record_frame(dev, ctx.route, sentinel_cb->sentinel_hdr.width, sentinel_cb->sentinel_hdr.height,
+                          ctx.prof_wait_ns, ctx.prof_rec_ns,
+                          t_s1_1 - t_s1_0, t_ane_1 - t_ane_0, t_sgpu_1 - t_sgpu_0, t_s3_1 - t_s3_0);
+    }
     if (post_cmds != stack_post) {
         free(post_cmds);
     }

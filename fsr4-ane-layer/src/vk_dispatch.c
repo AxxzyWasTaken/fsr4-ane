@@ -15,6 +15,30 @@ static PhysicalDeviceMapEntry *g_phys_devs = NULL;
 static DeviceData *g_devices = NULL;
 static TrackedQueue *g_queues = NULL;
 
+/* Lock-free hot-path caches (updated under g_layer_lock; invalidated on destroy) */
+static _Atomic uintptr_t g_fast_dev = 0U;
+#define FAST_QUEUE_SLOTS 8U
+static _Atomic uintptr_t g_fast_queues[FAST_QUEUE_SLOTS];
+static _Atomic uint64_t  g_cmd_buf_free_gen = 1ULL;
+
+#define CMD_TLS_SLOTS 4U
+typedef struct CmdBufTlsCache {
+    uint64_t              free_gen;
+    uint32_t              next_evict;
+    VkCommandBuffer       cmds[CMD_TLS_SLOTS];
+    TrackedCommandBuffer *cbs[CMD_TLS_SLOTS];
+} CmdBufTlsCache;
+
+static _Thread_local CmdBufTlsCache g_cmd_tls;
+
+static bool profile_env_enabled(void) {
+    const char *env = getenv("FSR4_ANE_PROFILE");
+    if (!env || env[0] == '\0') {
+        env = getenv("AURORA_FSR4_ANE_PROFILE");
+    }
+    return (env && env[0] == '1');
+}
+
 static bool debug_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -94,6 +118,10 @@ InstanceData *layer_find_instance_by_phys_dev(VkPhysicalDevice phys_dev) {
 }
 
 DeviceData *layer_find_device(void *dispatch_key) {
+    DeviceData *fast = (DeviceData *)atomic_load_explicit(&g_fast_dev, memory_order_acquire);
+    if (__builtin_expect(fast != NULL && fast->dispatch_key == dispatch_key, 1)) {
+        return fast;
+    }
     pthread_mutex_lock(&g_layer_lock);
     DeviceData *it = g_devices;
     while (it && it->dispatch_key != dispatch_key) {
@@ -104,6 +132,15 @@ DeviceData *layer_find_device(void *dispatch_key) {
 }
 
 TrackedQueue *layer_find_queue(VkQueue queue) {
+    for (uint32_t i = 0; i < FAST_QUEUE_SLOTS; ++i) {
+        TrackedQueue *q = (TrackedQueue *)atomic_load_explicit(&g_fast_queues[i], memory_order_acquire);
+        if (!q) {
+            continue;
+        }
+        if (q->queue == queue) {
+            return q;
+        }
+    }
     pthread_mutex_lock(&g_layer_lock);
     TrackedQueue *it = g_queues;
     while (it && it->queue != queue) {
@@ -114,17 +151,58 @@ TrackedQueue *layer_find_queue(VkQueue queue) {
 }
 
 TrackedCommandBuffer *layer_find_cmd_buf(VkCommandBuffer cmd) {
+    if (__builtin_expect(cmd == VK_NULL_HANDLE, 0)) {
+        return NULL;
+    }
+    uint64_t gen = atomic_load_explicit(&g_cmd_buf_free_gen, memory_order_acquire);
+    if (__builtin_expect(g_cmd_tls.free_gen == gen, 1)) {
+        if (__builtin_expect(g_cmd_tls.cmds[0] == cmd, 1)) {
+            return g_cmd_tls.cbs[0];
+        }
+        for (uint32_t i = 1U; i < CMD_TLS_SLOTS; ++i) {
+            if (g_cmd_tls.cmds[i] == cmd) {
+                TrackedCommandBuffer *hit = g_cmd_tls.cbs[i];
+                g_cmd_tls.cmds[i] = g_cmd_tls.cmds[0];
+                g_cmd_tls.cbs[i] = g_cmd_tls.cbs[0];
+                g_cmd_tls.cmds[0] = cmd;
+                g_cmd_tls.cbs[0] = hit;
+                return hit;
+            }
+        }
+    } else {
+        for (uint32_t i = 0U; i < CMD_TLS_SLOTS; ++i) {
+            g_cmd_tls.cmds[i] = VK_NULL_HANDLE;
+            g_cmd_tls.cbs[i] = NULL;
+        }
+        g_cmd_tls.free_gen = gen;
+        g_cmd_tls.next_evict = 0U;
+    }
+
     DeviceData *dev = layer_find_device(vk_dispatch_key(cmd));
     if (!dev) {
         return NULL;
     }
     size_t b = hash_u64((uint64_t)(uintptr_t)cmd);
-    pthread_rwlock_rdlock(&dev->handle_lock);
+    size_t shard = b & (CMD_BUF_LOCK_SHARDS - 1U);
+    pthread_rwlock_rdlock(&dev->cmd_buf_locks[shard]);
     TrackedCommandBuffer *it = dev->cmd_bufs[b];
     while (it && it->cmd != cmd) {
         it = it->next;
     }
-    pthread_rwlock_unlock(&dev->handle_lock);
+    pthread_rwlock_unlock(&dev->cmd_buf_locks[shard]);
+
+    if (it) {
+        /* Insert at slot 0 (MRU), shifting displaced entry to next_evict */
+        uint32_t ev = g_cmd_tls.next_evict;
+        if (ev == 0U) {
+            ev = 1U;
+        }
+        g_cmd_tls.cmds[ev] = g_cmd_tls.cmds[0];
+        g_cmd_tls.cbs[ev] = g_cmd_tls.cbs[0];
+        g_cmd_tls.cmds[0] = cmd;
+        g_cmd_tls.cbs[0] = it;
+        g_cmd_tls.next_evict = (ev + 1U < CMD_TLS_SLOTS) ? (ev + 1U) : 1U;
+    }
     return it;
 }
 
@@ -380,7 +458,10 @@ void layer_free_cmd_buf_push_desc_sets(TrackedCommandBuffer *cb) {
 }
 
 static void reset_cmd_buf_state(TrackedCommandBuffer *cb) {
-    layer_free_cmd_buf_push_desc_sets(cb);
+    if (__builtin_expect(cb->has_push_desc_sets, 0)) {
+        layer_free_cmd_buf_push_desc_sets(cb);
+        cb->has_push_desc_sets = false;
+    }
 
     cb->active_downstream_cmd = cb->cmd;
     cb->split_active = false;
@@ -391,29 +472,23 @@ static void reset_cmd_buf_state(TrackedCommandBuffer *cb) {
     cb->active_cond_render_depth = 0U;
     cb->active_xfb_depth = 0U;
 
-    memset(cb->bound_pipelines, 0, sizeof(cb->bound_pipelines));
-    memset(cb->ds_binds, 0, sizeof(cb->ds_binds));
+    cb->bound_pipelines[0] = VK_NULL_HANDLE;
+    cb->bound_pipelines[1] = VK_NULL_HANDLE;
+    cb->bound_pipelines[2] = VK_NULL_HANDLE;
     cb->ds_bind_count[0] = 0U;
     cb->ds_bind_count[1] = 0U;
-    memset(cb->push_const_entries, 0, sizeof(cb->push_const_entries));
     cb->push_const_entry_count = 0U;
-    memset(cb->push_data_entries, 0, sizeof(cb->push_data_entries));
     cb->push_data_entry_count = 0U;
 
     cb->has_desc_buffers = false;
     cb->desc_buffer_count = 0U;
-    memset(cb->desc_buffers, 0, sizeof(cb->desc_buffers));
-    memset(cb->db_offsets, 0, sizeof(cb->db_offsets));
     cb->db_offset_count[0] = 0U;
     cb->db_offset_count[1] = 0U;
-    memset(cb->emb_samplers, 0, sizeof(cb->emb_samplers));
     cb->emb_sampler_count[0] = 0U;
     cb->emb_sampler_count[1] = 0U;
 
     cb->has_resource_heap = false;
-    memset(&cb->resource_heap, 0, sizeof(cb->resource_heap));
     cb->has_sampler_heap = false;
-    memset(&cb->sampler_heap, 0, sizeof(cb->sampler_heap));
 
     cb->has_viewports = false;
     cb->viewports_with_count = false;
@@ -423,19 +498,7 @@ static void reset_cmd_buf_state(TrackedCommandBuffer *cb) {
     cb->scissor_count = 0U;
 
     cb->vb_bound_mask = 0U;
-    memset(cb->vb_buffers, 0, sizeof(cb->vb_buffers));
-    memset(cb->vb_offsets, 0, sizeof(cb->vb_offsets));
-    memset(cb->vb_sizes, 0, sizeof(cb->vb_sizes));
-    memset(cb->vb_strides, 0, sizeof(cb->vb_strides));
-    memset(cb->vb_has_sizes, 0, sizeof(cb->vb_has_sizes));
-    memset(cb->vb_has_strides, 0, sizeof(cb->vb_has_strides));
-
     cb->has_index_buffer = false;
-    cb->ib_buffer = VK_NULL_HANDLE;
-    cb->ib_offset = 0U;
-    cb->ib_size = 0U;
-    cb->ib_type = VK_INDEX_TYPE_UINT16;
-    cb->ib_has_size = false;
 
     cb->has_blend_constants = false;
     cb->has_depth_bias = false;
@@ -467,7 +530,6 @@ static void reset_cmd_buf_state(TrackedCommandBuffer *cb) {
     cb->vi_binding_count = 0U;
     cb->vi_attrib_count = 0U;
     cb->has_sample_locations = false;
-    memset(&cb->sample_locations_info, 0, sizeof(cb->sample_locations_info));
     cb->has_rasterization_samples = false;
     cb->has_polygon_mode = false;
     cb->has_alpha_to_coverage_enable = false;
@@ -477,31 +539,31 @@ static void reset_cmd_buf_state(TrackedCommandBuffer *cb) {
     cb->has_fragment_shading_rate = false;
 
     cb->xfb_bound_mask = 0U;
-    memset(cb->xfb_buffers, 0, sizeof(cb->xfb_buffers));
-    memset(cb->xfb_offsets, 0, sizeof(cb->xfb_offsets));
-    memset(cb->xfb_sizes, 0, sizeof(cb->xfb_sizes));
-    memset(cb->xfb_has_sizes, 0, sizeof(cb->xfb_has_sizes));
-
     cb->label_depth = 0U;
 
     cb->has_prior_cmds = false;
     cb->after_sentinel = false;
     cb->has_unreplayable_state = false;
-    memset(cb->push_const_shadow, 0, sizeof(cb->push_const_shadow));
-    cb->push_const_shadow_len = 0U;
-    memset(cb->bound_sets, 0, sizeof(cb->bound_sets));
-    memset(cb->push_bindings, 0, sizeof(cb->push_bindings));
-    cb->has_sentinel = false;
+    if (cb->push_const_shadow_len > 0U) {
+        memset(cb->push_const_shadow, 0, cb->push_const_shadow_len);
+        cb->push_const_shadow_len = 0U;
+    }
+    cb->bound_sets_mask = 0U;
+    cb->push_bindings_set_mask = 0U;
     cb->saw_prepass_pipeline = false;
     cb->prepass_intercepted = false;
     cb->prepass_s1_w = 0U;
     cb->prepass_s1_h = 0U;
-    cb->postpass_intercepted = false;
-    cb->sentinel_program_gen = 0;
-    memset(&cb->sentinel_route, 0, sizeof(cb->sentinel_route));
-    memset(&cb->sentinel_hdr, 0, sizeof(cb->sentinel_hdr));
-    memset(&cb->sentinel_geom, 0, sizeof(cb->sentinel_geom));
-    memset(&cb->sentinel_res, 0, sizeof(cb->sentinel_res));
+
+    if (__builtin_expect(cb->has_sentinel, 0)) {
+        cb->has_sentinel = false;
+        cb->postpass_intercepted = false;
+        cb->sentinel_program_gen = 0;
+        memset(&cb->sentinel_route, 0, sizeof(cb->sentinel_route));
+        memset(&cb->sentinel_hdr, 0, sizeof(cb->sentinel_hdr));
+        memset(&cb->sentinel_geom, 0, sizeof(cb->sentinel_geom));
+        memset(&cb->sentinel_res, 0, sizeof(cb->sentinel_res));
+    }
 }
 
 bool layer_try_begin_cmd_post_split(DeviceData *dev, TrackedCommandBuffer *cb) {
@@ -1667,8 +1729,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
     dev->dispatch_key = vk_dispatch_key(*pDevice);
     dev->inst = inst;
     dev->timeout_ms = parse_timeout_env();
+    dev->prof_enabled = profile_env_enabled();
+    pthread_mutex_init(&dev->cmd_pool_lock, NULL);
+    for (uint32_t s = 0U; s < CMD_BUF_LOCK_SHARDS; ++s) {
+        pthread_rwlock_init(&dev->cmd_buf_locks[s], NULL);
+    }
+    pthread_rwlock_init(&dev->desc_lock, NULL);
     pthread_rwlock_init(&dev->handle_lock, NULL);
     pthread_mutex_init(&dev->ane_lock, NULL);
+    atomic_store_explicit(&dev->postpass_pipe_count, 0U, memory_order_relaxed);
+    atomic_store_explicit(&dev->prepass_pipe_count, 0U, memory_order_relaxed);
+    atomic_store_explicit(&dev->fast_prepass_orig_pipe, 0U, memory_order_relaxed);
 
     const char *const *final_exts = mod_ci.ppEnabledExtensionNames;
     uint32_t final_ext_count = mod_ci.enabledExtensionCount;
@@ -1738,6 +1809,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
     LOAD_DEV_FN(DestroyFence);
     LOAD_DEV_FN(WaitForFences);
     LOAD_DEV_FN(ResetFences);
+    LOAD_DEV_FN(CreateQueryPool);
+    LOAD_DEV_FN(DestroyQueryPool);
+    LOAD_DEV_FN(GetQueryPoolResults);
 
     LOAD_DEV_FN(CreateShaderModule);
     LOAD_DEV_FN(DestroyShaderModule);
@@ -2075,6 +2149,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
     pthread_mutex_lock(&g_layer_lock);
     dev->next = g_devices;
     g_devices = dev;
+    atomic_store_explicit(&g_fast_dev, (uintptr_t)dev, memory_order_release);
     pthread_mutex_unlock(&g_layer_lock);
 
     layer_log_info("Device %p created (gpu=%s cores=%u fp16=%d cmat8x8=%d cmat_postpass=%d interop_ready=%d opaque_timeline=%d)",
@@ -2110,20 +2185,42 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyDevice(
         pp = &(*pp)->next;
     }
     if (dev) {
+        TrackedQueue *dead_queues = NULL;
         TrackedQueue **qp = &g_queues;
         while (*qp) {
             if ((*qp)->dev == dev) {
                 TrackedQueue *rm = *qp;
                 *qp = rm->next;
-                free(rm);
+                rm->next = dead_queues;
+                dead_queues = rm;
             } else {
                 qp = &(*qp)->next;
             }
+        }
+        atomic_store_explicit(&g_fast_dev, (uintptr_t)g_devices, memory_order_release);
+        for (uint32_t fi = 0U; fi < FAST_QUEUE_SLOTS; ++fi) {
+            TrackedQueue *fq = (TrackedQueue *)atomic_load_explicit(&g_fast_queues[fi], memory_order_relaxed);
+            if (fq && fq->dev == dev) {
+                atomic_store_explicit(&g_fast_queues[fi], 0U, memory_order_release);
+            }
+        }
+        atomic_fetch_add_explicit(&g_cmd_buf_free_gen, 1ULL, memory_order_acq_rel);
+        while (dead_queues) {
+            TrackedQueue *rm = dead_queues;
+            dead_queues = rm->next;
+            free(rm);
         }
     }
     pthread_mutex_unlock(&g_layer_lock);
 
     if (dev) {
+        if (dev->prof_qp != VK_NULL_HANDLE && dev->vt.DestroyQueryPool) {
+            if (dev->vt.DeviceWaitIdle) {
+                (void)dev->vt.DeviceWaitIdle(dev->device);
+            }
+            dev->vt.DestroyQueryPool(dev->device, dev->prof_qp, NULL);
+            dev->prof_qp = VK_NULL_HANDLE;
+        }
         vk_ane_interop_destroy(dev);
         vk_hybrid_exec_destroy(dev);
         layer_destroy_all_cached_image_views(dev);
@@ -2168,6 +2265,21 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyDevice(
             }
             dev->postpass_pipes[b] = NULL;
 
+            TrackedImage *ti = dev->images[b];
+            while (ti) {
+                TrackedImage *nx = ti->next;
+                free(ti);
+                ti = nx;
+            }
+            dev->images[b] = NULL;
+        }
+        atomic_store_explicit(&dev->postpass_pipe_count, 0U, memory_order_relaxed);
+    atomic_store_explicit(&dev->prepass_pipe_count, 0U, memory_order_relaxed);
+    atomic_store_explicit(&dev->fast_prepass_orig_pipe, 0U, memory_order_relaxed);
+        pthread_rwlock_unlock(&dev->handle_lock);
+
+        pthread_rwlock_wrlock(&dev->desc_lock);
+        for (size_t b = 0; b < HASH_BUCKETS; ++b) {
             TrackedDescriptorSet *ds = dev->desc_sets[b];
             while (ds) {
                 TrackedDescriptorSet *nx = ds->next;
@@ -2175,8 +2287,16 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyDevice(
                 ds = nx;
             }
             dev->desc_sets[b] = NULL;
+        }
+        pthread_rwlock_unlock(&dev->desc_lock);
 
+        pthread_mutex_lock(&dev->cmd_pool_lock);
+        for (size_t b = 0; b < HASH_BUCKETS; ++b) {
+            size_t shard = b & (CMD_BUF_LOCK_SHARDS - 1U);
+            pthread_rwlock_wrlock(&dev->cmd_buf_locks[shard]);
             TrackedCommandBuffer *cb = dev->cmd_bufs[b];
+            dev->cmd_bufs[b] = NULL;
+            pthread_rwlock_unlock(&dev->cmd_buf_locks[shard]);
             while (cb) {
                 TrackedCommandBuffer *nx = cb->next;
                 if (cb->split_pool != VK_NULL_HANDLE) {
@@ -2193,19 +2313,12 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyDevice(
                         split_pools_to_destroy[split_pool_cnt++] = cb->split_pool;
                     }
                 }
-                layer_free_cmd_buf_push_desc_sets(cb);
+                if (cb->has_push_desc_sets) {
+                    layer_free_cmd_buf_push_desc_sets(cb);
+                }
                 free(cb);
                 cb = nx;
             }
-            dev->cmd_bufs[b] = NULL;
-
-            TrackedImage *ti = dev->images[b];
-            while (ti) {
-                TrackedImage *nx = ti->next;
-                free(ti);
-                ti = nx;
-            }
-            dev->images[b] = NULL;
         }
         TrackedCommandPool *cp = dev->cmd_pools;
         while (cp) {
@@ -2214,7 +2327,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyDevice(
             cp = nx;
         }
         dev->cmd_pools = NULL;
-        pthread_rwlock_unlock(&dev->handle_lock);
+        pthread_mutex_unlock(&dev->cmd_pool_lock);
+        atomic_fetch_add_explicit(&g_cmd_buf_free_gen, 1ULL, memory_order_acq_rel);
 
         for (size_t i = 0; i < split_pool_cnt; ++i) {
             if (dev->vt.DestroyCommandPool) {
@@ -2235,6 +2349,11 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyDevice(
         }
         pthread_mutex_destroy(&dev->ane_lock);
         pthread_rwlock_destroy(&dev->handle_lock);
+        pthread_rwlock_destroy(&dev->desc_lock);
+        for (uint32_t s = 0U; s < CMD_BUF_LOCK_SHARDS; ++s) {
+            pthread_rwlock_destroy(&dev->cmd_buf_locks[s]);
+        }
+        pthread_mutex_destroy(&dev->cmd_pool_lock);
         free(dev);
     }
 }
@@ -2262,6 +2381,12 @@ static void track_queue(DeviceData *dev, VkQueue queue, uint32_t queue_family_in
         q->queue_family_index = queue_family_index;
         q->next = g_queues;
         g_queues = q;
+        for (uint32_t fi = 0U; fi < FAST_QUEUE_SLOTS; ++fi) {
+            if (atomic_load_explicit(&g_fast_queues[fi], memory_order_relaxed) == 0U) {
+                atomic_store_explicit(&g_fast_queues[fi], (uintptr_t)q, memory_order_release);
+                break;
+            }
+        }
     }
     pthread_mutex_unlock(&g_layer_lock);
 }
@@ -2313,10 +2438,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateCommandPool(
         if (cp) {
             cp->pool = *pCommandPool;
             cp->queue_family_index = pCreateInfo->queueFamilyIndex;
-            pthread_rwlock_wrlock(&dev->handle_lock);
+            pthread_mutex_lock(&dev->cmd_pool_lock);
             cp->next = dev->cmd_pools;
             dev->cmd_pools = cp;
-            pthread_rwlock_unlock(&dev->handle_lock);
+            pthread_mutex_unlock(&dev->cmd_pool_lock);
         }
     }
     return res;
@@ -2335,46 +2460,72 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyCommandPool(
         VkCommandPool *split_pools = NULL;
         size_t sp_cnt = 0U;
         size_t sp_cap = 0U;
+        TrackedCommandBuffer *to_free = NULL;
 
-        pthread_rwlock_wrlock(&dev->handle_lock);
-        for (size_t b = 0; b < HASH_BUCKETS; ++b) {
-            TrackedCommandBuffer **pp = &dev->cmd_bufs[b];
-            while (*pp) {
-                if ((*pp)->pool == commandPool) {
-                    TrackedCommandBuffer *rm = *pp;
-                    *pp = rm->next;
-                    if (rm->split_pool != VK_NULL_HANDLE) {
-                        if (sp_cnt == sp_cap) {
-                            size_t ncap = sp_cap ? sp_cap * 2U : 4U;
-                            VkCommandPool *np = (VkCommandPool *)realloc(
-                                split_pools, ncap * sizeof(*np));
-                            if (np) {
-                                split_pools = np;
-                                sp_cap = ncap;
-                            }
-                        }
-                        if (sp_cnt < sp_cap) {
-                            split_pools[sp_cnt++] = rm->split_pool;
-                        }
-                    }
-                    layer_free_cmd_buf_push_desc_sets(rm);
-                    free(rm);
-                } else {
-                    pp = &(*pp)->next;
-                }
-            }
-        }
+        pthread_mutex_lock(&dev->cmd_pool_lock);
         TrackedCommandPool **cp = &dev->cmd_pools;
+        TrackedCommandPool *rm_pool = NULL;
         while (*cp) {
             if ((*cp)->pool == commandPool) {
-                TrackedCommandPool *rm = *cp;
-                *cp = rm->next;
-                free(rm);
+                rm_pool = *cp;
+                *cp = rm_pool->next;
                 break;
             }
             cp = &(*cp)->next;
         }
-        pthread_rwlock_unlock(&dev->handle_lock);
+        if (rm_pool) {
+            TrackedCommandBuffer *cb = rm_pool->pool_head;
+            rm_pool->pool_head = NULL;
+            while (cb) {
+                TrackedCommandBuffer *pool_nx = cb->pool_next;
+                size_t b = hash_u64((uint64_t)(uintptr_t)cb->cmd);
+                size_t shard = b & (CMD_BUF_LOCK_SHARDS - 1U);
+                pthread_rwlock_wrlock(&dev->cmd_buf_locks[shard]);
+                TrackedCommandBuffer **pp = &dev->cmd_bufs[b];
+                while (*pp) {
+                    if (*pp == cb) {
+                        *pp = cb->next;
+                        break;
+                    }
+                    pp = &(*pp)->next;
+                }
+                pthread_rwlock_unlock(&dev->cmd_buf_locks[shard]);
+                cb->pool_node = NULL;
+                cb->pool_prev = NULL;
+                cb->pool_next = NULL;
+                cb->next = to_free;
+                to_free = cb;
+                cb = pool_nx;
+            }
+            free(rm_pool);
+        }
+        pthread_mutex_unlock(&dev->cmd_pool_lock);
+
+        if (to_free) {
+            atomic_fetch_add_explicit(&g_cmd_buf_free_gen, 1ULL, memory_order_acq_rel);
+            while (to_free) {
+                TrackedCommandBuffer *rm = to_free;
+                to_free = rm->next;
+                if (rm->split_pool != VK_NULL_HANDLE) {
+                    if (sp_cnt == sp_cap) {
+                        size_t ncap = sp_cap ? sp_cap * 2U : 4U;
+                        VkCommandPool *np = (VkCommandPool *)realloc(
+                            split_pools, ncap * sizeof(*np));
+                        if (np) {
+                            split_pools = np;
+                            sp_cap = ncap;
+                        }
+                    }
+                    if (sp_cnt < sp_cap) {
+                        split_pools[sp_cnt++] = rm->split_pool;
+                    }
+                }
+                if (rm->has_push_desc_sets) {
+                    layer_free_cmd_buf_push_desc_sets(rm);
+                }
+                free(rm);
+            }
+        }
 
         for (size_t i = 0; i < sp_cnt; ++i) {
             if (dev->vt.DestroyCommandPool) {
@@ -2399,17 +2550,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkResetCommandPool(
     }
     VkResult res = dev->vt.ResetCommandPool(device, commandPool, flags);
     if (res == VK_SUCCESS) {
-        pthread_rwlock_wrlock(&dev->handle_lock);
-        for (size_t b = 0; b < HASH_BUCKETS; ++b) {
-            TrackedCommandBuffer *cb = dev->cmd_bufs[b];
-            while (cb) {
-                if (cb->pool == commandPool) {
-                    reset_cmd_buf_state(cb);
-                }
-                cb = cb->next;
+        pthread_mutex_lock(&dev->cmd_pool_lock);
+        TrackedCommandPool *cp = dev->cmd_pools;
+        while (cp && cp->pool != commandPool) {
+            cp = cp->next;
+        }
+        if (cp) {
+            for (TrackedCommandBuffer *cb = cp->pool_head; cb; cb = cb->pool_next) {
+                reset_cmd_buf_state(cb);
             }
         }
-        pthread_rwlock_unlock(&dev->handle_lock);
+        pthread_mutex_unlock(&dev->cmd_pool_lock);
     }
     return res;
 }
@@ -2425,8 +2576,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkAllocateCommandBuffers(
     }
     VkResult res = dev->vt.AllocateCommandBuffers(device, pAllocateInfo, pCommandBuffers);
     if (res == VK_SUCCESS && pAllocateInfo && pCommandBuffers) {
-        pthread_rwlock_wrlock(&dev->handle_lock);
-        uint32_t qf = layer_find_cmd_pool_qf_locked(dev, pAllocateInfo->commandPool);
+        pthread_mutex_lock(&dev->cmd_pool_lock);
+        TrackedCommandPool *cp = dev->cmd_pools;
+        while (cp && cp->pool != pAllocateInfo->commandPool) {
+            cp = cp->next;
+        }
+        uint32_t qf = cp ? cp->queue_family_index : 0U;
         for (uint32_t i = 0; i < pAllocateInfo->commandBufferCount; ++i) {
             TrackedCommandBuffer *cb = (TrackedCommandBuffer *)calloc(1, sizeof(*cb));
             if (cb) {
@@ -2437,12 +2592,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkAllocateCommandBuffers(
                 cb->pool = pAllocateInfo->commandPool;
                 cb->queue_family_index = qf;
                 cb->level = pAllocateInfo->level;
+                if (cp) {
+                    cb->pool_node = cp;
+                    cb->pool_next = cp->pool_head;
+                    if (cp->pool_head) {
+                        cp->pool_head->pool_prev = cb;
+                    }
+                    cp->pool_head = cb;
+                }
                 size_t b = hash_u64((uint64_t)(uintptr_t)cb->cmd);
+                size_t shard = b & (CMD_BUF_LOCK_SHARDS - 1U);
+                pthread_rwlock_wrlock(&dev->cmd_buf_locks[shard]);
                 cb->next = dev->cmd_bufs[b];
                 dev->cmd_bufs[b] = cb;
+                pthread_rwlock_unlock(&dev->cmd_buf_locks[shard]);
             }
         }
-        pthread_rwlock_unlock(&dev->handle_lock);
+        pthread_mutex_unlock(&dev->cmd_pool_lock);
     }
     return res;
 }
@@ -2457,45 +2623,77 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkFreeCommandBuffers(
     if (!dev) {
         return;
     }
-    if (pCommandBuffers) {
+    if (pCommandBuffers && commandBufferCount > 0U) {
         VkCommandPool *split_pools = NULL;
         size_t sp_cnt = 0U;
         size_t sp_cap = 0U;
+        TrackedCommandBuffer *to_free = NULL;
 
-        pthread_rwlock_wrlock(&dev->handle_lock);
+        pthread_mutex_lock(&dev->cmd_pool_lock);
         for (uint32_t i = 0; i < commandBufferCount; ++i) {
             VkCommandBuffer cmd = pCommandBuffers[i];
             if (cmd == VK_NULL_HANDLE) {
                 continue;
             }
             size_t b = hash_u64((uint64_t)(uintptr_t)cmd);
+            size_t shard = b & (CMD_BUF_LOCK_SHARDS - 1U);
+            TrackedCommandBuffer *rm = NULL;
+            pthread_rwlock_wrlock(&dev->cmd_buf_locks[shard]);
             TrackedCommandBuffer **pp = &dev->cmd_bufs[b];
             while (*pp) {
                 if ((*pp)->cmd == cmd) {
-                    TrackedCommandBuffer *rm = *pp;
+                    rm = *pp;
                     *pp = rm->next;
-                    if (rm->split_pool != VK_NULL_HANDLE) {
-                        if (sp_cnt == sp_cap) {
-                            size_t ncap = sp_cap ? sp_cap * 2U : 4U;
-                            VkCommandPool *np = (VkCommandPool *)realloc(
-                                split_pools, ncap * sizeof(*np));
-                            if (np) {
-                                split_pools = np;
-                                sp_cap = ncap;
-                            }
-                        }
-                        if (sp_cnt < sp_cap) {
-                            split_pools[sp_cnt++] = rm->split_pool;
-                        }
-                    }
-                    layer_free_cmd_buf_push_desc_sets(rm);
-                    free(rm);
                     break;
                 }
                 pp = &(*pp)->next;
             }
+            pthread_rwlock_unlock(&dev->cmd_buf_locks[shard]);
+            if (rm) {
+                if (rm->pool_node) {
+                    if (rm->pool_prev) {
+                        rm->pool_prev->pool_next = rm->pool_next;
+                    } else if (rm->pool_node->pool_head == rm) {
+                        rm->pool_node->pool_head = rm->pool_next;
+                    }
+                    if (rm->pool_next) {
+                        rm->pool_next->pool_prev = rm->pool_prev;
+                    }
+                    rm->pool_node = NULL;
+                    rm->pool_prev = NULL;
+                    rm->pool_next = NULL;
+                }
+                rm->next = to_free;
+                to_free = rm;
+            }
         }
-        pthread_rwlock_unlock(&dev->handle_lock);
+        pthread_mutex_unlock(&dev->cmd_pool_lock);
+
+        if (to_free) {
+            atomic_fetch_add_explicit(&g_cmd_buf_free_gen, 1ULL, memory_order_acq_rel);
+            while (to_free) {
+                TrackedCommandBuffer *rm = to_free;
+                to_free = rm->next;
+                if (rm->split_pool != VK_NULL_HANDLE) {
+                    if (sp_cnt == sp_cap) {
+                        size_t ncap = sp_cap ? sp_cap * 2U : 4U;
+                        VkCommandPool *np = (VkCommandPool *)realloc(
+                            split_pools, ncap * sizeof(*np));
+                        if (np) {
+                            split_pools = np;
+                            sp_cap = ncap;
+                        }
+                    }
+                    if (sp_cnt < sp_cap) {
+                        split_pools[sp_cnt++] = rm->split_pool;
+                    }
+                }
+                if (rm->has_push_desc_sets) {
+                    layer_free_cmd_buf_push_desc_sets(rm);
+                }
+                free(rm);
+            }
+        }
 
         for (size_t i = 0; i < sp_cnt; ++i) {
             if (dev->vt.DestroyCommandPool) {
@@ -2572,12 +2770,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkAllocateDescriptorSets(
     }
     VkResult res = dev->vt.AllocateDescriptorSets(device, pAllocateInfo, pDescriptorSets);
     if (res == VK_SUCCESS && pAllocateInfo && pDescriptorSets) {
-        pthread_rwlock_wrlock(&dev->handle_lock);
+        pthread_rwlock_wrlock(&dev->desc_lock);
         for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; ++i) {
             (void)layer_find_or_create_desc_set_wrlocked(
                 dev, pDescriptorSets[i], pAllocateInfo->descriptorPool);
         }
-        pthread_rwlock_unlock(&dev->handle_lock);
+        pthread_rwlock_unlock(&dev->desc_lock);
     }
     return res;
 }
@@ -2593,11 +2791,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkFreeDescriptorSets(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (pDescriptorSets) {
-        pthread_rwlock_wrlock(&dev->handle_lock);
+        pthread_rwlock_wrlock(&dev->desc_lock);
         for (uint32_t i = 0; i < descriptorSetCount; ++i) {
             layer_remove_desc_set_wrlocked(dev, pDescriptorSets[i]);
         }
-        pthread_rwlock_unlock(&dev->handle_lock);
+        pthread_rwlock_unlock(&dev->desc_lock);
     }
     return dev->vt.FreeDescriptorSets(device, descriptorPool, descriptorSetCount, pDescriptorSets);
 }
@@ -2611,9 +2809,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkResetDescriptorPool(
     if (!dev || !dev->vt.ResetDescriptorPool) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    pthread_rwlock_wrlock(&dev->handle_lock);
+    pthread_rwlock_wrlock(&dev->desc_lock);
     layer_remove_desc_sets_for_pool_wrlocked(dev, descriptorPool);
-    pthread_rwlock_unlock(&dev->handle_lock);
+    pthread_rwlock_unlock(&dev->desc_lock);
     return dev->vt.ResetDescriptorPool(device, descriptorPool, flags);
 }
 
@@ -2626,9 +2824,9 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyDescriptorPool(
     if (!dev) {
         return;
     }
-    pthread_rwlock_wrlock(&dev->handle_lock);
+    pthread_rwlock_wrlock(&dev->desc_lock);
     layer_remove_desc_sets_for_pool_wrlocked(dev, descriptorPool);
-    pthread_rwlock_unlock(&dev->handle_lock);
+    pthread_rwlock_unlock(&dev->desc_lock);
     if (dev->vt.DestroyDescriptorPool) {
         dev->vt.DestroyDescriptorPool(device, descriptorPool, pAllocator);
     }
@@ -3038,6 +3236,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateComputePipelines(
                         pthread_rwlock_wrlock(&dev->handle_lock);
                         tp->next = dev->postpass_pipes[b];
                         dev->postpass_pipes[b] = tp;
+                        atomic_fetch_add_explicit(&dev->postpass_pipe_count, 1U, memory_order_release);
+                        if (is_prepass) {
+                            uint32_t old_pre = atomic_load_explicit(&dev->prepass_pipe_count, memory_order_relaxed);
+                            atomic_store_explicit(&dev->fast_prepass_orig_pipe,
+                                                  (old_pre == 0U) ? (uintptr_t)pPipelines[i] : 0U,
+                                                  memory_order_release);
+                            atomic_store_explicit(&dev->prepass_pipe_count, old_pre + 1U, memory_order_release);
+                        }
                         pthread_rwlock_unlock(&dev->handle_lock);
                         if (is_prepass) {
                             layer_log_info("Patched FSR4 3-scale FP8 WMMA prepass pipeline %p -> %p "
@@ -3089,6 +3295,17 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyPipeline(
                 TrackedPostpassPipeline *rm = *pp;
                 *pp = rm->next;
                 fast_to_destroy = rm->fast_pipe;
+                atomic_fetch_sub_explicit(&dev->postpass_pipe_count, 1U, memory_order_relaxed);
+                if (rm->kind == TRACKED_COMPANION_PREPASS_FP8) {
+                    uint32_t old_pre = atomic_load_explicit(&dev->prepass_pipe_count, memory_order_relaxed);
+                    uint32_t new_pre = (old_pre > 0U) ? (old_pre - 1U) : 0U;
+                    if (new_pre == 0U ||
+                        atomic_load_explicit(&dev->fast_prepass_orig_pipe, memory_order_relaxed) ==
+                            (uintptr_t)pipeline) {
+                        atomic_store_explicit(&dev->fast_prepass_orig_pipe, 0U, memory_order_release);
+                    }
+                    atomic_store_explicit(&dev->prepass_pipe_count, new_pre, memory_order_release);
+                }
                 free(rm);
                 break;
             }
@@ -3109,29 +3326,31 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyPipeline(
  * tracking across all vkCmd* entry points.
  * ------------------------------------------------------------------------- */
 
-static DeviceData *resolve_cmd_state(VkCommandBuffer cmd, TrackedCommandBuffer **out_cb, VkCommandBuffer *out_dst) {
+static inline DeviceData *resolve_cmd_state(VkCommandBuffer cmd, TrackedCommandBuffer **out_cb, VkCommandBuffer *out_dst) {
     TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
     if (out_cb) {
         *out_cb = cb;
     }
-    if (cb) {
-        *out_dst = (cb->active_downstream_cmd != VK_NULL_HANDLE) ? cb->active_downstream_cmd : cmd;
+    if (__builtin_expect(cb != NULL, 1)) {
+        *out_dst = cb->active_downstream_cmd;
         return cb->dev;
     }
     *out_dst = cmd;
     return layer_find_device(vk_dispatch_key(cmd));
 }
 
-static DeviceData *mark_cmd_recorded(VkCommandBuffer cmd, VkCommandBuffer *out_dst) {
+static inline DeviceData *mark_cmd_recorded(VkCommandBuffer cmd, VkCommandBuffer *out_dst) {
     TrackedCommandBuffer *cb = NULL;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, out_dst);
-    if (cb) {
-        if (cb->split_active) {
+    if (__builtin_expect(cb != NULL, 1)) {
+        if (__builtin_expect(cb->split_active, 0)) {
             cb->split_post_has_cmds = true;
-        } else if (cb->has_sentinel) {
+        } else if (__builtin_expect(cb->has_sentinel, 0)) {
             cb->after_sentinel = true;
         }
-        cb->has_prior_cmds = true;
+        if (__builtin_expect(!cb->has_prior_cmds, 0)) {
+            cb->has_prior_cmds = true;
+        }
     }
     return dev;
 }

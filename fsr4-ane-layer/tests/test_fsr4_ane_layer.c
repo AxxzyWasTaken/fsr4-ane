@@ -5083,7 +5083,9 @@ static void test_p3_micro_cleanups(void) {
     CHECK(g_rm.last_update_words[0] == FSR4_ANE_STATUS_LAYER_OK);
     CHECK(g_rm.last_update_words[2] == 42U);
 
-    /* P3.2: cmd_tile_pack emits pre-compute barrier, cmd_gpu_unet skips redundant pre-compute barrier */
+    /* Stage 1 (cmd_tile_pack) AND Stage 2b (cmd_gpu_unet) must BOTH emit pre-compute
+     * barriers so Stage 2b stays strictly ordered after Stage 1 (pass0_post) and prior
+     * frames' Stage 3 (postpass) even on drivers with sibling compute queues. */
     bool saw_pack_pre = false;
     bool saw_gpu_pre = false;
     for (uint32_t i = 0; i < g_rm.pre_barrier_calls && i < 16U; ++i) {
@@ -5095,7 +5097,7 @@ static void test_p3_micro_cleanups(void) {
         }
     }
     CHECK(saw_pack_pre);
-    CHECK(!saw_gpu_pre);
+    CHECK(saw_gpu_pre);
 
     /* P3.3: exactly 3 QueueSubmit2 calls (s1, s_gpu, s3), ZERO empty 4th submit! */
     CHECK(g_rm.submit_v2_calls == 3U);
@@ -7545,6 +7547,235 @@ static void test_dll_auto_extract_fsr4w(void) {
     rmdir(dir);
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL mt_noop_ResetCommandPool(
+    VkDevice d, VkCommandPool p, VkCommandPoolResetFlags f)
+{
+    (void)d; (void)p; (void)f;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mt_noop_BeginCommandBuffer(
+    VkCommandBuffer c, const VkCommandBufferBeginInfo *bi)
+{
+    (void)c; (void)bi;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mt_noop_EndCommandBuffer(VkCommandBuffer c)
+{
+    (void)c;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mt_noop_CmdBindPipeline(
+    VkCommandBuffer c, VkPipelineBindPoint bp, VkPipeline p)
+{
+    (void)c; (void)bp; (void)p;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mt_noop_CmdBindDescriptorSets(
+    VkCommandBuffer c, VkPipelineBindPoint bp, VkPipelineLayout pl,
+    uint32_t fs, uint32_t cnt, const VkDescriptorSet *ds,
+    uint32_t dcnt, const uint32_t *doff)
+{
+    (void)c; (void)bp; (void)pl; (void)fs; (void)cnt; (void)ds; (void)dcnt; (void)doff;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mt_noop_CmdPushConstants(
+    VkCommandBuffer c, VkPipelineLayout pl, VkShaderStageFlags sf,
+    uint32_t off, uint32_t sz, const void *vals)
+{
+    (void)c; (void)pl; (void)sf; (void)off; (void)sz; (void)vals;
+}
+
+typedef struct MtPoolWorkerArg {
+    VkDevice dev;
+    VkCommandPool pool;
+    VkCommandBuffer cmds[4];
+    PFN_vkResetCommandPool pfn_rcp;
+    PFN_vkBeginCommandBuffer pfn_bcb;
+    PFN_vkCmdBindPipeline pfn_bp;
+    PFN_vkCmdBindDescriptorSets pfn_bds;
+    PFN_vkCmdPushConstants pfn_pc;
+    PFN_vkEndCommandBuffer pfn_ecb;
+    uint32_t iters;
+    bool ok;
+} MtPoolWorkerArg;
+
+static void *mt_pool_worker(void *raw) {
+    MtPoolWorkerArg *a = (MtPoolWorkerArg *)raw;
+    a->ok = true;
+    VkCommandBufferBeginInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VkDescriptorSet ds = (VkDescriptorSet)(uintptr_t)0x9001ULL;
+    uint32_t pc_val[4] = { 1U, 2U, 3U, 4U };
+
+    for (uint32_t it = 0U; it < a->iters; ++it) {
+        if (a->pfn_rcp(a->dev, a->pool, 0U) != VK_SUCCESS) {
+            a->ok = false;
+            break;
+        }
+        for (uint32_t ci = 0U; ci < 4U; ++ci) {
+            VkCommandBuffer cmd = a->cmds[ci];
+            if (a->pfn_bcb(cmd, &bi) != VK_SUCCESS) {
+                a->ok = false;
+                break;
+            }
+            a->pfn_bp(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)(uintptr_t)(0x7000ULL + ci));
+            a->pfn_bds(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipelineLayout)(uintptr_t)0x8000ULL,
+                       0U, 1U, &ds, 0U, NULL);
+            pc_val[0] = it;
+            a->pfn_pc(cmd, (VkPipelineLayout)(uintptr_t)0x8000ULL, VK_SHADER_STAGE_COMPUTE_BIT,
+                      0U, sizeof(pc_val), pc_val);
+            a->pfn_pc(cmd, (VkPipelineLayout)(uintptr_t)0x8000ULL, VK_SHADER_STAGE_COMPUTE_BIT,
+                      0U, sizeof(pc_val), pc_val);
+            TrackedCommandBuffer *tcb = layer_find_cmd_buf(cmd);
+            if (!tcb || tcb->cmd != cmd ||
+                tcb->bound_pipelines[1] != (VkPipeline)(uintptr_t)(0x7000ULL + ci) ||
+                (tcb->bound_sets_mask & 1U) == 0U ||
+                tcb->push_const_entry_count != 1U) {
+                a->ok = false;
+                break;
+            }
+            if (a->pfn_ecb(cmd) != VK_SUCCESS) {
+                a->ok = false;
+                break;
+            }
+        }
+        if (!a->ok) {
+            break;
+        }
+    }
+    return NULL;
+}
+
+static void test_mt_cmd_pool_reset_and_tls_invalidation(void) {
+    VkInstance inst = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue q = VK_NULL_HANDLE;
+    VkCommandPool pool_a = VK_NULL_HANDLE;
+    DeviceData *dd = setup_rich_mock_device(true, 2U, &inst, &dev, &q, &pool_a);
+
+    PFN_vkCreateCommandPool pfn_ccp = (PFN_vkCreateCommandPool)vkGetDeviceProcAddr(dev, "vkCreateCommandPool");
+    PFN_vkDestroyCommandPool pfn_dcp = (PFN_vkDestroyCommandPool)vkGetDeviceProcAddr(dev, "vkDestroyCommandPool");
+    PFN_vkResetCommandPool pfn_rcp = (PFN_vkResetCommandPool)vkGetDeviceProcAddr(dev, "vkResetCommandPool");
+    PFN_vkAllocateCommandBuffers pfn_acb = (PFN_vkAllocateCommandBuffers)vkGetDeviceProcAddr(dev, "vkAllocateCommandBuffers");
+    PFN_vkFreeCommandBuffers pfn_fcb = (PFN_vkFreeCommandBuffers)vkGetDeviceProcAddr(dev, "vkFreeCommandBuffers");
+    PFN_vkBeginCommandBuffer pfn_bcb = (PFN_vkBeginCommandBuffer)vkGetDeviceProcAddr(dev, "vkBeginCommandBuffer");
+    PFN_vkEndCommandBuffer pfn_ecb = (PFN_vkEndCommandBuffer)vkGetDeviceProcAddr(dev, "vkEndCommandBuffer");
+    PFN_vkCmdBindPipeline pfn_bp = (PFN_vkCmdBindPipeline)vkGetDeviceProcAddr(dev, "vkCmdBindPipeline");
+    PFN_vkCmdBindDescriptorSets pfn_bds = (PFN_vkCmdBindDescriptorSets)vkGetDeviceProcAddr(dev, "vkCmdBindDescriptorSets");
+    PFN_vkCmdPushConstants pfn_pc = (PFN_vkCmdPushConstants)vkGetDeviceProcAddr(dev, "vkCmdPushConstants");
+
+    /* rm_gdpa does not wire ResetCommandPool by default; install a thread-safe stub */
+    PFN_vkResetCommandPool orig_rcp = dd->vt.ResetCommandPool;
+    dd->vt.ResetCommandPool = mt_noop_ResetCommandPool;
+
+    VkCommandPoolCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    VkCommandPool pool_b = VK_NULL_HANDLE;
+    CHECK(pfn_ccp(dev, &cpci, NULL, &pool_b) == VK_SUCCESS);
+
+    VkCommandBuffer cmd_a[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkCommandBuffer cmd_b = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pool_a,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 2U,
+    };
+    CHECK(pfn_acb(dev, &cbai, cmd_a) == VK_SUCCESS);
+    cbai.commandPool = pool_b;
+    cbai.commandBufferCount = 1U;
+    CHECK(pfn_acb(dev, &cbai, &cmd_b) == VK_SUCCESS);
+
+    /* 1. Per-pool O(1) reset clears only pool_a and preserves pool_b state */
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkDescriptorSet ds = (VkDescriptorSet)(uintptr_t)0x5555ULL;
+    uint32_t pc_vals[4] = { 10U, 20U, 30U, 40U };
+    CHECK(pfn_bcb(cmd_a[0], &bi) == VK_SUCCESS);
+    pfn_bp(cmd_a[0], VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)(uintptr_t)0xA100ULL);
+    pfn_bds(cmd_a[0], VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipelineLayout)(uintptr_t)0xA200ULL, 0U, 1U, &ds, 0U, NULL);
+    pfn_pc(cmd_a[0], (VkPipelineLayout)(uintptr_t)0xA200ULL, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc_vals), pc_vals);
+
+    CHECK(pfn_bcb(cmd_b, &bi) == VK_SUCCESS);
+    pfn_bp(cmd_b, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)(uintptr_t)0xB100ULL);
+    pfn_bds(cmd_b, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipelineLayout)(uintptr_t)0xB200ULL, 1U, 1U, &ds, 0U, NULL);
+    pfn_pc(cmd_b, (VkPipelineLayout)(uintptr_t)0xB200ULL, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc_vals), pc_vals);
+
+    CHECK(pfn_rcp(dev, pool_a, 0U) == VK_SUCCESS);
+    TrackedCommandBuffer *tcb_a0 = layer_find_cmd_buf(cmd_a[0]);
+    TrackedCommandBuffer *tcb_b = layer_find_cmd_buf(cmd_b);
+    CHECK(tcb_a0 != NULL && tcb_a0->bound_pipelines[1] == VK_NULL_HANDLE &&
+          tcb_a0->bound_sets_mask == 0U && tcb_a0->push_const_entry_count == 0U);
+    CHECK(tcb_b != NULL && tcb_b->bound_pipelines[1] == (VkPipeline)(uintptr_t)0xB100ULL &&
+          (tcb_b->bound_sets_mask & (1U << 1U)) != 0U && tcb_b->push_const_entry_count == 1U);
+
+    /* 2. TLS cache invalidation on vkFreeCommandBuffers and vkDestroyCommandPool */
+    pfn_fcb(dev, pool_a, 1U, &cmd_a[0]);
+    CHECK(layer_find_cmd_buf(cmd_a[0]) == NULL);
+    CHECK(layer_find_cmd_buf(cmd_a[1]) != NULL);
+    pfn_dcp(dev, pool_b, NULL);
+    CHECK(layer_find_cmd_buf(cmd_b) == NULL);
+
+    /* 3. Concurrent multi-threaded pool resets + cmd recording (4 pools x 4 cmdbufs) */
+    VkCommandPool mt_pools[4] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+    MtPoolWorkerArg args[4];
+    memset(args, 0, sizeof(args));
+    for (uint32_t wi = 0U; wi < 4U; ++wi) {
+        CHECK(pfn_ccp(dev, &cpci, NULL, &mt_pools[wi]) == VK_SUCCESS);
+        cbai.commandPool = mt_pools[wi];
+        cbai.commandBufferCount = 4U;
+        CHECK(pfn_acb(dev, &cbai, args[wi].cmds) == VK_SUCCESS);
+        args[wi].dev = dev;
+        args[wi].pool = mt_pools[wi];
+        args[wi].pfn_rcp = pfn_rcp;
+        args[wi].pfn_bcb = pfn_bcb;
+        args[wi].pfn_bp = pfn_bp;
+        args[wi].pfn_bds = pfn_bds;
+        args[wi].pfn_pc = pfn_pc;
+        args[wi].pfn_ecb = pfn_ecb;
+        args[wi].iters = 200U;
+    }
+
+    /* Swap remaining downstream mock callbacks to thread-safe no-ops during concurrent phase */
+    PFN_vkBeginCommandBuffer orig_bcb = dd->vt.BeginCommandBuffer;
+    PFN_vkEndCommandBuffer orig_ecb = dd->vt.EndCommandBuffer;
+    PFN_vkCmdBindPipeline orig_bp = dd->vt.CmdBindPipeline;
+    PFN_vkCmdBindDescriptorSets orig_bds = dd->vt.CmdBindDescriptorSets;
+    PFN_vkCmdPushConstants orig_pc = dd->vt.CmdPushConstants;
+    dd->vt.BeginCommandBuffer = mt_noop_BeginCommandBuffer;
+    dd->vt.EndCommandBuffer = mt_noop_EndCommandBuffer;
+    dd->vt.CmdBindPipeline = mt_noop_CmdBindPipeline;
+    dd->vt.CmdBindDescriptorSets = mt_noop_CmdBindDescriptorSets;
+    dd->vt.CmdPushConstants = mt_noop_CmdPushConstants;
+
+    pthread_t th[4];
+    for (uint32_t wi = 0U; wi < 4U; ++wi) {
+        CHECK(pthread_create(&th[wi], NULL, mt_pool_worker, &args[wi]) == 0);
+    }
+    for (uint32_t wi = 0U; wi < 4U; ++wi) {
+        CHECK(pthread_join(th[wi], NULL) == 0);
+        CHECK(args[wi].ok);
+    }
+
+    dd->vt.ResetCommandPool = orig_rcp;
+    dd->vt.BeginCommandBuffer = orig_bcb;
+    dd->vt.EndCommandBuffer = orig_ecb;
+    dd->vt.CmdBindPipeline = orig_bp;
+    dd->vt.CmdBindDescriptorSets = orig_bds;
+    dd->vt.CmdPushConstants = orig_pc;
+
+    for (uint32_t wi = 0U; wi < 4U; ++wi) {
+        pfn_dcp(dev, mt_pools[wi], NULL);
+    }
+    pfn_dcp(dev, pool_a, NULL);
+    PFN_vkDestroyDevice pfn_dd = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(dev, "vkDestroyDevice");
+    PFN_vkDestroyInstance pfn_di = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(inst, "vkDestroyInstance");
+    pfn_dd(dev, NULL);
+    pfn_di(inst, NULL);
+}
+
 int main(void) {
     RUN_TEST(test_sentinel_pure_ane_1080p_1440p);
     RUN_TEST(test_sentinel_hybrid_modes_and_rejections);
@@ -7585,6 +7816,7 @@ int main(void) {
     RUN_TEST(test_odd_dim_1728x1117_ane_tile);
     RUN_TEST(test_abi_v32_gate_and_auto_route_order);
     RUN_TEST(test_dll_auto_extract_fsr4w);
+    RUN_TEST(test_mt_cmd_pool_reset_and_tls_invalidation);
 
     printf("\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
