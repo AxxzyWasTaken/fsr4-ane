@@ -2841,10 +2841,10 @@ static bool try_setup_gpu_fp16(
 static float default_tile_gpu_fraction_for_cores(uint32_t gpu_cores) {
     /*
      * H16 ANE throughput is fixed across base/Pro/Max SKUs while Borealis GPU
-     * throughput scales with core count. With Wave-4 BDA + Winograd F(2x2,3x3)
-     * cmat shaders + FP8/INT8 postpass bypass (which moves dec1_b1+Head onto the
-     * GPU strip), 20c M4 Pro balances GPU || ANE best around gpu_fraction=0.72
-     * (1440p 6.88 ms vs 7.11 ms at 0.75; 0.80 on >=30c Max/Ultra).
+     * throughput scales with core count. With Wave-4 BDA + S1/S2/S3 Winograd
+     * cmat shaders + native 8x8 FP16 prepass + c16to32 ANE dec1_b1+Head offload,
+     * 20c M4 Pro balances GPU || ANE best at gpu_fraction=0.77
+     * (1440p 6.66 ms, 1080p 4.10 ms; 0.80 on >=30c Max/Ultra).
      */
     if (gpu_cores >= 30U) {
         return 0.80f;
@@ -2853,9 +2853,31 @@ static float default_tile_gpu_fraction_for_cores(uint32_t gpu_cores) {
         return 0.78f;
     }
     if (gpu_cores >= 16U) {
-        return 0.72f;
+        return 0.77f;
     }
     return 0.35f;
+}
+
+static bool try_setup_scratch_hybrid_tile_with_fallback(
+    DeviceData *dev,
+    const Fsr4AneSentinelHeader *hdr,
+    float tile_frac,
+    bool has_override,
+    uint32_t halo_px,
+    VkHybridRoutePlan *out_plan)
+{
+    if (try_setup_scratch_hybrid_tile(dev, hdr, tile_frac, halo_px, out_plan)) {
+        return true;
+    }
+    if (!has_override && dev->gpu_cores >= 16U && dev->gpu_cores < 24U) {
+        static const float kProFallbacks[2] = { 0.75f, 0.72f };
+        for (uint32_t i = 0U; i < 2U; ++i) {
+            if (try_setup_scratch_hybrid_tile(dev, hdr, kProFallbacks[i], halo_px, out_plan)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 static bool vk_hybrid_prepare_route_uncached(
@@ -2942,8 +2964,10 @@ static bool vk_hybrid_prepare_route_uncached(
         }
 
         if (cfg.requested_mode == FSR4_MODE_HYBRID_TILE) {
+            bool has_frac_ovr = (cfg.gpu_fraction_override > 0.0f && cfg.gpu_fraction_override < 1.0f);
             if (can_parallel_ane && can_gpu &&
-                try_setup_scratch_hybrid_tile(dev, hdr, tile_frac, halo_px, out_plan)) {
+                try_setup_scratch_hybrid_tile_with_fallback(
+                    dev, hdr, tile_frac, has_frac_ovr, halo_px, out_plan)) {
                 out_plan->reason = "explicit scratch post-stem HYBRID_TILE (GPU || ANE)";
                 return true;
             }
@@ -2962,20 +2986,22 @@ static bool vk_hybrid_prepare_route_uncached(
         }
 
         /* AUTO for SCRATCH_POST_STEM:
-         * - Only select concurrent HYBRID_TILE (GPU || ANE) when the kernel actually
-         *   supports ABI v3.3 timeline_multibank AND resolution > 1080p (at <=1080p
-         *   GPU_FP16 cmat-8x8 beats both serial ANE and tile split, and ABI v3.2
-         *   cannot run parallel GPU||ANE safely).
+         * - On ABI v3.3 timeline_multibank: select concurrent HYBRID_TILE (GPU || ANE)
+         *   at >=1080p on 16-29c Pro GPUs (where c16to32 tile beats GPU_FP16 by ~0.5 ms
+         *   even at 1080p) and >1080p on >=30c Max/Ultra GPUs.
          * - Otherwise prefer GPU_FP16 (cmat-8x8) on >=16c or cmat-capable GPUs when
          *   weights are present/auto-extracted, falling back to PURE_ANE.
          * - On <16c GPUs without cmat-8x8, prefer PURE_ANE then GPU_FP16.
          */
         uint64_t pixels = (uint64_t)hdr->width * (uint64_t)hdr->height;
+        bool has_frac_ovr = (cfg.gpu_fraction_override > 0.0f && cfg.gpu_fraction_override < 1.0f);
         bool prefer_tile = can_parallel_ane && can_gpu &&
                            (dev->gpu_cores >= 16U) &&
-                           (pixels > (1920ULL * 1080ULL));
+                           ((dev->gpu_cores < 30U) ? (pixels >= (1920ULL * 1080ULL))
+                                                   : (pixels > (1920ULL * 1080ULL)));
         if (prefer_tile &&
-            try_setup_scratch_hybrid_tile(dev, hdr, tile_frac, halo_px, out_plan)) {
+            try_setup_scratch_hybrid_tile_with_fallback(
+                dev, hdr, tile_frac, has_frac_ovr, halo_px, out_plan)) {
             out_plan->reason = "AUTO scratch post-stem: concurrent HYBRID_TILE (ABI v3.3 GPU || ANE)";
             return true;
         }

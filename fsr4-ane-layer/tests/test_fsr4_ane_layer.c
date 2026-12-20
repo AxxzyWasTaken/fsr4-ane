@@ -7375,7 +7375,7 @@ static void test_abi_v32_gate_and_auto_route_order(void) {
     snprintf(wpath, sizeof(wpath), "%s/fsr4_default.fsr4w", dir);
     snprintf(ps_1080_tile, sizeof(ps_1080_tile), "%s/fsr4_default_h16_post_stem_tile_960x124.hwx", dir);
     snprintf(ps_3456_tile, sizeof(ps_3456_tile), "%s/fsr4_default_h16_post_stem_tile_1728x240.hwx", dir);
-    snprintf(ps_3456_pro, sizeof(ps_3456_pro), "%s/fsr4_default_h16_post_stem_tile_1728x328.hwx", dir);
+    snprintf(ps_3456_pro, sizeof(ps_3456_pro), "%s/fsr4_default_h16_post_stem_tile_1728x272.hwx", dir);
     snprintf(ps_1080_pure, sizeof(ps_1080_pure), "%s/fsr4_default_h16_post_stem_960x540.hwx", dir);
     {
         fsr4_hybrid_weights_t syn;
@@ -7475,16 +7475,16 @@ static void test_abi_v32_gate_and_auto_route_order(void) {
     CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
     CHECK(cb->sentinel_route.tile_plan.split_y == 1792U);
 
-    /* 5. ABI v3.3 at 3456x2234 AUTO on 16c Pro -> core-scales HYBRID_TILE to 0.72 */
+    /* 5. ABI v3.3 at 3456x2234 AUTO on 16c Pro -> core-scales HYBRID_TILE to 0.77 */
     dd->gpu_cores = 16U;
-    dd->ane.loaded_grid_h = 328U;
+    dd->ane.loaded_grid_h = 272U;
     CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
     record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 3456U, 2234U,
                                  stride_4k, res1_fp8, 5U,
                                  scratch_buf, 0ULL, slice_bytes, 66547328ULL, slice_bytes, status_buf);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
     CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
-    CHECK(cb->sentinel_route.tile_plan.split_y == 1616U);
+    CHECK(cb->sentinel_route.tile_plan.split_y == 1728U);
 
     unsetenv("AURORA_FSR4_ANE_CACHE_DIR");
     pfn_dd(dev, NULL);
