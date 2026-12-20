@@ -42,15 +42,16 @@ typedef struct Fsr4PostpassPatchStats {
     uint32_t orig_word_count;
     uint32_t patched_word_count;
     uint32_t scratch_stride_u32;
+    bool     is_fp8_cmat;
 } Fsr4PostpassPatchStats;
 
 /* Fast O(N) non-allocating detector: returns true iff the SPIR-V module looks like
- * an AMD FSR 4.1 3-scale INT8 postpass shader eligible for cmat-8x8 BDA bypass. */
+ * an AMD FSR 4.1 3-scale INT8 or FP8 WMMA postpass shader eligible for cmat-8x8 BDA bypass. */
 bool fsr4_postpass_spirv_is_candidate(const uint32_t *words, size_t word_count);
 
-/* Patches a 3-scale INT8 postpass SPIR-V module to read pre-activated packed unorm8
- * head activations (32 B/S1-px) via indirect metadata BDA `meta_bda` instead of
- * executing 960 OpSDot + 36 Exp2 + 32 FDiv instructions.
+/* Patches a 3-scale INT8 or FP8 WMMA postpass SPIR-V module to read pre-activated packed
+ * unorm8 head activations (32 B/S1-px) via indirect metadata BDA `meta_bda` instead of
+ * executing dec1_b1 + head ML + activation chains in the postpass shader.
  *
  * On success, allocates `*out_words` via malloc() (caller must free()) and sets
  * `*out_word_count`. On any structural mismatch, returns false without modifying outputs. */

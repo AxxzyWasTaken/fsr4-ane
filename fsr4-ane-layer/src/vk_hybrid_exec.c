@@ -2645,9 +2645,9 @@ static float default_tile_gpu_fraction_for_cores(uint32_t gpu_cores) {
     /*
      * H16 ANE throughput is fixed across base/Pro/Max SKUs while Borealis GPU
      * throughput scales with core count. With Wave-4 BDA + Winograd F(2x2,3x3)
-     * cmat shaders, 20c M4 Pro finishes the full GPU U-Net in ~3.00 ms @ 1080p
-     * and ~5.21 ms @ 1440p vs ~8.4/16.4 ms on H16 ANE, balancing GPU || ANE
-     * around gpu_fraction=0.75 (0.80 on >=30c Max/Ultra).
+     * cmat shaders + FP8/INT8 postpass bypass (which moves dec1_b1+Head onto the
+     * GPU strip), 20c M4 Pro balances GPU || ANE best around gpu_fraction=0.72
+     * (1440p 6.88 ms vs 7.11 ms at 0.75; 0.80 on >=30c Max/Ultra).
      */
     if (gpu_cores >= 30U) {
         return 0.80f;
@@ -2656,7 +2656,7 @@ static float default_tile_gpu_fraction_for_cores(uint32_t gpu_cores) {
         return 0.78f;
     }
     if (gpu_cores >= 16U) {
-        return 0.75f;
+        return 0.72f;
     }
     return 0.35f;
 }

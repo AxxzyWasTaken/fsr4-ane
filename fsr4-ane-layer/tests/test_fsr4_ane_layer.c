@@ -6260,6 +6260,308 @@ static void test_postpass_spirv_patcher_and_guards(void) {
     CHECK(!fsr4_postpass_spirv_patch(spv_bad, n_neg, test_bda, &bad_out, &bad_n, NULL));
     CHECK(bad_out == NULL);
     free(spv_bad);
+
+    /* 3. Synthetic 3-scale FP8 WMMA postpass (LocalSize 32, 27 OpCooperativeMatrixMulAddKHR,
+     *    1 OpCooperativeMatrixStoreKHR into Workgroup array, 8 slot loads -> tanh/2*sig/sig),
+     *    testing both vkd3d 2.x/3.0 separate-entry and vkd3d 3.2+ merged entry_ml_blk layouts. */
+    for (int vkd3d_layout = 0; vkd3d_layout < 2; ++vkd3d_layout) {
+        uint32_t buf[2048];
+        size_t p = 5U;
+        const uint32_t id_glsl = 1U, id_main = 2U, id_void = 3U, id_fn = 4U;
+        const uint32_t id_f32 = 5U, id_u32 = 6U, id_v2u32 = 7U, id_v4f32 = 8U, id_bool = 9U;
+        const uint32_t id_fp8 = 10U, id_cm_acc = 11U, id_cm_a = 12U, id_cm_b = 13U;
+        const uint32_t id_arr256 = 14U, id_ptr_wg_arr = 15U, id_sh_var = 16U, id_ptr_wg_u32 = 17U;
+        const uint32_t id_ptr_fn_acc = 18U, id_fn_var = 19U, id_helper_fn_ty = 20U, id_helper_fn = 21U;
+        const uint32_t id_c0 = 22U, id_c1 = 23U, id_c2 = 24U, id_c3 = 25U, id_c4 = 26U;
+        const uint32_t id_c5 = 27U, id_c6 = 28U, id_c7 = 29U, id_c16 = 30U, id_c256 = 31U, id_cstride = 32U;
+        const uint32_t id_cf1 = 33U, id_cf2 = 34U, id_cfp = 35U, id_cfn = 36U;
+        const uint32_t id_cnull_acc = 37U, id_cnull_a = 38U, id_cnull_b = 39U;
+        const uint32_t id_lbl_entry = 40U, id_lbl_ml = 41U, id_lbl_mid = 42U;
+        const uint32_t id_lbl_pre = 43U, id_lbl_out = 44U, id_lbl_in = 45U;
+        const uint32_t id_lbl_bias = 46U, id_lbl_head = 47U, id_lbl_in_cont = 48U;
+        const uint32_t id_lbl_in_merge = 49U, id_lbl_out_cont = 50U, id_lbl_out_merge = 51U;
+        const uint32_t id_lbl_helper = 52U;
+        const uint32_t id_wgx = 53U, id_wgy = 54U, id_lane = 55U;
+        const uint32_t id_ox_base = 56U, id_oy_base = 57U;
+        const uint32_t id_ophi = 58U, id_iphi = 59U, id_onxt = 60U, id_inxt = 61U;
+        const uint32_t id_ox_sh = 62U, id_ox_add = 63U, id_ox = 64U, id_oy = 65U;
+        const uint32_t id_img_ty = 66U, id_img_val = 67U, id_coord = 68U;
+        const uint32_t id_c_true = 69U;
+        const uint32_t id_ptr_in_u32 = 70U, id_v_wgx = 71U, id_v_wgy = 72U, id_v_lane = 73U;
+
+#define PUSH_FP8(op, ...) do { \
+            const uint32_t _ops[] = { __VA_ARGS__ }; \
+            uint32_t _n = (uint32_t)(sizeof(_ops) / sizeof(_ops[0])); \
+            buf[p++] = ((_n + 1U) << 16U) | (uint32_t)(op); \
+            for (uint32_t _k = 0U; _k < _n; ++_k) buf[p++] = _ops[_k]; \
+        } while (0)
+
+        PUSH_FP8(17U, 1U);     /* Shader */
+        PUSH_FP8(17U, 4212U);  /* Float8EXT */
+        PUSH_FP8(17U, 4213U);  /* Float8CooperativeMatrixEXT */
+        PUSH_FP8(17U, 5345U);  /* VulkanMemoryModel */
+        PUSH_FP8(17U, 5347U);  /* PhysicalStorageBufferAddresses */
+        PUSH_FP8(17U, 6022U);  /* CooperativeMatrixKHR */
+
+        const char *exts[3] = {
+            "SPV_EXT_float8",
+            "SPV_KHR_cooperative_matrix",
+            "SPV_KHR_physical_storage_buffer",
+        };
+        for (uint32_t ei = 0U; ei < 3U; ++ei) {
+            size_t sl = strlen(exts[ei]) + 1U;
+            uint32_t wl = (uint32_t)((sl + 3U) / 4U);
+            buf[p++] = ((wl + 1U) << 16U) | 10U;
+            memset(&buf[p], 0, (size_t)wl * 4U);
+            memcpy(&buf[p], exts[ei], sl);
+            p += wl;
+        }
+        {
+            const char g[] = "GLSL.std.450";
+            uint32_t wl = (uint32_t)((sizeof(g) + 3U) / 4U);
+            buf[p++] = ((wl + 2U) << 16U) | 11U;
+            buf[p++] = id_glsl;
+            memcpy(&buf[p], g, sizeof(g));
+            p += wl;
+        }
+        PUSH_FP8(14U, 5348U, 3U); /* PhysicalStorageBuffer64 Vulkan */
+        PUSH_FP8(15U, 5U, id_main, 0x6E69616DU, 0U, id_sh_var, id_v_wgx, id_v_wgy, id_v_lane);
+        PUSH_FP8(16U, id_main, 17U, 32U, 1U, 1U); /* LocalSize 32 1 1 */
+        PUSH_FP8(5U, id_helper_fn, 0x706C6568U, 0U); /* OpName %helper "help" */
+
+        PUSH_FP8(19U, id_void);
+        PUSH_FP8(33U, id_fn, id_void);
+        PUSH_FP8(22U, id_f32, 32U);
+        PUSH_FP8(21U, id_u32, 32U, 0U);
+        PUSH_FP8(23U, id_v2u32, id_u32, 2U);
+        PUSH_FP8(23U, id_v4f32, id_f32, 4U);
+        PUSH_FP8(20U, id_bool);
+        PUSH_FP8(22U, id_fp8, 8U, 4214U);
+        PUSH_FP8(43U, id_u32, id_c0, 0U);
+        PUSH_FP8(43U, id_u32, id_c1, 1U);
+        PUSH_FP8(43U, id_u32, id_c2, 2U);
+        PUSH_FP8(43U, id_u32, id_c3, 3U);
+        PUSH_FP8(43U, id_u32, id_c4, 4U);
+        PUSH_FP8(43U, id_u32, id_c5, 5U);
+        PUSH_FP8(43U, id_u32, id_c6, 6U);
+        PUSH_FP8(43U, id_u32, id_c7, 7U);
+        PUSH_FP8(43U, id_u32, id_c16, 16U);
+        PUSH_FP8(43U, id_u32, id_c256, 256U);
+        PUSH_FP8(43U, id_u32, id_cstride, 15392U);
+        PUSH_FP8(43U, id_f32, id_cf1, 0x3F800000U);
+        PUSH_FP8(43U, id_f32, id_cf2, 0x40000000U);
+        PUSH_FP8(43U, id_f32, id_cfp, 0x3FB8AA3BU); /* +log2(e) */
+        PUSH_FP8(43U, id_f32, id_cfn, 0xBFB8AA3BU); /* -log2(e) */
+        PUSH_FP8(41U, id_bool, id_c_true);
+        PUSH_FP8(4456U, id_cm_acc, id_f32, id_c3, id_c16, id_c16, id_c2);
+        PUSH_FP8(4456U, id_cm_a, id_fp8, id_c3, id_c16, id_c16, id_c0);
+        PUSH_FP8(4456U, id_cm_b, id_fp8, id_c3, id_c16, id_c16, id_c1);
+        PUSH_FP8(46U, id_cm_acc, id_cnull_acc);
+        PUSH_FP8(46U, id_cm_a, id_cnull_a);
+        PUSH_FP8(46U, id_cm_b, id_cnull_b);
+        PUSH_FP8(28U, id_arr256, id_u32, id_c256);
+        PUSH_FP8(32U, id_ptr_wg_arr, 4U, id_arr256);
+        PUSH_FP8(59U, id_ptr_wg_arr, id_sh_var, 4U);
+        PUSH_FP8(32U, id_ptr_wg_u32, 4U, id_u32);
+        PUSH_FP8(32U, id_ptr_fn_acc, 7U, id_cm_acc);
+        PUSH_FP8(33U, id_helper_fn_ty, id_cm_acc);
+        PUSH_FP8(25U, id_img_ty, id_f32, 1U, 0U, 0U, 0U, 2U, 0U);
+        PUSH_FP8(46U, id_img_ty, id_img_val);
+        PUSH_FP8(32U, id_ptr_in_u32, 1U, id_u32);
+        PUSH_FP8(59U, id_ptr_in_u32, id_v_wgx, 1U);
+        PUSH_FP8(59U, id_ptr_in_u32, id_v_wgy, 1U);
+        PUSH_FP8(59U, id_ptr_in_u32, id_v_lane, 1U);
+
+        /* main() */
+        PUSH_FP8(54U, id_void, id_main, 0U, id_fn);
+        PUSH_FP8(248U, id_lbl_entry);
+        PUSH_FP8(59U, id_ptr_fn_acc, id_fn_var, 7U);
+        if (vkd3d_layout == 0) {
+            PUSH_FP8(61U, id_u32, id_wgx, id_v_wgx);
+            PUSH_FP8(61U, id_u32, id_wgy, id_v_wgy);
+        }
+        PUSH_FP8(249U, id_lbl_ml);
+
+        uint32_t next_id = 100U;
+        PUSH_FP8(248U, id_lbl_ml);
+        if (vkd3d_layout == 1) {
+            PUSH_FP8(61U, id_u32, id_wgx, id_v_wgx);
+            PUSH_FP8(61U, id_u32, id_wgy, id_v_wgy);
+        }
+        PUSH_FP8(196U, id_u32, id_ox_base, id_wgx, id_c6);
+        uint32_t last_cm = id_cnull_acc;
+        for (uint32_t m = 0U; m < 26U; ++m) {
+            uint32_t cid = next_id++;
+            PUSH_FP8(4459U, id_cm_acc, cid, id_cnull_a, id_cnull_b, last_cm);
+            last_cm = cid;
+        }
+        PUSH_FP8(249U, id_lbl_mid);
+
+        PUSH_FP8(248U, id_lbl_mid);
+        PUSH_FP8(196U, id_u32, id_oy_base, id_wgy, id_c1);
+        PUSH_FP8(249U, id_lbl_pre);
+
+        PUSH_FP8(248U, id_lbl_pre);
+        PUSH_FP8(62U, id_fn_var, last_cm);
+        {
+            uint32_t call_id = next_id++;
+            PUSH_FP8(57U, id_cm_acc, call_id, id_helper_fn);
+            PUSH_FP8(62U, id_fn_var, call_id);
+        }
+        PUSH_FP8(249U, id_lbl_out);
+
+        PUSH_FP8(248U, id_lbl_out);
+        PUSH_FP8(245U, id_u32, id_ophi, id_c0, id_lbl_pre, id_onxt, id_lbl_out_cont);
+        PUSH_FP8(246U, id_lbl_out_merge, id_lbl_out_cont, 0U);
+        PUSH_FP8(249U, id_lbl_in);
+
+        PUSH_FP8(248U, id_lbl_in);
+        PUSH_FP8(245U, id_u32, id_iphi, id_c0, id_lbl_out, id_inxt, id_lbl_in_cont);
+        uint32_t head_cm = next_id++;
+        PUSH_FP8(4459U, id_cm_acc, head_cm, id_cnull_a, id_cnull_b, id_cnull_acc);
+        PUSH_FP8(246U, id_lbl_in_merge, id_lbl_in_cont, 0U);
+        PUSH_FP8(249U, id_lbl_bias);
+
+        PUSH_FP8(248U, id_lbl_bias);
+        PUSH_FP8(249U, id_lbl_head);
+
+        PUSH_FP8(248U, id_lbl_head);
+        uint32_t ac_st = next_id++;
+        PUSH_FP8(65U, id_ptr_wg_u32, ac_st, id_sh_var, id_c0);
+        PUSH_FP8(4458U, ac_st, head_cm, id_c1, id_c16);
+
+        uint32_t slot_ld[8];
+        const uint32_t c_slots[8] = { id_c0, id_c1, id_c2, id_c3, id_c4, id_c5, id_c6, id_c7 };
+        for (uint32_t s = 0U; s < 8U; ++s) {
+            uint32_t l_id = next_id++;
+            uint32_t sh_id = next_id++;
+            PUSH_FP8(61U, id_u32, l_id, id_v_lane);
+            PUSH_FP8(196U, id_u32, sh_id, l_id, id_c3);
+            uint32_t idx_id = sh_id;
+            if (s > 0U) {
+                idx_id = next_id++;
+                PUSH_FP8(197U, id_u32, idx_id, sh_id, c_slots[s]);
+            }
+            uint32_t ac_id = next_id++;
+            slot_ld[s] = next_id++;
+            PUSH_FP8(65U, id_ptr_wg_u32, ac_id, id_sh_var, idx_id);
+            PUSH_FP8(61U, id_u32, slot_ld[s], ac_id);
+        }
+
+        PUSH_FP8(61U, id_u32, id_lane, id_v_lane);
+        PUSH_FP8(128U, id_u32, id_oy, id_iphi, id_oy_base);
+        PUSH_FP8(196U, id_u32, id_ox_sh, id_ophi, id_c5);
+        PUSH_FP8(128U, id_u32, id_ox_add, id_ox_sh, id_ox_base);
+        PUSH_FP8(128U, id_u32, id_ox, id_ox_add, id_lane);
+
+        uint32_t fdiv[8];
+        for (uint32_t s = 0U; s < 8U; ++s) {
+            uint32_t bc = next_id++;
+            PUSH_FP8(124U, id_f32, bc, slot_ld[s]);
+            if (s == 0U) {
+                uint32_t mp = next_id++, ep = next_id++, mn = next_id++, en = next_id++;
+                uint32_t sb = next_id++, ad = next_id++;
+                fdiv[s] = next_id++;
+                PUSH_FP8(133U, id_f32, mp, bc, id_cfp);
+                PUSH_FP8(12U, id_f32, ep, id_glsl, 29U, mp);
+                PUSH_FP8(133U, id_f32, mn, bc, id_cfn);
+                PUSH_FP8(12U, id_f32, en, id_glsl, 29U, mn);
+                PUSH_FP8(131U, id_f32, sb, ep, en);
+                PUSH_FP8(129U, id_f32, ad, en, ep);
+                PUSH_FP8(136U, id_f32, fdiv[s], sb, ad);
+            } else {
+                uint32_t mn = next_id++, ex = next_id++, ad = next_id++;
+                uint32_t num = (s == 1U || s == 2U) ? id_cf2 : id_cf1;
+                fdiv[s] = next_id++;
+                PUSH_FP8(133U, id_f32, mn, bc, id_cfn);
+                PUSH_FP8(12U, id_f32, ex, id_glsl, 29U, mn);
+                PUSH_FP8(129U, id_f32, ad, ex, id_cf1);
+                PUSH_FP8(136U, id_f32, fdiv[s], num, ad);
+            }
+        }
+        PUSH_FP8(80U, id_v2u32, id_coord, id_ox, id_oy);
+        uint32_t v_rec = next_id++, v_recon = next_id++;
+        PUSH_FP8(80U, id_v4f32, v_rec, fdiv[4], fdiv[5], fdiv[6], fdiv[7]);
+        PUSH_FP8(80U, id_v4f32, v_recon, fdiv[0], fdiv[1], fdiv[2], fdiv[3]);
+        PUSH_FP8(99U, id_img_val, id_coord, v_rec);
+        PUSH_FP8(99U, id_img_val, id_coord, v_recon);
+        PUSH_FP8(99U, id_img_val, id_coord, v_recon);
+        PUSH_FP8(128U, id_u32, id_inxt, id_iphi, id_c1);
+        PUSH_FP8(250U, id_c_true, id_lbl_in_merge, id_lbl_in_cont);
+
+        PUSH_FP8(248U, id_lbl_in_cont);
+        PUSH_FP8(249U, id_lbl_in);
+        PUSH_FP8(248U, id_lbl_in_merge);
+        PUSH_FP8(128U, id_u32, id_onxt, id_ophi, id_c1);
+        PUSH_FP8(250U, id_c_true, id_lbl_out_merge, id_lbl_out_cont);
+        PUSH_FP8(248U, id_lbl_out_cont);
+        PUSH_FP8(249U, id_lbl_out);
+        PUSH_FP8(248U, id_lbl_out_merge);
+        buf[p++] = (1U << 16U) | 253U; /* OpReturn */
+        buf[p++] = (1U << 16U) | 56U;  /* OpFunctionEnd */
+
+        /* Dead helper function (must be stripped completely) */
+        PUSH_FP8(54U, id_cm_acc, id_helper_fn, 0U, id_helper_fn_ty);
+        PUSH_FP8(248U, id_lbl_helper);
+        PUSH_FP8(254U, id_cnull_acc);
+        buf[p++] = (1U << 16U) | 56U;  /* OpFunctionEnd */
+#undef PUSH_FP8
+
+        buf[0] = 0x07230203U;
+        buf[1] = 0x00010600U;
+        buf[2] = 0U;
+        buf[3] = next_id;
+        buf[4] = 0U;
+
+        CHECK(fsr4_postpass_spirv_is_candidate(buf, p));
+        uint32_t *fp8_out = NULL;
+        size_t fp8_out_n = 0U;
+        Fsr4PostpassPatchStats fp8_st;
+        memset(&fp8_st, 0, sizeof(fp8_st));
+        CHECK(fsr4_postpass_spirv_patch(buf, p, test_bda, &fp8_out, &fp8_out_n, &fp8_st));
+        CHECK(fp8_out != NULL && fp8_out_n > 5U && fp8_out_n < p);
+        CHECK(fp8_st.is_fp8_cmat);
+        CHECK(fp8_st.orig_sdot_count == 27U);
+        CHECK(fp8_st.patched_sdot_count == 0U);
+        CHECK(fp8_st.scratch_stride_u32 == 15392U);
+
+        uint32_t cmat_ops = 0U, f8_caps = 0U, unpacks = 0U, funcs = 0U;
+        bool has_i64 = false, has_bda = false, has_sh_in_ep = false;
+        bool has_wgx_def = false, has_wgy_def = false;
+        size_t q = 5U;
+        while (q < fp8_out_n) {
+            uint16_t op = (uint16_t)(fp8_out[q] & 0xFFFFU);
+            uint32_t len = fp8_out[q] >> 16U;
+            CHECK(len >= 1U && q + len <= fp8_out_n);
+            if (op >= 4456U && op <= 4460U) cmat_ops++;
+            if (op == 61U && len >= 4U) {
+                if (fp8_out[q + 2U] == id_wgx) has_wgx_def = true;
+                if (fp8_out[q + 2U] == id_wgy) has_wgy_def = true;
+            }
+            if (op == 17U && len == 2U) {
+                if (fp8_out[q + 1U] == 11U) has_i64 = true;
+                if (fp8_out[q + 1U] == 4212U || fp8_out[q + 1U] == 4213U || fp8_out[q + 1U] == 6022U) f8_caps++;
+            }
+            if (op == 12U && len >= 5U && fp8_out[q + 4U] == 64U) unpacks++;
+            if (op == 54U) funcs++;
+            if (op == 43U && len == 5U) {
+                uint64_t v = (uint64_t)fp8_out[q + 3U] | ((uint64_t)fp8_out[q + 4U] << 32U);
+                if (v == test_bda) has_bda = true;
+            }
+            if (op == 15U) {
+                for (uint32_t k = 4U; k < len; ++k) {
+                    if (fp8_out[q + k] == id_sh_var) has_sh_in_ep = true;
+                }
+            }
+            q += len;
+        }
+        CHECK(cmat_ops == 0U);
+        CHECK(f8_caps == 0U);
+        CHECK(unpacks == 2U);
+        CHECK(funcs == 1U);
+        CHECK(has_i64 && has_bda && !has_sh_in_ep && has_wgx_def && has_wgy_def);
+        free(fp8_out);
+    }
 }
 
 static void test_postpass_cmat_layer_e2e_routes(void) {
@@ -6384,9 +6686,10 @@ static void test_postpass_cmat_layer_e2e_routes(void) {
     free(spv);
 
     pthread_rwlock_rdlock(&dd->handle_lock);
-    VkPipeline fast_pp_pipe = layer_find_postpass_fast_pipeline_locked(dd, orig_pp_pipe);
+    bool fast_is_fp8 = true;
+    VkPipeline fast_pp_pipe = layer_find_postpass_fast_pipeline_locked(dd, orig_pp_pipe, &fast_is_fp8);
     pthread_rwlock_unlock(&dd->handle_lock);
-    CHECK(fast_pp_pipe != VK_NULL_HANDLE && fast_pp_pipe != orig_pp_pipe);
+    CHECK(fast_pp_pipe != VK_NULL_HANDLE && fast_pp_pipe != orig_pp_pipe && !fast_is_fp8);
     CHECK(dd->hybrid.b_head_meta.valid && dd->hybrid.head_meta_bda != 0ULL);
 
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -6549,7 +6852,7 @@ static void test_postpass_cmat_layer_e2e_routes(void) {
     pfn_dp(dev, orig_pp_pipe, NULL);
     CHECK(g_rm.destroy_pipe_calls == 2U);
     pthread_rwlock_rdlock(&dd->handle_lock);
-    CHECK(layer_find_postpass_fast_pipeline_locked(dd, orig_pp_pipe) == VK_NULL_HANDLE);
+    CHECK(layer_find_postpass_fast_pipeline_locked(dd, orig_pp_pipe, NULL) == VK_NULL_HANDLE);
     pthread_rwlock_unlock(&dd->handle_lock);
 
     unsetenv("AURORA_FSR4_ANE_GPU_FRACTION");
@@ -7071,7 +7374,7 @@ static void test_abi_v32_gate_and_auto_route_order(void) {
     snprintf(wpath, sizeof(wpath), "%s/fsr4_default.fsr4w", dir);
     snprintf(ps_1080_tile, sizeof(ps_1080_tile), "%s/fsr4_default_h16_post_stem_tile_960x124.hwx", dir);
     snprintf(ps_3456_tile, sizeof(ps_3456_tile), "%s/fsr4_default_h16_post_stem_tile_1728x240.hwx", dir);
-    snprintf(ps_3456_pro, sizeof(ps_3456_pro), "%s/fsr4_default_h16_post_stem_tile_1728x296.hwx", dir);
+    snprintf(ps_3456_pro, sizeof(ps_3456_pro), "%s/fsr4_default_h16_post_stem_tile_1728x328.hwx", dir);
     snprintf(ps_1080_pure, sizeof(ps_1080_pure), "%s/fsr4_default_h16_post_stem_960x540.hwx", dir);
     {
         fsr4_hybrid_weights_t syn;
@@ -7171,16 +7474,16 @@ static void test_abi_v32_gate_and_auto_route_order(void) {
     CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
     CHECK(cb->sentinel_route.tile_plan.split_y == 1792U);
 
-    /* 5. ABI v3.3 at 3456x2234 AUTO on 16c Pro -> core-scales HYBRID_TILE to 0.75 */
+    /* 5. ABI v3.3 at 3456x2234 AUTO on 16c Pro -> core-scales HYBRID_TILE to 0.72 */
     dd->gpu_cores = 16U;
-    dd->ane.loaded_grid_h = 296U;
+    dd->ane.loaded_grid_h = 328U;
     CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
     record_scratch_sentinel_hndl(dev, cmd, FSR4_ANE_MODE_AUTO, 0U, 3456U, 2234U,
                                  stride_4k, res1_fp8, 5U,
                                  scratch_buf, 0ULL, slice_bytes, 66547328ULL, slice_bytes, status_buf);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
     CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
-    CHECK(cb->sentinel_route.tile_plan.split_y == 1680U);
+    CHECK(cb->sentinel_route.tile_plan.split_y == 1616U);
 
     unsetenv("AURORA_FSR4_ANE_CACHE_DIR");
     pfn_dd(dev, NULL);

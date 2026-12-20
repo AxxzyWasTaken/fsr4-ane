@@ -384,10 +384,11 @@ typedef struct TrackedPostpassShader {
     struct TrackedPostpassShader *next;
 } TrackedPostpassShader;
 
-/* Tracked companion BDA-bypass compute pipeline for a 3-scale INT8 postpass pipeline */
+/* Tracked companion BDA-bypass compute pipeline for a 3-scale INT8/FP8 postpass pipeline */
 typedef struct TrackedPostpassPipeline {
     VkPipeline                      orig_pipe;
     VkPipeline                      fast_pipe;
+    bool                            is_fp8_cmat;
     struct TrackedPostpassPipeline *next;
 } TrackedPostpassPipeline;
 
@@ -832,7 +833,7 @@ void layer_remove_desc_sets_for_pool_wrlocked(DeviceData *dev, VkDescriptorPool 
 uint32_t layer_find_cmd_pool_qf_locked(DeviceData *dev, VkCommandPool pool);
 
 TrackedImage *layer_find_image_locked(DeviceData *dev, VkImage image);
-VkPipeline layer_find_postpass_fast_pipeline_locked(DeviceData *dev, VkPipeline orig_pipe);
+VkPipeline layer_find_postpass_fast_pipeline_locked(DeviceData *dev, VkPipeline orig_pipe, bool *out_is_fp8_cmat);
 VkImageView layer_get_or_create_cached_image_view(
     DeviceData *dev, VkImage image, VkFormat format_hint);
 void layer_destroy_all_cached_image_views(DeviceData *dev);

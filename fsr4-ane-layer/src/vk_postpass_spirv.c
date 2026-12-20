@@ -70,13 +70,17 @@
 #define SPV_OP_CONVERT_STOF                 111U
 #define SPV_OP_UCONVERT                     113U
 #define SPV_OP_CONVERT_UTOPTR               120U
+#define SPV_OP_BITCAST                      124U
 #define SPV_OP_IADD                         128U
 #define SPV_OP_FADD                         129U
 #define SPV_OP_FSUB                         131U
 #define SPV_OP_IMUL                         132U
 #define SPV_OP_FMUL                         133U
 #define SPV_OP_FDIV                         136U
+#define SPV_OP_SHIFT_RIGHT_LOGICAL          194U
 #define SPV_OP_SHIFT_LEFT_LOGICAL           196U
+#define SPV_OP_BITWISE_OR                   197U
+#define SPV_OP_BITWISE_AND                  199U
 #define SPV_OP_CONTROL_BARRIER              224U
 #define SPV_OP_MEMORY_BARRIER               225U
 #define SPV_OP_ATOMIC_STORE                 228U
@@ -108,21 +112,31 @@
 #define SPV_OP_EXECUTION_MODE_ID            331U
 #define SPV_OP_DECORATE_ID                  332U
 #define SPV_OP_SDOT                         4450U
+#define SPV_OP_TYPE_COOP_MAT_KHR            4456U
+#define SPV_OP_COOP_MAT_LOAD_KHR            4457U
+#define SPV_OP_COOP_MAT_STORE_KHR           4458U
+#define SPV_OP_COOP_MAT_MUL_ADD_KHR         4459U
+#define SPV_OP_COOP_MAT_LENGTH_KHR          4460U
 #define SPV_OP_TERMINATE_INVOCATION         4416U
 #define SPV_OP_DECORATE_STRING              5632U
 #define SPV_OP_MEMBER_DECORATE_STRING       5633U
 
 /* Capabilities */
 #define SPV_CAP_INT64                       11U
+#define SPV_CAP_FLOAT8_EXT                  4212U
+#define SPV_CAP_FLOAT8_COOP_MAT_EXT         4213U
 #define SPV_CAP_PHYS_STORAGE_BUF_ADDR       5347U
 #define SPV_CAP_DOT_PRODUCT_INPUT_ALL       6016U
 #define SPV_CAP_DOT_PRODUCT_INPUT_4X8       6017U
 #define SPV_CAP_DOT_PRODUCT_INPUT_4X8_PACK  6018U
 #define SPV_CAP_DOT_PRODUCT                 6019U
+#define SPV_CAP_COOP_MAT_KHR                6022U
 
 /* Addressing / Storage / Execution / Decoration / Memory */
 #define SPV_ADDR_LOGICAL                    0U
 #define SPV_ADDR_PHYSICAL_STORAGE_BUFFER64  5348U
+#define SPV_STORAGE_WORKGROUP               4U
+#define SPV_STORAGE_FUNCTION                7U
 #define SPV_STORAGE_PHYSICAL_STORAGE_BUF    5349U
 #define SPV_EXEC_MODE_LOCAL_SIZE            17U
 #define SPV_DEC_BLOCK                       2U
@@ -134,12 +148,19 @@
 #define GLSL_STD_450_UMIN                   38U
 #define GLSL_STD_450_UNPACK_UNORM_4X8       64U
 
-/* Exact FSR 4.1 3-scale INT8 postpass constants */
+/* Exact FSR 4.1 3-scale postpass constants */
 #define FSR4_3SCALE_SDOT_COUNT              960U
+#define FSR4_FP8_CMAT_MUL_ADD_COUNT         27U
 #define FSR4_HEAD_LOG2E_DIV_2048_F32        0.000704440929F
 #define FSR4_RHO_SCALE_F32_BITS             0x40008102U /* 255.0F / 127.0F */
 #define FSR4_NEG_ONE_F32_BITS               0xBF800000U /* -1.0F */
 #define FSR4_TWO_F32_BITS                   0x40000000U /*  2.0F */
+
+typedef enum Fsr4PostpassKind {
+    FSR4_PP_NONE = 0,
+    FSR4_PP_INT8 = 1,
+    FSR4_PP_FP8_CMAT = 2,
+} Fsr4PostpassKind;
 
 typedef struct SpvInst {
     uint32_t *words;
@@ -228,6 +249,7 @@ static uint32_t spv_result_id_operand(uint16_t op, uint32_t len)
     case SPV_OP_UNREACHABLE:
     case SPV_OP_TERMINATE_INVOCATION:
     case SPV_OP_MODULE_PROCESSED:
+    case SPV_OP_COOP_MAT_STORE_KHR:
     case 9U:   /* OpNoLine */
     case 256U: /* OpLifetimeStart */
     case 257U: /* OpLifetimeStop */
@@ -253,6 +275,7 @@ static uint32_t spv_result_id_operand(uint16_t op, uint32_t len)
     case SPV_OP_TYPE_POINTER:
     case 33U: /* OpTypeFunction */
     case 39U: /* OpTypeForwardPointer */
+    case SPV_OP_TYPE_COOP_MAT_KHR:
         return (len >= 2U) ? 1U : 0U;
 
     default:
@@ -422,6 +445,41 @@ static void spv_collect_used_ids(const SpvInst *inst, uint32_t bound, uint32_t *
         }
         *out_n = n;
         return;
+    } else if (inst->op == SPV_OP_COOP_MAT_LOAD_KHR) {
+        if (inst->len >= 5U) {
+            if (inst->words[3] < bound) out_ids[n++] = inst->words[3];
+            if (inst->words[4] < bound) out_ids[n++] = inst->words[4];
+        }
+        if (inst->len >= 6U && inst->words[5] < bound) {
+            out_ids[n++] = inst->words[5];
+        }
+        *out_n = n;
+        return;
+    } else if (inst->op == SPV_OP_COOP_MAT_STORE_KHR) {
+        if (inst->len >= 4U) {
+            if (inst->words[1] < bound) out_ids[n++] = inst->words[1];
+            if (inst->words[2] < bound) out_ids[n++] = inst->words[2];
+            if (inst->words[3] < bound) out_ids[n++] = inst->words[3];
+        }
+        if (inst->len >= 5U && inst->words[4] < bound) {
+            out_ids[n++] = inst->words[4];
+        }
+        *out_n = n;
+        return;
+    } else if (inst->op == SPV_OP_COOP_MAT_MUL_ADD_KHR) {
+        if (inst->len >= 6U) {
+            if (inst->words[3] < bound) out_ids[n++] = inst->words[3];
+            if (inst->words[4] < bound) out_ids[n++] = inst->words[4];
+            if (inst->words[5] < bound) out_ids[n++] = inst->words[5];
+        }
+        *out_n = n;
+        return;
+    } else if (inst->op == SPV_OP_COOP_MAT_LENGTH_KHR) {
+        if (inst->len >= 4U && inst->words[3] < bound) {
+            out_ids[n++] = inst->words[3];
+        }
+        *out_n = n;
+        return;
     } else if (rid_op == 2U) {
         start = 3U;
     } else if (rid_op == 1U) {
@@ -436,24 +494,30 @@ static void spv_collect_used_ids(const SpvInst *inst, uint32_t bound, uint32_t *
     *out_n = n;
 }
 
-bool fsr4_postpass_spirv_is_candidate(const uint32_t *words, size_t word_count)
+static Fsr4PostpassKind detect_postpass_kind(const uint32_t *words, size_t word_count)
 {
     if (!words || word_count < 5U || words[0] != SPV_MAGIC) {
-        return false;
+        return FSR4_PP_NONE;
     }
     uint32_t bound = words[3];
     if (bound == 0U || bound > (1U << 24)) {
-        return false;
+        return FSR4_PP_NONE;
     }
 
     bool has_valid_addr_model = false;
     bool has_local_256 = false;
+    bool has_local_32 = false;
     bool has_glsl450 = false;
     bool has_scale_pos = false;
     bool has_scale_neg = false;
     bool has_lite_alt = false;
     bool has_valid_stride = false;
+    bool has_cap_fp8_cmat = false;
+    bool has_cap_cmat = false;
     uint32_t n_sdot = 0U;
+    uint32_t n_cmat_mul_add = 0U;
+    uint32_t n_cmat_store = 0U;
+    uint32_t n_img_write = 0U;
     uint32_t f32_type = 0U;
     uint32_t u32_type = 0U;
     uint32_t i32_type = 0U;
@@ -464,10 +528,19 @@ bool fsr4_postpass_spirv_is_candidate(const uint32_t *words, size_t word_count)
         uint16_t op = (uint16_t)(hdr & 0xFFFFU);
         uint32_t len = hdr >> 16U;
         if (len == 0U || pos + len > word_count) {
-            return false;
+            return FSR4_PP_NONE;
         }
         const uint32_t *w = &words[pos];
         switch (op) {
+        case SPV_OP_CAPABILITY:
+            if (len == 2U) {
+                if (w[1] == SPV_CAP_FLOAT8_COOP_MAT_EXT) {
+                    has_cap_fp8_cmat = true;
+                } else if (w[1] == SPV_CAP_COOP_MAT_KHR) {
+                    has_cap_cmat = true;
+                }
+            }
+            break;
         case SPV_OP_MEMORY_MODEL:
             if (len >= 3U &&
                 (w[1] == SPV_ADDR_PHYSICAL_STORAGE_BUFFER64 || w[1] == SPV_ADDR_LOGICAL)) {
@@ -475,9 +548,12 @@ bool fsr4_postpass_spirv_is_candidate(const uint32_t *words, size_t word_count)
             }
             break;
         case SPV_OP_EXECUTION_MODE:
-            if (len >= 6U && w[2] == SPV_EXEC_MODE_LOCAL_SIZE &&
-                w[3] == 256U && w[4] == 1U && w[5] == 1U) {
-                has_local_256 = true;
+            if (len >= 6U && w[2] == SPV_EXEC_MODE_LOCAL_SIZE && w[4] == 1U && w[5] == 1U) {
+                if (w[3] == 256U) {
+                    has_local_256 = true;
+                } else if (w[3] == 32U) {
+                    has_local_32 = true;
+                }
             }
             break;
         case SPV_OP_EXT_INST_IMPORT:
@@ -522,16 +598,40 @@ bool fsr4_postpass_spirv_is_candidate(const uint32_t *words, size_t word_count)
         case SPV_OP_SDOT:
             n_sdot++;
             break;
+        case SPV_OP_COOP_MAT_MUL_ADD_KHR:
+            n_cmat_mul_add++;
+            break;
+        case SPV_OP_COOP_MAT_STORE_KHR:
+            n_cmat_store++;
+            break;
+        case SPV_OP_IMAGE_WRITE:
+            n_img_write++;
+            break;
         default:
             break;
         }
         pos += len;
     }
 
-    return has_valid_addr_model && has_local_256 && has_glsl450 &&
-           has_scale_pos && has_scale_neg &&
-           !has_lite_alt && has_valid_stride &&
-           n_sdot == FSR4_3SCALE_SDOT_COUNT;
+    if (has_valid_addr_model && has_local_256 && has_glsl450 &&
+        has_scale_pos && has_scale_neg &&
+        !has_lite_alt && has_valid_stride &&
+        n_sdot == FSR4_3SCALE_SDOT_COUNT) {
+        return FSR4_PP_INT8;
+    }
+    if (has_valid_addr_model && has_local_32 && has_glsl450 &&
+        has_cap_fp8_cmat && has_cap_cmat &&
+        !has_lite_alt && has_valid_stride &&
+        n_cmat_mul_add == FSR4_FP8_CMAT_MUL_ADD_COUNT &&
+        n_cmat_store == 1U && n_img_write >= 3U) {
+        return FSR4_PP_FP8_CMAT;
+    }
+    return FSR4_PP_NONE;
+}
+
+bool fsr4_postpass_spirv_is_candidate(const uint32_t *words, size_t word_count)
+{
+    return detect_postpass_kind(words, word_count) != FSR4_PP_NONE;
 }
 
 static bool inst_list_push(SpvInstList *list, const uint32_t *words, uint32_t len)
@@ -717,7 +817,7 @@ static bool mark_list_consts(
     return true;
 }
 
-bool fsr4_postpass_spirv_patch(
+static bool patch_postpass_int8(
     const uint32_t *in_words,
     size_t in_word_count,
     uint64_t meta_bda,
@@ -725,13 +825,6 @@ bool fsr4_postpass_spirv_patch(
     size_t *out_word_count,
     Fsr4PostpassPatchStats *out_stats)
 {
-    if (!in_words || in_word_count < 5U || meta_bda == 0ULL || !out_words || !out_word_count) {
-        return false;
-    }
-    if (!fsr4_postpass_spirv_is_candidate(in_words, in_word_count)) {
-        return false;
-    }
-
     uint32_t bound = in_words[3];
     if (bound == 0U || bound > (1U << 24)) {
         return false;
@@ -1954,6 +2047,7 @@ bool fsr4_postpass_spirv_patch(
         out_stats->orig_word_count = (uint32_t)in_word_count;
         out_stats->patched_word_count = (uint32_t)total_words;
         out_stats->scratch_stride_u32 = scratch_stride;
+        out_stats->is_fp8_cmat = false;
     }
     ok = true;
 
@@ -1994,4 +2088,1476 @@ cleanup:
     inst_list_free(&new_caps);
     inst_list_free(&orig);
     return ok;
+}
+
+static bool is_fp8_cmat_cap(uint32_t cap)
+{
+    return cap == SPV_CAP_FLOAT8_EXT ||
+           cap == SPV_CAP_FLOAT8_COOP_MAT_EXT ||
+           cap == SPV_CAP_COOP_MAT_KHR;
+}
+
+static bool is_cmat_op(uint16_t op)
+{
+    return op == SPV_OP_TYPE_COOP_MAT_KHR ||
+           op == SPV_OP_COOP_MAT_LOAD_KHR ||
+           op == SPV_OP_COOP_MAT_STORE_KHR ||
+           op == SPV_OP_COOP_MAT_MUL_ADD_KHR ||
+           op == SPV_OP_COOP_MAT_LENGTH_KHR;
+}
+
+static uint32_t trace_ptr_base_var(
+    const SpvInst *insts,
+    const int32_t *def_idx,
+    uint32_t bound,
+    uint32_t ptr_id)
+{
+    uint32_t cur = ptr_id;
+    for (int hop = 0; hop < 8; ++hop) {
+        if (cur == 0U || cur >= bound || def_idx[cur] < 0) {
+            return 0U;
+        }
+        const SpvInst *in = &insts[(size_t)def_idx[cur]];
+        if (in->op == SPV_OP_VARIABLE) {
+            return cur;
+        }
+        if ((in->op == SPV_OP_ACCESS_CHAIN || in->op == SPV_OP_IN_BOUNDS_ACCESS_CHAIN ||
+             in->op == 83U /* OpCopyObject */) && in->len >= 4U) {
+            cur = in->words[3];
+            continue;
+        }
+        return 0U;
+    }
+    return 0U;
+}
+
+static bool is_shl_by_const(
+    const SpvInst *insts,
+    const int32_t *def_idx,
+    uint32_t bound,
+    const uint32_t *u32_const_val,
+    const uint8_t *is_u32_const,
+    uint32_t id,
+    uint32_t expected_shift,
+    uint32_t *out_lhs)
+{
+    if (id == 0U || id >= bound || def_idx[id] < 0) {
+        return false;
+    }
+    const SpvInst *in = &insts[(size_t)def_idx[id]];
+    if (in->op == SPV_OP_SHIFT_LEFT_LOGICAL && in->len == 5U) {
+        uint32_t sh = in->words[4];
+        if (sh < bound && is_u32_const[sh] && u32_const_val[sh] == expected_shift) {
+            if (out_lhs) {
+                *out_lhs = in->words[3];
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static void collect_iadd_leaves(
+    const SpvInst *insts,
+    const int32_t *def_idx,
+    uint32_t bound,
+    uint32_t id,
+    int depth,
+    uint32_t *leaves,
+    uint32_t *n_leaves,
+    uint32_t max_leaves)
+{
+    if (id == 0U || id >= bound || *n_leaves >= max_leaves) {
+        return;
+    }
+    if (depth > 0 && def_idx[id] >= 0) {
+        const SpvInst *in = &insts[(size_t)def_idx[id]];
+        if (in->op == SPV_OP_IADD && in->len == 5U) {
+            collect_iadd_leaves(insts, def_idx, bound, in->words[3], depth - 1, leaves, n_leaves, max_leaves);
+            collect_iadd_leaves(insts, def_idx, bound, in->words[4], depth - 1, leaves, n_leaves, max_leaves);
+            return;
+        }
+    }
+    leaves[(*n_leaves)++] = id;
+}
+
+static bool fp8_is_dce_root(uint16_t op)
+{
+    switch (op) {
+    case SPV_OP_FUNCTION:
+    case SPV_OP_FUNCTION_PARAMETER:
+    case SPV_OP_FUNCTION_END:
+    case SPV_OP_STORE:
+    case SPV_OP_COPY_MEMORY:
+    case SPV_OP_COPY_MEMORY_SIZED:
+    case SPV_OP_IMAGE_WRITE:
+    case SPV_OP_CONTROL_BARRIER:
+    case SPV_OP_MEMORY_BARRIER:
+    case SPV_OP_ATOMIC_STORE:
+    case SPV_OP_ATOMIC_EXCHANGE:
+    case SPV_OP_ATOMIC_COMPARE_EXCHANGE:
+    case SPV_OP_ATOMIC_IINCREMENT:
+    case SPV_OP_ATOMIC_IDECREMENT:
+    case SPV_OP_ATOMIC_IADD:
+    case SPV_OP_ATOMIC_ISUB:
+    case SPV_OP_ATOMIC_SMIN:
+    case SPV_OP_ATOMIC_UMIN:
+    case SPV_OP_ATOMIC_SMAX:
+    case SPV_OP_ATOMIC_UMAX:
+    case SPV_OP_ATOMIC_AND:
+    case SPV_OP_ATOMIC_OR:
+    case SPV_OP_ATOMIC_XOR:
+    case SPV_OP_LOOP_MERGE:
+    case SPV_OP_SELECTION_MERGE:
+    case SPV_OP_LABEL:
+    case SPV_OP_BRANCH:
+    case SPV_OP_BRANCH_CONDITIONAL:
+    case SPV_OP_SWITCH:
+    case SPV_OP_KILL:
+    case SPV_OP_RETURN:
+    case SPV_OP_RETURN_VALUE:
+    case SPV_OP_UNREACHABLE:
+    case SPV_OP_TERMINATE_INVOCATION:
+    case SPV_OP_LINE:
+    case 9U: /* OpNoLine */
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool patch_postpass_fp8_cmat(
+    const uint32_t *in_words,
+    size_t in_word_count,
+    uint64_t meta_bda,
+    uint32_t **out_words,
+    size_t *out_word_count,
+    Fsr4PostpassPatchStats *out_stats)
+{
+    uint32_t bound = in_words[3];
+    if (bound == 0U || bound > (1U << 24)) {
+        return false;
+    }
+
+    bool ok = false;
+    SpvInstList orig = {0};
+    SpvInstList new_caps = {0};
+    SpvInstList new_exts = {0};
+    SpvInstList new_decs = {0};
+    SpvInstList new_types = {0};
+    SpvInstList injected_entry = {0};
+    SpvInstList injected_head = {0};
+    SpvInstList out_insts = {0};
+
+    int32_t  *def_idx = NULL;
+    uint32_t *u32_const_val = NULL;
+    uint8_t  *is_u32_const = NULL;
+    float    *f32_const_val = NULL;
+    uint8_t  *is_f32_const = NULL;
+    uint8_t  *is_const_id = NULL;
+    uint8_t  *const_live = NULL;
+    uint8_t  *is_head_fdiv = NULL;
+    uint8_t  *id_alive = NULL;
+    uint8_t  *tainted = NULL;
+    int32_t  *inst_blk = NULL;
+    int32_t  *lbl_to_blk = NULL;
+    size_t   *blk_start = NULL;
+    size_t   *blk_end = NULL;
+    uint32_t *blk_lbl = NULL;
+    uint8_t  *blk_reach = NULL;
+    uint32_t *bfs_q = NULL;
+    size_t   *worklist = NULL;
+    uint32_t *op_scratch = NULL;
+    uint32_t *result_buf = NULL;
+
+    /* 1. Parse all instructions */
+    size_t pos = 5U;
+    while (pos < in_word_count) {
+        uint32_t hdr = in_words[pos];
+        uint32_t len = hdr >> 16U;
+        if (len == 0U || pos + len > in_word_count) {
+            goto cleanup;
+        }
+        if (!inst_list_push(&orig, &in_words[pos], len)) {
+            goto cleanup;
+        }
+        pos += len;
+    }
+
+    def_idx = (int32_t *)malloc((size_t)bound * sizeof(int32_t));
+    u32_const_val = (uint32_t *)calloc((size_t)bound, sizeof(uint32_t));
+    is_u32_const = (uint8_t *)calloc((size_t)bound, sizeof(uint8_t));
+    f32_const_val = (float *)calloc((size_t)bound, sizeof(float));
+    is_f32_const = (uint8_t *)calloc((size_t)bound, sizeof(uint8_t));
+    is_const_id = (uint8_t *)calloc((size_t)bound, sizeof(uint8_t));
+    const_live = (uint8_t *)calloc((size_t)bound, sizeof(uint8_t));
+    is_head_fdiv = (uint8_t *)calloc((size_t)bound, sizeof(uint8_t));
+    id_alive = (uint8_t *)calloc((size_t)bound, sizeof(uint8_t));
+    tainted = (uint8_t *)calloc((size_t)bound, sizeof(uint8_t));
+    inst_blk = (int32_t *)malloc(orig.count * sizeof(int32_t));
+    lbl_to_blk = (int32_t *)malloc((size_t)bound * sizeof(int32_t));
+    worklist = (size_t *)malloc(orig.count * sizeof(size_t));
+    op_scratch = (uint32_t *)malloc(512U * sizeof(uint32_t));
+    if (!def_idx || !u32_const_val || !is_u32_const || !f32_const_val || !is_f32_const ||
+        !is_const_id || !const_live || !is_head_fdiv || !id_alive || !tainted ||
+        !inst_blk || !lbl_to_blk || !worklist || !op_scratch) {
+        goto cleanup;
+    }
+    for (uint32_t i = 0U; i < bound; ++i) {
+        def_idx[i] = -1;
+        lbl_to_blk[i] = -1;
+    }
+    for (size_t i = 0U; i < orig.count; ++i) {
+        inst_blk[i] = -1;
+    }
+
+    /* 2. Global index: capabilities, extensions, types, constants, entry point */
+    bool has_cap_int64 = false;
+    bool has_cap_psb = false;
+    bool has_ext_psb = false;
+    uint32_t glsl450_id = 0U;
+    uint32_t main_id = 0U;
+    uint32_t t_u32 = 0U;
+    uint32_t t_i32 = 0U;
+    uint32_t t_u64 = 0U;
+    uint32_t t_f32 = 0U;
+    uint32_t t_v2u32 = 0U;
+    uint32_t t_v4f32 = 0U;
+    uint32_t c_u32_small[4] = {0U, 0U, 0U, 0U};
+    uint32_t c_neg_one = 0U;
+    uint32_t c_two = 0U;
+    uint32_t scratch_stride = 0U;
+    size_t first_func_idx = orig.count;
+
+    for (size_t i = 0U; i < orig.count; ++i) {
+        const SpvInst *in = &orig.items[i];
+        uint32_t rid_op = spv_result_id_operand(in->op, in->len);
+        if (rid_op != 0U && in->words[rid_op] < bound) {
+            def_idx[in->words[rid_op]] = (int32_t)i;
+        }
+        if (in->op == SPV_OP_FUNCTION && first_func_idx == orig.count) {
+            first_func_idx = i;
+        }
+        if (i < first_func_idx) {
+            if (in->op == SPV_OP_CAPABILITY && in->len == 2U) {
+                if (in->words[1] == SPV_CAP_INT64) has_cap_int64 = true;
+                if (in->words[1] == SPV_CAP_PHYS_STORAGE_BUF_ADDR) has_cap_psb = true;
+            } else if (in->op == SPV_OP_EXTENSION && in->len >= 2U) {
+                if (spv_str_eq(&in->words[1], in->len - 1U, "SPV_KHR_physical_storage_buffer")) {
+                    has_ext_psb = true;
+                }
+            } else if (in->op == SPV_OP_EXT_INST_IMPORT && in->len >= 3U) {
+                if (spv_str_eq(&in->words[2], in->len - 2U, "GLSL.std.450")) {
+                    glsl450_id = in->words[1];
+                }
+            } else if (in->op == SPV_OP_ENTRY_POINT && in->len >= 4U && in->words[1] == 5U /* GLCompute */) {
+                main_id = in->words[2];
+            } else if (in->op == SPV_OP_TYPE_INT && in->len == 4U) {
+                if (in->words[2] == 32U && in->words[3] == 0U && t_u32 == 0U) t_u32 = in->words[1];
+                if (in->words[2] == 32U && in->words[3] == 1U && t_i32 == 0U) t_i32 = in->words[1];
+                if (in->words[2] == 64U && in->words[3] == 0U && t_u64 == 0U) t_u64 = in->words[1];
+            } else if (in->op == SPV_OP_TYPE_FLOAT && in->len >= 3U && in->words[2] == 32U && t_f32 == 0U) {
+                t_f32 = in->words[1];
+            } else if (in->op == SPV_OP_TYPE_VECTOR && in->len == 4U) {
+                if (in->words[2] == t_u32 && in->words[3] == 2U && t_v2u32 == 0U) t_v2u32 = in->words[1];
+                if (in->words[2] == t_f32 && in->words[3] == 4U && t_v4f32 == 0U) t_v4f32 = in->words[1];
+            } else if (is_prunable_const_op(in->op) && in->len >= 3U && in->words[2] < bound) {
+                is_const_id[in->words[2]] = 1U;
+                if (in->op == SPV_OP_CONSTANT && in->len == 4U) {
+                    uint32_t tid = in->words[1];
+                    uint32_t cid = in->words[2];
+                    if (tid == t_u32) {
+                        is_u32_const[cid] = 1U;
+                        u32_const_val[cid] = in->words[3];
+                        if (in->words[3] < 4U && c_u32_small[in->words[3]] == 0U) {
+                            c_u32_small[in->words[3]] = cid;
+                        }
+                        if (is_valid_scratch_stride(in->words[3])) {
+                            scratch_stride = in->words[3];
+                        }
+                    } else if (tid == t_i32) {
+                        if (is_valid_scratch_stride(in->words[3])) {
+                            scratch_stride = in->words[3];
+                        }
+                    } else if (tid == t_f32) {
+                        is_f32_const[cid] = 1U;
+                        f32_const_val[cid] = u32_to_f32(in->words[3]);
+                        if (in->words[3] == FSR4_NEG_ONE_F32_BITS && c_neg_one == 0U) c_neg_one = cid;
+                        if (in->words[3] == FSR4_TWO_F32_BITS && c_two == 0U) c_two = cid;
+                    }
+                }
+            }
+        }
+    }
+
+    if (first_func_idx >= orig.count || glsl450_id == 0U || main_id == 0U ||
+        t_u32 == 0U || t_f32 == 0U || scratch_stride == 0U) {
+        goto cleanup;
+    }
+
+    /* 3. Locate main() bounds and map its basic blocks */
+    size_t main_func_idx = orig.count;
+    size_t main_end_idx = orig.count;
+    for (size_t i = first_func_idx; i < orig.count; ++i) {
+        if (orig.items[i].op == SPV_OP_FUNCTION && orig.items[i].len >= 5U &&
+            orig.items[i].words[2] == main_id) {
+            main_func_idx = i;
+            for (size_t j = i + 1U; j < orig.count; ++j) {
+                if (orig.items[j].op == SPV_OP_FUNCTION_END) {
+                    main_end_idx = j;
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    if (main_func_idx >= orig.count || main_end_idx >= orig.count) {
+        goto cleanup;
+    }
+
+    uint32_t n_blks = 0U;
+    for (size_t i = main_func_idx; i <= main_end_idx; ++i) {
+        if (orig.items[i].op == SPV_OP_LABEL) {
+            n_blks++;
+        }
+    }
+    if (n_blks < 6U) {
+        goto cleanup;
+    }
+    blk_start = (size_t *)malloc((size_t)n_blks * sizeof(size_t));
+    blk_end = (size_t *)malloc((size_t)n_blks * sizeof(size_t));
+    blk_lbl = (uint32_t *)malloc((size_t)n_blks * sizeof(uint32_t));
+    blk_reach = (uint8_t *)calloc((size_t)n_blks, sizeof(uint8_t));
+    bfs_q = (uint32_t *)malloc((size_t)n_blks * sizeof(uint32_t));
+    if (!blk_start || !blk_end || !blk_lbl || !blk_reach || !bfs_q) {
+        goto cleanup;
+    }
+
+    int32_t cur_blk = -1;
+    for (size_t i = main_func_idx; i <= main_end_idx; ++i) {
+        if (orig.items[i].op == SPV_OP_LABEL && orig.items[i].len >= 2U) {
+            if (cur_blk >= 0) {
+                blk_end[(size_t)cur_blk] = i - 1U;
+            }
+            cur_blk++;
+            blk_start[(size_t)cur_blk] = i;
+            blk_lbl[(size_t)cur_blk] = orig.items[i].words[1];
+            if (orig.items[i].words[1] < bound) {
+                lbl_to_blk[orig.items[i].words[1]] = cur_blk;
+            }
+        } else if (orig.items[i].op == SPV_OP_FUNCTION_END && cur_blk >= 0) {
+            blk_end[(size_t)cur_blk] = i - 1U;
+        }
+        if (cur_blk >= 0 && orig.items[i].op != SPV_OP_FUNCTION_END) {
+            inst_blk[i] = cur_blk;
+        }
+    }
+    if ((uint32_t)(cur_blk + 1) != n_blks) {
+        goto cleanup;
+    }
+
+    /* 4. Locate head_blk (single OpCooperativeMatrixStoreKHR), Workgroup sh_var, and 8 head OpFDivs */
+    size_t cmat_store_idx = orig.count;
+    for (size_t i = main_func_idx; i <= main_end_idx; ++i) {
+        if (orig.items[i].op == SPV_OP_COOP_MAT_STORE_KHR) {
+            if (cmat_store_idx != orig.count) {
+                goto cleanup;
+            }
+            cmat_store_idx = i;
+        }
+    }
+    if (cmat_store_idx >= orig.count || inst_blk[cmat_store_idx] < 0) {
+        goto cleanup;
+    }
+    uint32_t head_blk = (uint32_t)inst_blk[cmat_store_idx];
+    uint32_t sh_var = trace_ptr_base_var(orig.items, def_idx, bound, orig.items[cmat_store_idx].words[1]);
+    if (sh_var == 0U || def_idx[sh_var] < 0 ||
+        orig.items[(size_t)def_idx[sh_var]].op != SPV_OP_VARIABLE ||
+        orig.items[(size_t)def_idx[sh_var]].len < 4U ||
+        orig.items[(size_t)def_idx[sh_var]].words[3] != SPV_STORAGE_WORKGROUP) {
+        goto cleanup;
+    }
+
+    uint32_t slot_load_id[8] = {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
+    for (size_t i = cmat_store_idx + 1U; i <= blk_end[head_blk]; ++i) {
+        const SpvInst *in = &orig.items[i];
+        if (in->op != SPV_OP_LOAD || in->len < 4U) {
+            continue;
+        }
+        uint32_t ptr_id = in->words[3];
+        if (ptr_id >= bound || def_idx[ptr_id] < 0) {
+            continue;
+        }
+        const SpvInst *ac = &orig.items[(size_t)def_idx[ptr_id]];
+        if ((ac->op != SPV_OP_ACCESS_CHAIN && ac->op != SPV_OP_IN_BOUNDS_ACCESS_CHAIN) ||
+            ac->len != 5U || ac->words[3] != sh_var) {
+            continue;
+        }
+        uint32_t idx_id = ac->words[4];
+        if (idx_id >= bound || def_idx[idx_id] < 0) {
+            continue;
+        }
+        int slot = -1;
+        if (is_shl_by_const(orig.items, def_idx, bound, u32_const_val, is_u32_const, idx_id, 3U, NULL)) {
+            slot = 0;
+        } else {
+            const SpvInst *or_in = &orig.items[(size_t)def_idx[idx_id]];
+            if (or_in->op == SPV_OP_BITWISE_OR && or_in->len == 5U) {
+                uint32_t a = or_in->words[3];
+                uint32_t b = or_in->words[4];
+                if (is_shl_by_const(orig.items, def_idx, bound, u32_const_val, is_u32_const, a, 3U, NULL) &&
+                    b < bound && is_u32_const[b] && u32_const_val[b] >= 1U && u32_const_val[b] <= 7U) {
+                    slot = (int)u32_const_val[b];
+                } else if (is_shl_by_const(orig.items, def_idx, bound, u32_const_val, is_u32_const, b, 3U, NULL) &&
+                           a < bound && is_u32_const[a] && u32_const_val[a] >= 1U && u32_const_val[a] <= 7U) {
+                    slot = (int)u32_const_val[a];
+                }
+            }
+        }
+        if (slot < 0 || slot_load_id[slot] != 0U) {
+            goto cleanup;
+        }
+        slot_load_id[slot] = in->words[2];
+    }
+    for (uint32_t s = 0U; s < 8U; ++s) {
+        if (slot_load_id[s] == 0U) {
+            goto cleanup;
+        }
+    }
+
+    /* Trace each slot_load_id[s] -> OpBitcast -> activation chain -> unique OpFDiv in head_blk */
+    uint32_t head_fdiv_id[8] = {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
+    size_t   head_fdiv_idx[8] = {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
+    for (uint32_t s = 0U; s < 8U; ++s) {
+        uint8_t *reach = (uint8_t *)calloc((size_t)bound, sizeof(uint8_t));
+        if (!reach) {
+            goto cleanup;
+        }
+        uint32_t raw_f = 0U;
+        for (size_t i = cmat_store_idx + 1U; i <= blk_end[head_blk]; ++i) {
+            const SpvInst *in = &orig.items[i];
+            if (in->op == SPV_OP_BITCAST && in->len == 4U && in->words[3] == slot_load_id[s]) {
+                raw_f = in->words[2];
+                break;
+            }
+        }
+        if (raw_f == 0U || raw_f >= bound) {
+            free(reach);
+            goto cleanup;
+        }
+        reach[raw_f] = 1U;
+
+        uint32_t found_fdiv = 0U;
+        size_t found_idx = 0U;
+        for (size_t i = (size_t)def_idx[raw_f] + 1U; i <= blk_end[head_blk]; ++i) {
+            const SpvInst *in = &orig.items[i];
+            if (in->op == SPV_OP_FMUL || in->op == SPV_OP_FADD || in->op == SPV_OP_FSUB) {
+                if (in->len == 5U && in->words[2] < bound &&
+                    ((in->words[3] < bound && reach[in->words[3]]) ||
+                     (in->words[4] < bound && reach[in->words[4]]))) {
+                    reach[in->words[2]] = 1U;
+                }
+            } else if (in->op == SPV_OP_EXT_INST && in->len == 6U &&
+                       in->words[3] == glsl450_id && in->words[4] == GLSL_STD_450_EXP2) {
+                if (in->words[2] < bound && in->words[5] < bound && reach[in->words[5]]) {
+                    reach[in->words[2]] = 1U;
+                }
+            } else if (in->op == SPV_OP_FDIV && in->len == 5U) {
+                bool lhs_r = (in->words[3] < bound && reach[in->words[3]]);
+                bool rhs_r = (in->words[4] < bound && reach[in->words[4]]);
+                if (lhs_r || rhs_r) {
+                    if (found_fdiv != 0U) {
+                        free(reach);
+                        goto cleanup;
+                    }
+                    /* Validate exact activation shape per channel */
+                    if (s == 0U) {
+                        /* tanh: FDiv(FSub, FAdd), both operands derived from slot 0 */
+                        if (!lhs_r || !rhs_r) {
+                            free(reach);
+                            goto cleanup;
+                        }
+                    } else if (s == 1U || s == 2U) {
+                        /* 2 * sigmoid: FDiv(2.0, denom) */
+                        if (!rhs_r || in->words[3] >= bound || !is_f32_const[in->words[3]] ||
+                            fabsf(f32_const_val[in->words[3]] - 2.0F) > 1.0e-5F) {
+                            free(reach);
+                            goto cleanup;
+                        }
+                    } else {
+                        /* sigmoid: FDiv(1.0, denom) */
+                        if (!rhs_r || in->words[3] >= bound || !is_f32_const[in->words[3]] ||
+                            fabsf(f32_const_val[in->words[3]] - 1.0F) > 1.0e-5F) {
+                            free(reach);
+                            goto cleanup;
+                        }
+                    }
+                    found_fdiv = in->words[2];
+                    found_idx = i;
+                }
+            }
+        }
+        free(reach);
+        if (found_fdiv == 0U || found_fdiv >= bound || is_head_fdiv[found_fdiv]) {
+            goto cleanup;
+        }
+        head_fdiv_id[s] = found_fdiv;
+        head_fdiv_idx[s] = found_idx;
+        is_head_fdiv[found_fdiv] = 1U;
+    }
+
+    /* 5. Recover (ox_id, oy_id) from first OpImageWrite in head_blk and locate CFG cut blocks */
+    uint32_t ox_id = 0U;
+    uint32_t oy_id = 0U;
+    for (size_t i = cmat_store_idx + 1U; i <= blk_end[head_blk]; ++i) {
+        const SpvInst *in = &orig.items[i];
+        if (in->op == SPV_OP_IMAGE_WRITE && in->len >= 4U) {
+            uint32_t coord_id = in->words[2];
+            if (coord_id < bound && def_idx[coord_id] >= 0) {
+                const SpvInst *cc = &orig.items[(size_t)def_idx[coord_id]];
+                if (cc->op == SPV_OP_COMPOSITE_CONSTRUCT && cc->len == 5U) {
+                    ox_id = cc->words[3];
+                    oy_id = cc->words[4];
+                    break;
+                }
+            }
+        }
+    }
+    if (ox_id == 0U || oy_id == 0U || ox_id >= bound || oy_id >= bound ||
+        def_idx[ox_id] < 0 || def_idx[oy_id] < 0 ||
+        inst_blk[def_idx[ox_id]] != (int32_t)head_blk ||
+        inst_blk[def_idx[oy_id]] != (int32_t)head_blk) {
+        goto cleanup;
+    }
+
+    size_t coord_ready_idx = ((size_t)def_idx[ox_id] > (size_t)def_idx[oy_id])
+                                 ? (size_t)def_idx[ox_id]
+                                 : (size_t)def_idx[oy_id];
+    for (uint32_t s = 0U; s < 8U; ++s) {
+        if (head_fdiv_idx[s] <= coord_ready_idx) {
+            goto cleanup;
+        }
+    }
+
+    /* Decompose oy_id = inner_phi + oy_base (oy_base = wg_y << 1) */
+    uint32_t inner_phi_id = 0U;
+    uint32_t oy_base_id = 0U;
+    uint32_t wg_y_id = 0U;
+    {
+        const SpvInst *oy_in = &orig.items[(size_t)def_idx[oy_id]];
+        if (oy_in->op != SPV_OP_IADD || oy_in->len != 5U) {
+            goto cleanup;
+        }
+        uint32_t a = oy_in->words[3];
+        uint32_t b = oy_in->words[4];
+        if (a < bound && def_idx[a] >= 0 && orig.items[(size_t)def_idx[a]].op == SPV_OP_PHI &&
+            is_shl_by_const(orig.items, def_idx, bound, u32_const_val, is_u32_const, b, 1U, &wg_y_id)) {
+            inner_phi_id = a;
+            oy_base_id = b;
+        } else if (b < bound && def_idx[b] >= 0 && orig.items[(size_t)def_idx[b]].op == SPV_OP_PHI &&
+                   is_shl_by_const(orig.items, def_idx, bound, u32_const_val, is_u32_const, a, 1U, &wg_y_id)) {
+            inner_phi_id = b;
+            oy_base_id = a;
+        } else {
+            goto cleanup;
+        }
+    }
+    if (inst_blk[def_idx[inner_phi_id]] < 0 || wg_y_id >= bound || def_idx[wg_y_id] < 0) {
+        goto cleanup;
+    }
+    uint32_t inner_blk = (uint32_t)inst_blk[def_idx[inner_phi_id]];
+
+    /* Decompose ox_id = (outer_phi << 5) + ox_base + lane (ox_base = wg_x << 6) */
+    uint32_t outer_phi_id = 0U;
+    uint32_t ox_base_id = 0U;
+    {
+        uint32_t leaves[8];
+        uint32_t n_leaves = 0U;
+        collect_iadd_leaves(orig.items, def_idx, bound, ox_id, 2, leaves, &n_leaves, 8U);
+        for (uint32_t k = 0U; k < n_leaves; ++k) {
+            uint32_t lhs = 0U;
+            if (is_shl_by_const(orig.items, def_idx, bound, u32_const_val, is_u32_const, leaves[k], 5U, &lhs) &&
+                lhs < bound && def_idx[lhs] >= 0 && orig.items[(size_t)def_idx[lhs]].op == SPV_OP_PHI) {
+                outer_phi_id = lhs;
+            } else if (is_shl_by_const(orig.items, def_idx, bound, u32_const_val, is_u32_const, leaves[k], 6U, NULL)) {
+                ox_base_id = leaves[k];
+            }
+        }
+    }
+    if (outer_phi_id == 0U || ox_base_id == 0U ||
+        inst_blk[def_idx[outer_phi_id]] < 0 || inst_blk[def_idx[ox_base_id]] < 0) {
+        goto cleanup;
+    }
+    uint32_t entry_ml_blk = (uint32_t)inst_blk[def_idx[ox_base_id]];
+
+    /* Find pre_loop_blk from outer_phi_id's incoming edge carrying constant 0 */
+    int32_t pre_loop_blk_s = -1;
+    {
+        const SpvInst *ophi = &orig.items[(size_t)def_idx[outer_phi_id]];
+        for (uint32_t k = 3U; k + 1U < ophi->len; k += 2U) {
+            uint32_t val_id = ophi->words[k];
+            uint32_t pred_lbl = ophi->words[k + 1U];
+            if (val_id < bound && is_u32_const[val_id] && u32_const_val[val_id] == 0U &&
+                pred_lbl < bound && lbl_to_blk[pred_lbl] >= 0) {
+                pre_loop_blk_s = lbl_to_blk[pred_lbl];
+                break;
+            }
+        }
+    }
+    if (pre_loop_blk_s < 0 || (uint32_t)pre_loop_blk_s <= entry_ml_blk) {
+        goto cleanup;
+    }
+    uint32_t pre_loop_blk = (uint32_t)pre_loop_blk_s;
+
+    /* Verify entry_ml_blk has no OpPhi and wg_y_id is defined in or before entry_ml_blk
+     * (so it dominates the rewritten branch at the end of entry_ml_blk). */
+    for (size_t i = blk_start[entry_ml_blk]; i <= blk_end[entry_ml_blk]; ++i) {
+        if (orig.items[i].op == SPV_OP_PHI) {
+            goto cleanup;
+        }
+    }
+    if (inst_blk[def_idx[wg_y_id]] < 0 || (uint32_t)inst_blk[def_idx[wg_y_id]] > entry_ml_blk) {
+        goto cleanup;
+    }
+
+    /* 6. Allocate fresh IDs for BDA metadata load + head subpixel load/unpack */
+    uint32_t next_id = bound;
+    if (!has_cap_int64) {
+        uint32_t ops[1] = { SPV_CAP_INT64 };
+        if (!emit_w(&new_caps, SPV_OP_CAPABILITY, ops, 1U)) goto cleanup;
+    }
+    if (!has_cap_psb) {
+        uint32_t ops[1] = { SPV_CAP_PHYS_STORAGE_BUF_ADDR };
+        if (!emit_w(&new_caps, SPV_OP_CAPABILITY, ops, 1U)) goto cleanup;
+    }
+    if (!has_ext_psb) {
+        const char *ext_str = "SPV_KHR_physical_storage_buffer";
+        uint32_t ext_words[10];
+        size_t slen = strlen(ext_str) + 1U;
+        uint32_t nw = (uint32_t)((slen + 3U) / 4U);
+        memset(ext_words, 0, sizeof(ext_words));
+        memcpy(ext_words, ext_str, slen);
+        if (!emit_w(&new_exts, SPV_OP_EXTENSION, ext_words, nw)) goto cleanup;
+    }
+
+    if (t_u64 == 0U) {
+        t_u64 = next_id++;
+        uint32_t ops[3] = { t_u64, 64U, 0U };
+        if (!emit_w(&new_types, SPV_OP_TYPE_INT, ops, 3U)) goto cleanup;
+    }
+    if (t_v2u32 == 0U) {
+        t_v2u32 = next_id++;
+        uint32_t ops[3] = { t_v2u32, t_u32, 2U };
+        if (!emit_w(&new_types, SPV_OP_TYPE_VECTOR, ops, 3U)) goto cleanup;
+    }
+    if (t_v4f32 == 0U) {
+        t_v4f32 = next_id++;
+        uint32_t ops[3] = { t_v4f32, t_f32, 4U };
+        if (!emit_w(&new_types, SPV_OP_TYPE_VECTOR, ops, 3U)) goto cleanup;
+    }
+    for (uint32_t k = 0U; k < 4U; ++k) {
+        if (c_u32_small[k] == 0U) {
+            c_u32_small[k] = next_id++;
+            uint32_t ops[3] = { t_u32, c_u32_small[k], k };
+            if (!emit_w(&new_types, SPV_OP_CONSTANT, ops, 3U)) goto cleanup;
+        }
+    }
+    uint32_t c_rho_scale = next_id++;
+    {
+        uint32_t ops[3] = { t_f32, c_rho_scale, FSR4_RHO_SCALE_F32_BITS };
+        if (!emit_w(&new_types, SPV_OP_CONSTANT, ops, 3U)) goto cleanup;
+    }
+    if (c_neg_one == 0U) {
+        c_neg_one = next_id++;
+        uint32_t ops[3] = { t_f32, c_neg_one, FSR4_NEG_ONE_F32_BITS };
+        if (!emit_w(&new_types, SPV_OP_CONSTANT, ops, 3U)) goto cleanup;
+    }
+    if (c_two == 0U) {
+        c_two = next_id++;
+        uint32_t ops[3] = { t_f32, c_two, FSR4_TWO_F32_BITS };
+        if (!emit_w(&new_types, SPV_OP_CONSTANT, ops, 3U)) goto cleanup;
+    }
+
+    /* Meta struct: { u64 head_bda @0, u32 s1_stride @8, u32 s1_w_m1 @12, u32 s1_h_m1 @16 } */
+    uint32_t t_meta_struct = next_id++;
+    uint32_t t_ptr_meta    = next_id++;
+    uint32_t t_ptr_u64     = next_id++;
+    uint32_t t_ptr_u32     = next_id++;
+    {
+        uint32_t s_ops[5] = { t_meta_struct, t_u64, t_u32, t_u32, t_u32 };
+        if (!emit_w(&new_types, SPV_OP_TYPE_STRUCT, s_ops, 5U)) goto cleanup;
+        uint32_t p_ops[3] = { t_ptr_meta, SPV_STORAGE_PHYSICAL_STORAGE_BUF, t_meta_struct };
+        if (!emit_w(&new_types, SPV_OP_TYPE_POINTER, p_ops, 3U)) goto cleanup;
+        p_ops[0] = t_ptr_u64; p_ops[2] = t_u64;
+        if (!emit_w(&new_types, SPV_OP_TYPE_POINTER, p_ops, 3U)) goto cleanup;
+        p_ops[0] = t_ptr_u32; p_ops[2] = t_u32;
+        if (!emit_w(&new_types, SPV_OP_TYPE_POINTER, p_ops, 3U)) goto cleanup;
+
+        uint32_t dec_blk[2] = { t_meta_struct, SPV_DEC_BLOCK };
+        if (!emit_w(&new_decs, SPV_OP_DECORATE, dec_blk, 2U)) goto cleanup;
+        const uint32_t meta_offs[4] = { 0U, 8U, 12U, 16U };
+        for (uint32_t m = 0U; m < 4U; ++m) {
+            uint32_t mo[4] = { t_meta_struct, m, SPV_DEC_OFFSET, meta_offs[m] };
+            if (!emit_w(&new_decs, SPV_OP_MEMBER_DECORATE, mo, 4U)) goto cleanup;
+        }
+    }
+
+    /* Per-subpixel Head struct: { v2uint [recon, rec] @0 } (8 bytes, Aligned 8) */
+    uint32_t t_subpx_struct = next_id++;
+    uint32_t t_ptr_subpx    = next_id++;
+    uint32_t t_ptr_v2u32    = next_id++;
+    {
+        uint32_t s_ops[2] = { t_subpx_struct, t_v2u32 };
+        if (!emit_w(&new_types, SPV_OP_TYPE_STRUCT, s_ops, 2U)) goto cleanup;
+        uint32_t p_ops[3] = { t_ptr_subpx, SPV_STORAGE_PHYSICAL_STORAGE_BUF, t_subpx_struct };
+        if (!emit_w(&new_types, SPV_OP_TYPE_POINTER, p_ops, 3U)) goto cleanup;
+        p_ops[0] = t_ptr_v2u32; p_ops[2] = t_v2u32;
+        if (!emit_w(&new_types, SPV_OP_TYPE_POINTER, p_ops, 3U)) goto cleanup;
+
+        uint32_t dec_blk[2] = { t_subpx_struct, SPV_DEC_BLOCK };
+        if (!emit_w(&new_decs, SPV_OP_DECORATE, dec_blk, 2U)) goto cleanup;
+        uint32_t mo[4] = { t_subpx_struct, 0U, SPV_DEC_OFFSET, 0U };
+        if (!emit_w(&new_decs, SPV_OP_MEMBER_DECORATE, mo, 4U)) goto cleanup;
+    }
+
+    uint32_t c_meta_bda = next_id++;
+    {
+        uint32_t ops[4] = {
+            t_u64, c_meta_bda,
+            (uint32_t)(meta_bda & 0xFFFFFFFFULL),
+            (uint32_t)(meta_bda >> 32U)
+        };
+        if (!emit_w(&new_types, SPV_OP_CONSTANT, ops, 4U)) goto cleanup;
+    }
+
+    /* 7. Build hoisted entry_ml_blk sequence: optional oy_base + 1x metadata BDA load */
+    bool hoisted_oy_base = ((uint32_t)inst_blk[def_idx[oy_base_id]] != entry_ml_blk);
+    if (hoisted_oy_base) {
+        const SpvInst *oyb = &orig.items[(size_t)def_idx[oy_base_id]];
+        if (!inst_list_push(&injected_entry, oyb->words, oyb->len)) {
+            goto cleanup;
+        }
+    }
+
+    uint32_t v_hbda = next_id++;
+    uint32_t v_meta_u32[3]; /* [0]=s1_stride, [1]=s1_w_m1, [2]=s1_h_m1 */
+    {
+        uint32_t ptr_meta = next_id++;
+        uint32_t u2p[3] = { t_ptr_meta, ptr_meta, c_meta_bda };
+        if (!emit_w(&injected_entry, SPV_OP_CONVERT_UTOPTR, u2p, 3U)) goto cleanup;
+
+        uint32_t p_hbda = next_id++;
+        uint32_t ac0[4] = { t_ptr_u64, p_hbda, ptr_meta, c_u32_small[0] };
+        uint32_t ld0[5] = { t_u64, v_hbda, p_hbda, SPV_MEM_ACCESS_ALIGNED, 8U };
+        if (!emit_w(&injected_entry, SPV_OP_ACCESS_CHAIN, ac0, 4U)) goto cleanup;
+        if (!emit_w(&injected_entry, SPV_OP_LOAD, ld0, 5U)) goto cleanup;
+
+        for (uint32_t m = 0U; m < 3U; ++m) {
+            uint32_t pm = next_id++;
+            uint32_t vm = next_id++;
+            uint32_t ac[4] = { t_ptr_u32, pm, ptr_meta, c_u32_small[m + 1U] };
+            uint32_t ld[5] = { t_u32, vm, pm, SPV_MEM_ACCESS_ALIGNED, 4U };
+            if (!emit_w(&injected_entry, SPV_OP_ACCESS_CHAIN, ac, 4U)) goto cleanup;
+            if (!emit_w(&injected_entry, SPV_OP_LOAD, ld, 5U)) goto cleanup;
+            v_meta_u32[m] = vm;
+        }
+    }
+
+    /* 8. Build per-pixel 8-byte BDA load + UnpackUnorm4x8 sequence inside head_blk */
+    {
+        uint32_t s1_x_raw  = next_id++;
+        uint32_t s1_y_raw  = next_id++;
+        uint32_t s1_x      = next_id++;
+        uint32_t s1_y      = next_id++;
+        uint32_t dx        = next_id++;
+        uint32_t dy        = next_id++;
+        uint32_t dy2       = next_id++;
+        uint32_t sp        = next_id++;
+        uint32_t row_off   = next_id++;
+        uint32_t px_idx    = next_id++;
+        uint32_t px_x4     = next_id++;
+        uint32_t sub_idx   = next_id++;
+        uint32_t sub_idx64 = next_id++;
+        uint32_t byte_off  = next_id++;
+        uint32_t addr      = next_id++;
+        uint32_t ptr_s     = next_id++;
+        uint32_t ptr_u2    = next_id++;
+        uint32_t packed    = next_id++;
+        uint32_t w_recon   = next_id++;
+        uint32_t w_rec     = next_id++;
+        uint32_t v_rec     = next_id++;
+        uint32_t v_recon   = next_id++;
+        uint32_t rx        = next_id++;
+        uint32_t rx_s      = next_id++;
+        uint32_t ry        = next_id++;
+        uint32_t rz        = next_id++;
+
+        uint32_t o_shrx[4] = { t_u32, s1_x_raw, ox_id, c_u32_small[1] };
+        uint32_t o_shry[4] = { t_u32, s1_y_raw, oy_id, c_u32_small[1] };
+        uint32_t o_minx[6] = { t_u32, s1_x, glsl450_id, GLSL_STD_450_UMIN, s1_x_raw, v_meta_u32[1] };
+        uint32_t o_miny[6] = { t_u32, s1_y, glsl450_id, GLSL_STD_450_UMIN, s1_y_raw, v_meta_u32[2] };
+        uint32_t o_dx[4]   = { t_u32, dx, ox_id, c_u32_small[1] };
+        uint32_t o_dy[4]   = { t_u32, dy, oy_id, c_u32_small[1] };
+        uint32_t o_dy2[4]  = { t_u32, dy2, dy, c_u32_small[1] };
+        uint32_t o_sp[4]   = { t_u32, sp, dy2, dx };
+        uint32_t o_row[4]  = { t_u32, row_off, s1_y, v_meta_u32[0] };
+        uint32_t o_px[4]   = { t_u32, px_idx, row_off, s1_x };
+        uint32_t o_px4[4]  = { t_u32, px_x4, px_idx, c_u32_small[2] };
+        uint32_t o_sub[4]  = { t_u32, sub_idx, px_x4, sp };
+        uint32_t o_uc[3]   = { t_u64, sub_idx64, sub_idx };
+        uint32_t o_boff[4] = { t_u64, byte_off, sub_idx64, c_u32_small[3] };
+        uint32_t o_addr[4] = { t_u64, addr, v_hbda, byte_off };
+        uint32_t o_u2p[3]  = { t_ptr_subpx, ptr_s, addr };
+        uint32_t o_ac[4]   = { t_ptr_v2u32, ptr_u2, ptr_s, c_u32_small[0] };
+        uint32_t o_ld[5]   = { t_v2u32, packed, ptr_u2, SPV_MEM_ACCESS_ALIGNED, 8U };
+        uint32_t o_wrn[4]  = { t_u32, w_recon, packed, 0U };
+        uint32_t o_wrc[4]  = { t_u32, w_rec, packed, 1U };
+        uint32_t o_urc[5]  = { t_v4f32, v_rec, glsl450_id, GLSL_STD_450_UNPACK_UNORM_4X8, w_rec };
+        uint32_t o_urn[5]  = { t_v4f32, v_recon, glsl450_id, GLSL_STD_450_UNPACK_UNORM_4X8, w_recon };
+        uint32_t o_rx[4]   = { t_f32, rx, v_recon, 0U };
+        uint32_t o_rxs[4]  = { t_f32, rx_s, rx, c_rho_scale };
+        uint32_t o_rho[4]  = { t_f32, head_fdiv_id[0], rx_s, c_neg_one };
+        uint32_t o_ry[4]   = { t_f32, ry, v_recon, 1U };
+        uint32_t o_sx[4]   = { t_f32, head_fdiv_id[1], ry, c_two };
+        uint32_t o_rz[4]   = { t_f32, rz, v_recon, 2U };
+        uint32_t o_sy[4]   = { t_f32, head_fdiv_id[2], rz, c_two };
+        uint32_t o_alp[4]  = { t_f32, head_fdiv_id[3], v_recon, 3U };
+
+        if (!emit_w(&injected_head, SPV_OP_SHIFT_RIGHT_LOGICAL, o_shrx, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_SHIFT_RIGHT_LOGICAL, o_shry, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_EXT_INST, o_minx, 6U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_EXT_INST, o_miny, 6U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_BITWISE_AND, o_dx, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_BITWISE_AND, o_dy, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_SHIFT_LEFT_LOGICAL, o_dy2, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_BITWISE_OR, o_sp, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_IMUL, o_row, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_IADD, o_px, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_SHIFT_LEFT_LOGICAL, o_px4, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_BITWISE_OR, o_sub, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_UCONVERT, o_uc, 3U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_SHIFT_LEFT_LOGICAL, o_boff, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_IADD, o_addr, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_CONVERT_UTOPTR, o_u2p, 3U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_ACCESS_CHAIN, o_ac, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_LOAD, o_ld, 5U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_COMPOSITE_EXTRACT, o_wrn, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_COMPOSITE_EXTRACT, o_wrc, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_EXT_INST, o_urc, 5U)) goto cleanup;
+        for (uint32_t c = 0U; c < 4U; ++c) {
+            uint32_t o_ex[4] = { t_f32, head_fdiv_id[4U + c], v_rec, c };
+            if (!emit_w(&injected_head, SPV_OP_COMPOSITE_EXTRACT, o_ex, 4U)) goto cleanup;
+        }
+        if (!emit_w(&injected_head, SPV_OP_EXT_INST, o_urn, 5U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_COMPOSITE_EXTRACT, o_rx, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_FMUL, o_rxs, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_FADD, o_rho, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_COMPOSITE_EXTRACT, o_ry, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_FMUL, o_sx, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_COMPOSITE_EXTRACT, o_rz, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_FMUL, o_sy, 4U)) goto cleanup;
+        if (!emit_w(&injected_head, SPV_OP_COMPOSITE_EXTRACT, o_alp, 4U)) goto cleanup;
+    }
+
+    /* 9. Rewrite CFG cut blocks (entry_ml_blk -> pre_loop_blk, inner_blk -> head_blk).
+     *    In newer vkd3d-proton (3.2+), descriptor/WorkgroupId loads live at the top of
+     *    entry_ml_blk ahead of ox_base_pos; preserve non-ML/non-store setup instructions
+     *    up through ox_base_pos and let Step 12 backward DCE drop whatever is unused. */
+    size_t ox_base_pos = (size_t)def_idx[ox_base_id];
+    {
+        bool rewrote_entry = false;
+        for (size_t i = blk_start[entry_ml_blk] + 1U; i <= blk_end[entry_ml_blk]; ++i) {
+            uint16_t op = orig.items[i].op;
+            if (op == SPV_OP_BRANCH && orig.items[i].len == 2U) {
+                orig.items[i].words[1] = blk_lbl[pre_loop_blk];
+                rewrote_entry = true;
+            } else if (i <= ox_base_pos &&
+                       op != SPV_OP_COOP_MAT_LOAD_KHR &&
+                       op != SPV_OP_COOP_MAT_MUL_ADD_KHR &&
+                       op != SPV_OP_COOP_MAT_STORE_KHR &&
+                       op != SPV_OP_STORE &&
+                       op != SPV_OP_FUNCTION_CALL) {
+                continue;
+            } else {
+                orig.items[i].alive = false;
+            }
+        }
+        if (!rewrote_entry) {
+            goto cleanup;
+        }
+    }
+    {
+        bool rewrote_inner = false;
+        for (size_t i = blk_start[inner_blk] + 1U; i <= blk_end[inner_blk]; ++i) {
+            uint16_t op = orig.items[i].op;
+            if (op == SPV_OP_PHI || op == SPV_OP_LOOP_MERGE) {
+                continue;
+            }
+            if (op == SPV_OP_BRANCH && orig.items[i].len == 2U) {
+                orig.items[i].words[1] = blk_lbl[head_blk];
+                rewrote_inner = true;
+            } else {
+                orig.items[i].alive = false;
+            }
+        }
+        if (!rewrote_inner) {
+            goto cleanup;
+        }
+    }
+    orig.items[cmat_store_idx].alive = false;
+    for (uint32_t s = 0U; s < 8U; ++s) {
+        orig.items[head_fdiv_idx[s]].alive = false;
+    }
+
+    /* 10. Reachability BFS over main's blocks (follow branches + SelectionMerge/LoopMerge targets) */
+    {
+        uint32_t qh = 0U;
+        uint32_t qt = 0U;
+        blk_reach[0] = 1U;
+        bfs_q[qt++] = 0U;
+        while (qh < qt) {
+            uint32_t b = bfs_q[qh++];
+            for (size_t i = blk_start[b]; i <= blk_end[b]; ++i) {
+                const SpvInst *in = &orig.items[i];
+                if (!in->alive) continue;
+                uint32_t tgts[8];
+                uint32_t nt = 0U;
+                if (in->op == SPV_OP_BRANCH && in->len == 2U) {
+                    tgts[nt++] = in->words[1];
+                } else if (in->op == SPV_OP_BRANCH_CONDITIONAL && in->len >= 4U) {
+                    tgts[nt++] = in->words[2];
+                    tgts[nt++] = in->words[3];
+                } else if (in->op == SPV_OP_SELECTION_MERGE && in->len >= 2U) {
+                    tgts[nt++] = in->words[1];
+                } else if (in->op == SPV_OP_LOOP_MERGE && in->len >= 3U) {
+                    tgts[nt++] = in->words[1];
+                    tgts[nt++] = in->words[2];
+                } else if (in->op == SPV_OP_SWITCH && in->len >= 3U) {
+                    tgts[nt++] = in->words[2];
+                    for (uint32_t k = 4U; k < in->len && nt < 8U; k += 2U) {
+                        tgts[nt++] = in->words[k];
+                    }
+                }
+                for (uint32_t k = 0U; k < nt; ++k) {
+                    if (tgts[k] < bound && lbl_to_blk[tgts[k]] >= 0) {
+                        uint32_t nb = (uint32_t)lbl_to_blk[tgts[k]];
+                        if (!blk_reach[nb]) {
+                            blk_reach[nb] = 1U;
+                            bfs_q[qt++] = nb;
+                        }
+                    }
+                }
+            }
+        }
+        for (uint32_t b = 0U; b < n_blks; ++b) {
+            if (!blk_reach[b]) {
+                for (size_t i = blk_start[b]; i <= blk_end[b]; ++i) {
+                    orig.items[i].alive = false;
+                }
+            }
+        }
+    }
+
+    /* 11. Kill all non-main helper functions and dead ML stores/calls in main */
+    for (size_t i = first_func_idx; i < orig.count; ++i) {
+        if (i < main_func_idx || i > main_end_idx) {
+            orig.items[i].alive = false;
+        }
+    }
+    for (size_t i = main_func_idx; i <= main_end_idx; ++i) {
+        SpvInst *in = &orig.items[i];
+        if (!in->alive) continue;
+        if (in->op == SPV_OP_FUNCTION_CALL) {
+            in->alive = false;
+        } else if (in->op == SPV_OP_STORE && in->len >= 3U) {
+            uint32_t bv = trace_ptr_base_var(orig.items, def_idx, bound, in->words[1]);
+            if (bv != 0U && def_idx[bv] >= 0 &&
+                orig.items[(size_t)def_idx[bv]].op == SPV_OP_VARIABLE &&
+                orig.items[(size_t)def_idx[bv]].len >= 4U &&
+                orig.items[(size_t)def_idx[bv]].words[3] == SPV_STORAGE_FUNCTION) {
+                in->alive = false;
+            }
+        }
+    }
+
+    /* Verify no reachable load in main reads from a Function variable */
+    for (size_t i = main_func_idx; i <= main_end_idx; ++i) {
+        const SpvInst *in = &orig.items[i];
+        if (!in->alive || in->op != SPV_OP_LOAD || in->len < 4U) continue;
+        uint32_t bv = trace_ptr_base_var(orig.items, def_idx, bound, in->words[3]);
+        if (bv != 0U && def_idx[bv] >= 0 &&
+            orig.items[(size_t)def_idx[bv]].op == SPV_OP_VARIABLE &&
+            orig.items[(size_t)def_idx[bv]].len >= 4U &&
+            orig.items[(size_t)def_idx[bv]].words[3] == SPV_STORAGE_FUNCTION) {
+            goto cleanup;
+        }
+    }
+
+    /* 12. Backward DCE inside main (Function OpVariables kept only if used) */
+    {
+        uint8_t *keep = (uint8_t *)calloc(orig.count, sizeof(uint8_t));
+        if (!keep) {
+            goto cleanup;
+        }
+        size_t wl_head = 0U;
+        size_t wl_tail = 0U;
+
+        for (size_t i = main_func_idx; i <= main_end_idx; ++i) {
+            const SpvInst *in = &orig.items[i];
+            if (!in->alive) continue;
+            if (fp8_is_dce_root(in->op)) {
+                keep[i] = 1U;
+                worklist[wl_tail++] = i;
+            }
+        }
+        /* Pin SSA defs needed by injected sequences */
+        const size_t pins[4] = {
+            ox_base_pos,
+            (size_t)def_idx[wg_y_id],
+            (size_t)def_idx[ox_id],
+            (size_t)def_idx[oy_id],
+        };
+        for (uint32_t p = 0U; p < 4U; ++p) {
+            size_t pi = pins[p];
+            if (pi >= main_func_idx && pi <= main_end_idx && orig.items[pi].alive && !keep[pi]) {
+                keep[pi] = 1U;
+                worklist[wl_tail++] = pi;
+            }
+        }
+        if (!hoisted_oy_base) {
+            size_t pi = (size_t)def_idx[oy_base_id];
+            if (pi >= main_func_idx && pi <= main_end_idx && orig.items[pi].alive && !keep[pi]) {
+                keep[pi] = 1U;
+                worklist[wl_tail++] = pi;
+            }
+        }
+
+        while (wl_head < wl_tail) {
+            size_t idx = worklist[wl_head++];
+            const SpvInst *in = &orig.items[idx];
+            uint32_t n_used = 0U;
+            spv_collect_used_ids(in, bound, op_scratch, &n_used);
+            for (uint32_t k = 0U; k < n_used; ++k) {
+                uint32_t uid = op_scratch[k];
+                if (uid < bound && !is_head_fdiv[uid] &&
+                    def_idx[uid] >= (int32_t)main_func_idx &&
+                    def_idx[uid] <= (int32_t)main_end_idx) {
+                    size_t di = (size_t)def_idx[uid];
+                    if (orig.items[di].alive && !keep[di]) {
+                        keep[di] = 1U;
+                        worklist[wl_tail++] = di;
+                    }
+                }
+            }
+        }
+
+        for (size_t i = main_func_idx; i <= main_end_idx; ++i) {
+            if (orig.items[i].alive && !keep[i]) {
+                orig.items[i].alive = false;
+            }
+        }
+        free(keep);
+    }
+
+    /* 13. Kill dead Workgroup sh_var (verify 0 remaining uses in main) */
+    bool drop_sh_var = true;
+    for (size_t i = main_func_idx; i <= main_end_idx; ++i) {
+        const SpvInst *in = &orig.items[i];
+        if (!in->alive) continue;
+        uint32_t n_used = 0U;
+        spv_collect_used_ids(in, bound, op_scratch, &n_used);
+        for (uint32_t k = 0U; k < n_used; ++k) {
+            if (op_scratch[k] == sh_var) {
+                drop_sh_var = false;
+                break;
+            }
+        }
+        if (!drop_sh_var) break;
+    }
+    if (drop_sh_var) {
+        orig.items[(size_t)def_idx[sh_var]].alive = false;
+    }
+
+    /* 14. Tainted-type pruning: drop FP8 (OpTypeFloat 8) and OpTypeCooperativeMatrixKHR + dependents */
+    for (size_t i = 0U; i < first_func_idx; ++i) {
+        const SpvInst *in = &orig.items[i];
+        if (!in->alive) continue;
+        if (in->op == SPV_OP_TYPE_COOP_MAT_KHR && in->len >= 2U && in->words[1] < bound) {
+            tainted[in->words[1]] = 1U;
+        } else if (in->op == SPV_OP_TYPE_FLOAT && in->len >= 3U && in->words[2] == 8U && in->words[1] < bound) {
+            tainted[in->words[1]] = 1U;
+        }
+    }
+    for (int iter = 0; iter < 8; ++iter) {
+        bool t_changed = false;
+        for (size_t i = 0U; i < first_func_idx; ++i) {
+            const SpvInst *in = &orig.items[i];
+            if (!in->alive) continue;
+            uint32_t rid_op = spv_result_id_operand(in->op, in->len);
+            if (rid_op == 0U || in->words[rid_op] >= bound || tainted[in->words[rid_op]]) {
+                continue;
+            }
+            bool hit = false;
+            if ((in->op == SPV_OP_TYPE_VECTOR || in->op == 24U /* OpTypeMatrix */ ||
+                 in->op == SPV_OP_TYPE_ARRAY || in->op == 29U /* OpTypeRuntimeArray */) && in->len >= 3U) {
+                if (in->words[2] < bound && tainted[in->words[2]]) hit = true;
+            } else if ((in->op == SPV_OP_TYPE_STRUCT || in->op == 33U /* OpTypeFunction */) && in->len >= 3U) {
+                for (uint32_t k = 2U; k < in->len; ++k) {
+                    if (in->words[k] < bound && tainted[in->words[k]]) { hit = true; break; }
+                }
+            } else if (in->op == SPV_OP_TYPE_POINTER && in->len >= 4U) {
+                if (in->words[3] < bound && tainted[in->words[3]]) hit = true;
+            } else if (is_prunable_const_op(in->op) && in->len >= 3U) {
+                if (in->words[1] < bound && tainted[in->words[1]]) hit = true;
+                if (in->op == SPV_OP_CONSTANT_COMPOSITE) {
+                    for (uint32_t k = 3U; k < in->len; ++k) {
+                        if (in->words[k] < bound && tainted[in->words[k]]) { hit = true; break; }
+                    }
+                }
+            } else if (in->op == SPV_OP_VARIABLE && in->len >= 4U) {
+                if (in->words[1] < bound && tainted[in->words[1]]) hit = true;
+            }
+            if (hit) {
+                tainted[in->words[rid_op]] = 1U;
+                t_changed = true;
+            }
+        }
+        if (!t_changed) break;
+    }
+    for (size_t i = 0U; i < first_func_idx; ++i) {
+        SpvInst *in = &orig.items[i];
+        if (!in->alive) continue;
+        uint32_t rid_op = spv_result_id_operand(in->op, in->len);
+        if (rid_op != 0U && in->words[rid_op] < bound && tainted[in->words[rid_op]]) {
+            in->alive = false;
+        }
+    }
+
+    /* 15. Prune unused global constants */
+    for (size_t i = 0U; i < first_func_idx; ++i) {
+        const SpvInst *in = &orig.items[i];
+        if (!in->alive) continue;
+        if (in->op == SPV_OP_TYPE_ARRAY && in->len >= 4U) {
+            if (in->words[3] < bound && is_const_id[in->words[3]]) const_live[in->words[3]] = 1U;
+        } else if (in->op == SPV_OP_VARIABLE && in->len >= 5U) {
+            if (in->words[4] < bound && is_const_id[in->words[4]]) const_live[in->words[4]] = 1U;
+        } else if (in->op == SPV_OP_SPEC_CONSTANT_COMPOSITE && in->len >= 4U) {
+            for (uint32_t k = 3U; k < in->len; ++k) {
+                if (in->words[k] < bound && is_const_id[in->words[k]]) const_live[in->words[k]] = 1U;
+            }
+        } else if (in->op == SPV_OP_SPEC_CONSTANT_OP && in->len >= 5U) {
+            for (uint32_t k = 4U; k < in->len; ++k) {
+                if (in->words[k] < bound && is_const_id[in->words[k]]) const_live[in->words[k]] = 1U;
+            }
+        } else if ((in->op == SPV_OP_EXECUTION_MODE_ID || in->op == SPV_OP_DECORATE_ID) && in->len >= 4U) {
+            for (uint32_t k = 3U; k < in->len; ++k) {
+                if (in->words[k] < bound && is_const_id[in->words[k]]) const_live[in->words[k]] = 1U;
+            }
+        }
+    }
+    for (size_t i = main_func_idx; i <= main_end_idx; ++i) {
+        const SpvInst *in = &orig.items[i];
+        if (!in->alive) continue;
+        uint32_t n_used = 0U;
+        spv_collect_used_ids(in, bound, op_scratch, &n_used);
+        for (uint32_t k = 0U; k < n_used; ++k) {
+            uint32_t uid = op_scratch[k];
+            if (uid < bound && is_const_id[uid]) {
+                const_live[uid] = 1U;
+            }
+        }
+    }
+    mark_list_consts(&injected_entry, bound, is_const_id, const_live, op_scratch);
+    mark_list_consts(&injected_head, bound, is_const_id, const_live, op_scratch);
+    for (int iter = 0; iter < 8; ++iter) {
+        bool c_changed = false;
+        for (size_t i = 0U; i < first_func_idx; ++i) {
+            const SpvInst *in = &orig.items[i];
+            if (in->alive && in->op == SPV_OP_CONSTANT_COMPOSITE && in->len >= 4U) {
+                uint32_t rid = in->words[2];
+                if (rid < bound && const_live[rid]) {
+                    for (uint32_t k = 3U; k < in->len; ++k) {
+                        uint32_t u = in->words[k];
+                        if (u < bound && is_const_id[u] && !const_live[u]) {
+                            const_live[u] = 1U;
+                            c_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!c_changed) break;
+    }
+    for (size_t i = 0U; i < first_func_idx; ++i) {
+        SpvInst *in = &orig.items[i];
+        if (in->alive && is_prunable_const_op(in->op) && in->len >= 3U) {
+            uint32_t rid = in->words[2];
+            if (rid < bound && !const_live[rid]) {
+                in->alive = false;
+            }
+        }
+    }
+
+    /* 16. Verify ZERO OpCooperativeMatrix* or tainted references remain alive */
+    uint32_t rem_cmat = 0U;
+    for (size_t i = 0U; i < orig.count; ++i) {
+        const SpvInst *in = &orig.items[i];
+        if (!in->alive) continue;
+        if (is_cmat_op(in->op)) {
+            rem_cmat++;
+        }
+        if (i >= main_func_idx && i <= main_end_idx) {
+            uint32_t rid_op = spv_result_id_operand(in->op, in->len);
+            if (rid_op == 2U && in->words[1] < bound && tainted[in->words[1]]) {
+                goto cleanup;
+            }
+            uint32_t n_used = 0U;
+            spv_collect_used_ids(in, bound, op_scratch, &n_used);
+            for (uint32_t k = 0U; k < n_used; ++k) {
+                if (op_scratch[k] < bound && tainted[op_scratch[k]]) {
+                    goto cleanup;
+                }
+            }
+        }
+        uint32_t rid_op = spv_result_id_operand(in->op, in->len);
+        if (rid_op != 0U && in->words[rid_op] < bound) {
+            id_alive[in->words[rid_op]] = 1U;
+        }
+    }
+    if (hoisted_oy_base && oy_base_id < bound) {
+        id_alive[oy_base_id] = 1U;
+    }
+    for (uint32_t s = 0U; s < 8U; ++s) {
+        id_alive[head_fdiv_id[s]] = 1U;
+    }
+    if (rem_cmat != 0U) {
+        goto cleanup;
+    }
+
+    /* 17. Assemble final SPIR-V stream in strict section order */
+    size_t last_cap_idx = 0U;
+    size_t last_dec_idx = 0U;
+    bool have_cap = false;
+    bool have_dec = false;
+    for (size_t i = 0U; i < first_func_idx; ++i) {
+        uint16_t op = orig.items[i].op;
+        if (op == SPV_OP_CAPABILITY) {
+            last_cap_idx = i;
+            have_cap = true;
+        } else if (op == SPV_OP_DECORATE || op == SPV_OP_MEMBER_DECORATE ||
+                   op == SPV_OP_DECORATION_GROUP || op == SPV_OP_GROUP_DECORATE ||
+                   op == SPV_OP_GROUP_MEMBER_DECORATE || op == SPV_OP_DECORATE_ID ||
+                   op == SPV_OP_DECORATE_STRING || op == SPV_OP_MEMBER_DECORATE_STRING) {
+            last_dec_idx = i;
+            have_dec = true;
+        }
+    }
+    if (!have_cap) {
+        goto cleanup;
+    }
+
+    bool emitted_decs = false;
+    bool emitted_entry = false;
+    bool emitted_head = false;
+    for (size_t i = 0U; i < orig.count; ++i) {
+        const SpvInst *in = &orig.items[i];
+
+        if (i == first_func_idx) {
+            if (!emitted_decs) {
+                for (size_t k = 0U; k < new_decs.count; ++k) {
+                    if (!inst_list_push(&out_insts, new_decs.items[k].words, new_decs.items[k].len)) {
+                        goto cleanup;
+                    }
+                }
+                emitted_decs = true;
+            }
+            for (size_t k = 0U; k < new_types.count; ++k) {
+                if (!inst_list_push(&out_insts, new_types.items[k].words, new_types.items[k].len)) {
+                    goto cleanup;
+                }
+            }
+        }
+
+        if (in->alive) {
+            bool drop = false;
+            if (i < first_func_idx) {
+                if (in->op == SPV_OP_CAPABILITY && in->len == 2U && is_fp8_cmat_cap(in->words[1])) {
+                    drop = true;
+                } else if (in->op == SPV_OP_EXTENSION && in->len >= 2U &&
+                           (spv_str_eq(&in->words[1], in->len - 1U, "SPV_EXT_float8") ||
+                            spv_str_eq(&in->words[1], in->len - 1U, "SPV_KHR_cooperative_matrix"))) {
+                    drop = true;
+                } else if (in->op == SPV_OP_MEMORY_MODEL && in->len >= 3U &&
+                           in->words[1] == SPV_ADDR_LOGICAL) {
+                    uint32_t mm[3] = { in->words[0], SPV_ADDR_PHYSICAL_STORAGE_BUFFER64, in->words[2] };
+                    if (!inst_list_push(&out_insts, mm, 3U)) goto cleanup;
+                    drop = true;
+                } else if (in->op == SPV_OP_ENTRY_POINT && drop_sh_var && in->len >= 4U) {
+                    uint32_t ep_buf[64];
+                    if (in->len <= 64U) {
+                        uint32_t iface_start = 3U;
+                        while (iface_start < in->len) {
+                            uint32_t w = in->words[iface_start++];
+                            if (((w & 0xFFU) == 0U) || (((w >> 8U) & 0xFFU) == 0U) ||
+                                (((w >> 16U) & 0xFFU) == 0U) || (((w >> 24U) & 0xFFU) == 0U)) {
+                                break;
+                            }
+                        }
+                        uint32_t out_n = 0U;
+                        for (uint32_t k = 0U; k < iface_start && k < in->len; ++k) {
+                            ep_buf[out_n++] = in->words[k];
+                        }
+                        for (uint32_t k = iface_start; k < in->len; ++k) {
+                            if (in->words[k] != sh_var) {
+                                ep_buf[out_n++] = in->words[k];
+                            }
+                        }
+                        ep_buf[0] = (out_n << 16U) | SPV_OP_ENTRY_POINT;
+                        if (!inst_list_push(&out_insts, ep_buf, out_n)) goto cleanup;
+                        drop = true;
+                    }
+                } else if (in->op == SPV_OP_DECORATE || in->op == SPV_OP_MEMBER_DECORATE ||
+                           in->op == SPV_OP_DECORATE_ID || in->op == SPV_OP_DECORATE_STRING ||
+                           in->op == SPV_OP_MEMBER_DECORATE_STRING ||
+                           in->op == SPV_OP_NAME || in->op == SPV_OP_MEMBER_NAME) {
+                    uint32_t target = (in->len >= 2U) ? in->words[1] : 0U;
+                    if (target < bound && !id_alive[target]) {
+                        drop = true;
+                    }
+                }
+            }
+            if (!drop) {
+                if (!inst_list_push(&out_insts, in->words, in->len)) {
+                    goto cleanup;
+                }
+            }
+        }
+
+        if (i == last_cap_idx) {
+            for (size_t k = 0U; k < new_caps.count; ++k) {
+                if (!inst_list_push(&out_insts, new_caps.items[k].words, new_caps.items[k].len)) {
+                    goto cleanup;
+                }
+            }
+            for (size_t k = 0U; k < new_exts.count; ++k) {
+                if (!inst_list_push(&out_insts, new_exts.items[k].words, new_exts.items[k].len)) {
+                    goto cleanup;
+                }
+            }
+        }
+        if (have_dec && i == last_dec_idx) {
+            for (size_t k = 0U; k < new_decs.count; ++k) {
+                if (!inst_list_push(&out_insts, new_decs.items[k].words, new_decs.items[k].len)) {
+                    goto cleanup;
+                }
+            }
+            emitted_decs = true;
+        }
+        if (i == ox_base_pos) {
+            for (size_t k = 0U; k < injected_entry.count; ++k) {
+                if (!inst_list_push(&out_insts, injected_entry.items[k].words, injected_entry.items[k].len)) {
+                    goto cleanup;
+                }
+            }
+            emitted_entry = true;
+        }
+        if (i == coord_ready_idx) {
+            for (size_t k = 0U; k < injected_head.count; ++k) {
+                if (!inst_list_push(&out_insts, injected_head.items[k].words, injected_head.items[k].len)) {
+                    goto cleanup;
+                }
+            }
+            emitted_head = true;
+        }
+    }
+    if (!emitted_entry || !emitted_head) {
+        goto cleanup;
+    }
+
+    /* 18. Serialize final SPIR-V binary */
+    size_t total_words = 5U;
+    for (size_t i = 0U; i < out_insts.count; ++i) {
+        total_words += out_insts.items[i].len;
+    }
+
+    result_buf = (uint32_t *)malloc(total_words * sizeof(uint32_t));
+    if (!result_buf) {
+        goto cleanup;
+    }
+    result_buf[0] = in_words[0];
+    result_buf[1] = in_words[1];
+    result_buf[2] = in_words[2];
+    result_buf[3] = next_id;
+    result_buf[4] = in_words[4];
+
+    size_t wp = 5U;
+    for (size_t i = 0U; i < out_insts.count; ++i) {
+        memcpy(&result_buf[wp], out_insts.items[i].words, (size_t)out_insts.items[i].len * sizeof(uint32_t));
+        wp += out_insts.items[i].len;
+    }
+
+    *out_words = result_buf;
+    *out_word_count = total_words;
+    result_buf = NULL;
+    if (out_stats) {
+        out_stats->orig_sdot_count = FSR4_FP8_CMAT_MUL_ADD_COUNT;
+        out_stats->patched_sdot_count = rem_cmat;
+        out_stats->orig_word_count = (uint32_t)in_word_count;
+        out_stats->patched_word_count = (uint32_t)total_words;
+        out_stats->scratch_stride_u32 = scratch_stride;
+        out_stats->is_fp8_cmat = true;
+    }
+    ok = true;
+
+cleanup:
+    free(result_buf);
+    free(op_scratch);
+    free(worklist);
+    free(bfs_q);
+    free(blk_reach);
+    free(blk_lbl);
+    free(blk_end);
+    free(blk_start);
+    free(lbl_to_blk);
+    free(inst_blk);
+    free(tainted);
+    free(id_alive);
+    free(is_head_fdiv);
+    free(const_live);
+    free(is_const_id);
+    free(is_f32_const);
+    free(f32_const_val);
+    free(is_u32_const);
+    free(u32_const_val);
+    free(def_idx);
+    inst_list_free(&out_insts);
+    inst_list_free(&injected_head);
+    inst_list_free(&injected_entry);
+    inst_list_free(&new_types);
+    inst_list_free(&new_decs);
+    inst_list_free(&new_exts);
+    inst_list_free(&new_caps);
+    inst_list_free(&orig);
+    return ok;
+}
+
+bool fsr4_postpass_spirv_patch(
+    const uint32_t *in_words,
+    size_t in_word_count,
+    uint64_t meta_bda,
+    uint32_t **out_words,
+    size_t *out_word_count,
+    Fsr4PostpassPatchStats *out_stats)
+{
+    if (!in_words || in_word_count < 5U || meta_bda == 0ULL || !out_words || !out_word_count) {
+        return false;
+    }
+    Fsr4PostpassKind kind = detect_postpass_kind(in_words, in_word_count);
+    if (kind == FSR4_PP_INT8) {
+        return patch_postpass_int8(in_words, in_word_count, meta_bda, out_words, out_word_count, out_stats);
+    }
+    if (kind == FSR4_PP_FP8_CMAT) {
+        return patch_postpass_fp8_cmat(in_words, in_word_count, meta_bda, out_words, out_word_count, out_stats);
+    }
+    return false;
 }

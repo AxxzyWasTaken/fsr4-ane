@@ -1097,25 +1097,45 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
                 dev->cmat_postpass_enabled &&
                 cb->bound_pipelines[1] != VK_NULL_HANDLE &&
                 groupCountZ == 1U && dev->vt.CmdBindPipeline) {
-                uint32_t s1_w = (cb->sentinel_hdr.width + 1U) / 2U;
-                uint32_t s1_h = (cb->sentinel_hdr.height + 1U) / 2U;
-                uint32_t exp_gx = (s1_w + 15U) / 16U;
-                uint32_t exp_gy = (s1_h + 15U) / 16U;
-                uint32_t exp_gy_even = ((cb->sentinel_hdr.height / 2U) + 15U) / 16U;
-                if (s1_w > 0U && s1_h > 0U &&
-                    groupCountX == exp_gx &&
-                    (groupCountY == exp_gy || groupCountY == exp_gy_even)) {
-                    VkPipeline orig_pipe = cb->bound_pipelines[1];
-                    pthread_rwlock_rdlock(&dev->handle_lock);
-                    VkPipeline fast_pipe = layer_find_postpass_fast_pipeline_locked(dev, orig_pipe);
-                    pthread_rwlock_unlock(&dev->handle_lock);
-                    if (fast_pipe != VK_NULL_HANDLE &&
+                VkPipeline orig_pipe = cb->bound_pipelines[1];
+                bool fast_is_fp8 = false;
+                pthread_rwlock_rdlock(&dev->handle_lock);
+                VkPipeline fast_pipe = layer_find_postpass_fast_pipeline_locked(
+                    dev, orig_pipe, &fast_is_fp8);
+                pthread_rwlock_unlock(&dev->handle_lock);
+                if (fast_pipe != VK_NULL_HANDLE) {
+                    uint32_t s1_w = (cb->sentinel_hdr.width + 1U) / 2U;
+                    uint32_t s1_h = (cb->sentinel_hdr.height + 1U) / 2U;
+                    uint32_t s1_h_even = cb->sentinel_hdr.height / 2U;
+                    bool dims_ok = false;
+                    if (s1_w > 0U && s1_h > 0U) {
+                        if (fast_is_fp8) {
+                            /* FP8 WMMA postpass: LocalSize 32x1x1 covers 64x2 output px = 32x1 S1 px */
+                            uint32_t exp_gx = (s1_w + 31U) / 32U;
+                            dims_ok = (groupCountX == exp_gx) &&
+                                      (groupCountY == s1_h || groupCountY == s1_h_even);
+                        } else {
+                            /* INT8 postpass: LocalSize 256x1x1 covers 32x32 output px = 16x16 S1 px */
+                            uint32_t exp_gx = (s1_w + 15U) / 16U;
+                            uint32_t exp_gy = (s1_h + 15U) / 16U;
+                            uint32_t exp_gy_even = (s1_h_even + 15U) / 16U;
+                            dims_ok = (groupCountX == exp_gx) &&
+                                      (groupCountY == exp_gy || groupCountY == exp_gy_even);
+                        }
+                    }
+                    if (dims_ok &&
                         vk_hybrid_ensure_postpass_head_ready(dev, &cb->sentinel_hdr, s1_w, s1_h)) {
                         dev->vt.CmdBindPipeline(dst, VK_PIPELINE_BIND_POINT_COMPUTE, fast_pipe);
                         dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
                         dev->vt.CmdBindPipeline(dst, VK_PIPELINE_BIND_POINT_COMPUTE, orig_pipe);
                         cb->postpass_intercepted = true;
                         cb->has_prior_cmds = true;
+                        static _Atomic uint32_t logged_intercept = 0U;
+                        if (atomic_exchange(&logged_intercept, 1U) == 0U) {
+                            layer_log_info("Intercepted FSR4 3-scale %s postpass dispatch (%ux%u, s1=%ux%u)",
+                                           fast_is_fp8 ? "FP8 WMMA" : "INT8",
+                                           groupCountX, groupCountY, s1_w, s1_h);
+                        }
                         return;
                     }
                 }
