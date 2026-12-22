@@ -69,7 +69,16 @@ typedef enum Fsr4AneMode {
 #define FSR4_ANE_FLAG_RESET_HISTORY         (1U << 6) /* Discontinuity / resolution reset hint */
 #define FSR4_ANE_FLAG_PROBE_ONLY            (1U << 7) /* Lightweight layer availability handshake */
 #define FSR4_ANE_FLAG_SCRATCH_POST_STEM     (1U << 8) /* Real-game ScratchBuffer post-stem (pass1..pass12, 16->16 @ H/2 x W/2) */
-#define FSR4_ANE_FLAG_KNOWN_MASK            ((1U << 9) - 1U)
+#define FSR4_ANE_FLAG_MLFI_STAGE            (1U << 9) /* AMD FSR 4.0.0 ML FG (mlfi_4k) stage offload on ANE */
+#define FSR4_ANE_FLAG_KNOWN_MASK            ((1U << 10) - 1U)
+
+/* MLFI stage indices carried in hdr.mode when FSR4_ANE_FLAG_MLFI_STAGE is set */
+#define FSR4_ANE_MLFI_STAGE_B               0U /* Stage B 3-scale U-Net (pass154..189, 24->8->5ch softmax) */
+#define FSR4_ANE_MLFI_STAGE_A1              1U /* Stage A1 8-block ResNet (pass26..49, 192ch tiled-16) */
+#define FSR4_ANE_MLFI_STAGE_A2              2U /* Stage A2 8-block ResNet (pass63..78, 128ch tiled-16) */
+#define FSR4_ANE_MLFI_STAGE_A3              3U /* Stage A3 8-block ResNet (pass92..107, 96ch tiled-16) */
+#define FSR4_ANE_MLFI_STAGE_A4              4U /* Stage A4 8-block ResNet (pass121..144, 48ch tiled-16) */
+#define FSR4_ANE_MLFI_STAGE_COUNT           5U
 
 /* ScratchBuffer element formats packed in reserved1[23:16] when SCRATCH_POST_STEM is set */
 #define FSR4_ANE_SCRATCH_FMT_FP8_E4M3FN     0U /* OCP FP8 E4M3FN (1 byte/elem, 16 bytes/pixel) */
@@ -187,7 +196,7 @@ static inline void fsr4_ane_header_finalize(Fsr4AneSentinelHeader *hdr) {
     hdr->magic = FSR4_ANE_MAGIC;
     hdr->magic_ex = FSR4_ANE_MAGIC_EX;
     hdr->version = FSR4_ANE_PROTOCOL_VERSION;
-    if ((hdr->flags & FSR4_ANE_FLAG_SCRATCH_POST_STEM) == 0U) {
+    if ((hdr->flags & (FSR4_ANE_FLAG_SCRATCH_POST_STEM | FSR4_ANE_FLAG_MLFI_STAGE)) == 0U) {
         hdr->reserved0 = 0;
         hdr->reserved1 = 0;
     }
@@ -358,6 +367,45 @@ static inline bool fsr4_ane_derive_geometry(
     if (!hdr) {
         return false;
     }
+    if ((hdr->flags & FSR4_ANE_FLAG_MLFI_STAGE) != 0U) {
+        if (hdr->mode >= FSR4_ANE_MLFI_STAGE_COUNT) {
+            return false;
+        }
+        if ((hdr->flags & ~FSR4_ANE_FLAG_KNOWN_MASK) != 0U) {
+            return false;
+        }
+        if ((hdr->flags & (FSR4_ANE_FLAG_INPUT_IS_BUFFER | FSR4_ANE_FLAG_OUTPUT_IS_BUFFER)) !=
+            (FSR4_ANE_FLAG_INPUT_IS_BUFFER | FSR4_ANE_FLAG_OUTPUT_IS_BUFFER)) {
+            return false;
+        }
+        if (hdr->width == 0U || hdr->height == 0U ||
+            hdr->width > FSR4_ANE_MAX_DIM || hdr->height > FSR4_ANE_MAX_DIM ||
+            hdr->in_channels == 0U || hdr->out_channels == 0U ||
+            hdr->in_channels > FSR4_ANE_MAX_CHANNELS || hdr->out_channels > FSR4_ANE_MAX_CHANNELS) {
+            return false;
+        }
+        uint32_t gw = hdr->tile_w ? (uint32_t)hdr->tile_w : hdr->width;
+        uint32_t gh = hdr->tile_h ? (uint32_t)hdr->tile_h : hdr->height;
+        if (gw < hdr->width || gh < hdr->height || gw > FSR4_ANE_MAX_DIM || gh > FSR4_ANE_MAX_DIM ||
+            (gw & 1U) != 0U) {
+            return false;
+        }
+        uint32_t row_stride = fsr4_ane_align_up_u32(gw * 2U, FSR4_ANE_ROW_ALIGN_BYTES);
+        uint64_t plane_stride = (uint64_t)gh * (uint64_t)row_stride;
+        if (out_geom) {
+            out_geom->grid_w = gw;
+            out_geom->grid_h = gh;
+            out_geom->ane_in_channels = hdr->in_channels;
+            out_geom->ane_out_channels = hdr->out_channels;
+            out_geom->row_stride_bytes = row_stride;
+            out_geom->row_stride_u32 = row_stride / 4U;
+            out_geom->plane_stride_bytes = plane_stride;
+            out_geom->in_surface_bytes = (uint64_t)hdr->in_channels * plane_stride;
+            out_geom->out_surface_bytes = (uint64_t)hdr->out_channels * plane_stride;
+            out_geom->s2d_factor = 1U;
+        }
+        return true;
+    }
     if (hdr->mode > FSR4_ANE_MODE_MAX) {
         return false;
     }
@@ -515,13 +563,14 @@ static inline bool fsr4_ane_validate_header(
     if (hdr->version != FSR4_ANE_PROTOCOL_VERSION) {
         return false;
     }
-    if (hdr->mode > FSR4_ANE_MODE_MAX) {
+    bool is_mlfi_stage = (hdr->flags & FSR4_ANE_FLAG_MLFI_STAGE) != 0U;
+    if (is_mlfi_stage ? (hdr->mode >= FSR4_ANE_MLFI_STAGE_COUNT) : (hdr->mode > FSR4_ANE_MODE_MAX)) {
         return false;
     }
     if ((hdr->flags & ~FSR4_ANE_FLAG_KNOWN_MASK) != 0U) {
         return false;
     }
-    if ((hdr->flags & FSR4_ANE_FLAG_SCRATCH_POST_STEM) == 0U &&
+    if ((hdr->flags & (FSR4_ANE_FLAG_SCRATCH_POST_STEM | FSR4_ANE_FLAG_MLFI_STAGE)) == 0U &&
         (hdr->reserved0 != 0U || hdr->reserved1 != 0U)) {
         return false;
     }

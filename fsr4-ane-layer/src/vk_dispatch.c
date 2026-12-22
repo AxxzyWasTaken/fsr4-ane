@@ -466,6 +466,7 @@ static void reset_cmd_buf_state(TrackedCommandBuffer *cb) {
     cb->active_downstream_cmd = cb->cmd;
     cb->split_active = false;
     cb->split_post_has_cmds = false;
+    cb->mlfi_split_count = 0U;
     cb->begin_flags = 0U;
     cb->active_render_pass = 0U;
     cb->active_query_depth = 0U;
@@ -566,8 +567,14 @@ static void reset_cmd_buf_state(TrackedCommandBuffer *cb) {
     }
 }
 
-bool layer_try_begin_cmd_post_split(DeviceData *dev, TrackedCommandBuffer *cb) {
-    if (!dev || !cb || cb->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || cb->split_active) {
+static bool layer_try_begin_split_into(
+    DeviceData *dev,
+    TrackedCommandBuffer *cb,
+    VkCommandBuffer prev_cmd,
+    VkCommandBuffer *target_slot,
+    bool set_split_active)
+{
+    if (!dev || !cb || !target_slot || cb->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
         return false;
     }
     if (cb->active_render_pass != 0U ||
@@ -589,7 +596,7 @@ bool layer_try_begin_cmd_post_split(DeviceData *dev, TrackedCommandBuffer *cb) {
         return false;
     }
 
-    if (cb->split_cmd_post == VK_NULL_HANDLE) {
+    if (cb->split_pool == VK_NULL_HANDLE) {
         VkCommandPoolCreateInfo cpci;
         memset(&cpci, 0, sizeof(cpci));
         cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -599,23 +606,21 @@ bool layer_try_begin_cmd_post_split(DeviceData *dev, TrackedCommandBuffer *cb) {
             cb->split_pool = VK_NULL_HANDLE;
             return false;
         }
+    }
+    if (*target_slot == VK_NULL_HANDLE) {
         VkCommandBufferAllocateInfo cbai;
         memset(&cbai, 0, sizeof(cbai));
         cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         cbai.commandPool = cb->split_pool;
         cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cbai.commandBufferCount = 1U;
-        if (dev->vt.AllocateCommandBuffers(dev->device, &cbai, &cb->split_cmd_post) != VK_SUCCESS) {
-            if (dev->vt.DestroyCommandPool) {
-                dev->vt.DestroyCommandPool(dev->device, cb->split_pool, NULL);
-            }
-            cb->split_pool = VK_NULL_HANDLE;
-            cb->split_cmd_post = VK_NULL_HANDLE;
+        if (dev->vt.AllocateCommandBuffers(dev->device, &cbai, target_slot) != VK_SUCCESS) {
+            *target_slot = VK_NULL_HANDLE;
             return false;
         }
     }
 
-    if (dev->vt.ResetCommandBuffer(cb->split_cmd_post, 0) != VK_SUCCESS) {
+    if (dev->vt.ResetCommandBuffer(*target_slot, 0) != VK_SUCCESS) {
         return false;
     }
 
@@ -625,16 +630,16 @@ bool layer_try_begin_cmd_post_split(DeviceData *dev, TrackedCommandBuffer *cb) {
     bi.flags = cb->begin_flags &
                (VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
                 VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
-    if (dev->vt.BeginCommandBuffer(cb->split_cmd_post, &bi) != VK_SUCCESS) {
+    if (dev->vt.BeginCommandBuffer(*target_slot, &bi) != VK_SUCCESS) {
         return false;
     }
 
-    VkCommandBuffer post = cb->split_cmd_post;
+    VkCommandBuffer post = *target_slot;
 
-    /* Cleanly close active debug labels on cmd_pre before switching to cmd_post */
+    /* Cleanly close active debug labels on prev_cmd before switching to post */
     if (cb->label_depth > 0U && dev->vt.CmdEndDebugUtilsLabelEXT) {
         for (uint32_t i = 0; i < cb->label_depth; ++i) {
-            dev->vt.CmdEndDebugUtilsLabelEXT(cb->cmd);
+            dev->vt.CmdEndDebugUtilsLabelEXT(prev_cmd);
         }
     }
 
@@ -962,9 +967,26 @@ bool layer_try_begin_cmd_post_split(DeviceData *dev, TrackedCommandBuffer *cb) {
     }
 
     cb->active_downstream_cmd = post;
-    cb->split_active = true;
-    cb->split_post_has_cmds = false;
+    if (set_split_active) {
+        cb->split_active = true;
+        cb->split_post_has_cmds = false;
+    }
     return true;
+}
+
+bool layer_try_begin_cmd_post_split(DeviceData *dev, TrackedCommandBuffer *cb) {
+    if (!cb || cb->split_active) {
+        return false;
+    }
+    return layer_try_begin_split_into(dev, cb, cb->cmd, &cb->split_cmd_post, true);
+}
+
+bool layer_try_begin_mlfi_split(DeviceData *dev, TrackedCommandBuffer *cb, uint32_t split_idx) {
+    if (!cb || split_idx >= MLFI_MAX_SPLITS || cb->split_active) {
+        return false;
+    }
+    return layer_try_begin_split_into(
+        dev, cb, cb->active_downstream_cmd, &cb->mlfi_seg_cmds[split_idx], false);
 }
 
 static VkLayerInstanceCreateInfo *find_instance_chain_info(const VkInstanceCreateInfo *pCreateInfo) {
@@ -2145,6 +2167,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
 
     vk_ane_interop_init(dev);
     vk_hybrid_exec_init(dev);
+    vk_mlfi_init(dev);
 
     pthread_mutex_lock(&g_layer_lock);
     dev->next = g_devices;
@@ -2223,6 +2246,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyDevice(
         }
         vk_ane_interop_destroy(dev);
         vk_hybrid_exec_destroy(dev);
+        vk_mlfi_destroy(dev);
         layer_destroy_all_cached_image_views(dev);
 
         VkCommandPool *split_pools_to_destroy = NULL;
@@ -2738,6 +2762,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkEndCommandBuffer(
             res = res_post;
         }
     }
+    if (cb && cb->mlfi_split_count > 0U) {
+        for (uint32_t k = 0; k < cb->mlfi_split_count; ++k) {
+            if (cb->mlfi_seg_cmds[k] != VK_NULL_HANDLE) {
+                VkResult rs = dev->vt.EndCommandBuffer(cb->mlfi_seg_cmds[k]);
+                if (res == VK_SUCCESS && rs != VK_SUCCESS) {
+                    res = rs;
+                }
+            }
+        }
+    }
     return res;
 }
 
@@ -2753,6 +2787,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkResetCommandBuffer(
     if (cb) {
         if (cb->split_cmd_post != VK_NULL_HANDLE) {
             (void)dev->vt.ResetCommandBuffer(cb->split_cmd_post, 0);
+        }
+        for (uint32_t k = 0; k < MLFI_MAX_SPLITS; ++k) {
+            if (cb->mlfi_seg_cmds[k] != VK_NULL_HANDLE) {
+                (void)dev->vt.ResetCommandBuffer(cb->mlfi_seg_cmds[k], 0);
+            }
         }
         reset_cmd_buf_state(cb);
     }

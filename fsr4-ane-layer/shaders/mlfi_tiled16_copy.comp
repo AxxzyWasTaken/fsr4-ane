@@ -1,0 +1,87 @@
+#version 460
+// SPDX-License-Identifier: MIT
+//
+// AMD FSR 4.0.0 ML FG (mlfi_4k) Stage A (A1..A4) planar-tiled-16 FP16 <-> ANE planar FP16 copy:
+//   dir == 0 (pack):   ScratchBuffer [C/16, H+2, W+2, 16] FP16 -> ANE planar FP16 [C, H, W]
+//   dir == 1 (unpack): ANE planar FP16 [C, H, W] -> ScratchBuffer [C/16, H+2, W+2, 16] FP16 + zero 1px halo
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer ScratchBuf {
+    uint data[];
+} scratch_buf;
+
+layout(std430, set = 0, binding = 1) buffer AneBuf {
+    uint data[];
+} ane_buf;
+
+layout(push_constant) uniform MlfiTiled16PC {
+    uint w;
+    uint h;
+    uint c_tiles;
+    uint dir;
+    uint scratch_base_u32;
+    uint scratch_row_stride_u32;
+    uint scratch_plane_stride_u32;
+    uint ane_row_stride_u32;
+    uint ane_plane_stride_u32;
+} pc;
+
+void main() {
+    uint ct = gl_GlobalInvocationID.z;
+    if (ct >= pc.c_tiles) {
+        return;
+    }
+
+    if (pc.dir == 0u) {
+        // Pack: pixel pairs (2*xp, 2*xp+1), y in [0..h)
+        uint xp = gl_GlobalInvocationID.x;
+        uint y  = gl_GlobalInvocationID.y;
+        uint x0 = xp * 2u;
+        if (x0 >= pc.w || y >= pc.h) {
+            return;
+        }
+        uint row_off = pc.scratch_base_u32 + ct * pc.scratch_plane_stride_u32 +
+                       (y + 1u) * pc.scratch_row_stride_u32;
+        uint p0_off  = row_off + (x0 + 1u) * 8u;
+        uint p1_off  = p0_off + 8u;
+        uint dst_xy  = y * pc.ane_row_stride_u32 + xp;
+        uint c_base  = ct * 16u;
+        for (uint cp = 0u; cp < 8u; ++cp) {
+            uint w0 = scratch_buf.data[p0_off + cp];
+            uint w1 = ((x0 + 1u) < pc.w) ? scratch_buf.data[p1_off + cp] : 0u;
+            uint lo_pair = (w0 & 0xFFFFu) | ((w1 & 0xFFFFu) << 16u);
+            uint hi_pair = (w0 >> 16u) | (w1 & 0xFFFF0000u);
+            ane_buf.data[(c_base + cp * 2u + 0u) * pc.ane_plane_stride_u32 + dst_xy] = lo_pair;
+            ane_buf.data[(c_base + cp * 2u + 1u) * pc.ane_plane_stride_u32 + dst_xy] = hi_pair;
+        }
+    } else {
+        // Unpack + zero left/top/bottom halo AND all right-padding columns up to scratch_row_stride_u32/8
+        // (matching AMD's halo-clear passes pass25/48/62/78/91/107/120/143).
+        uint bx = gl_GlobalInvocationID.x;
+        uint by = gl_GlobalInvocationID.y;
+        uint max_bx = pc.scratch_row_stride_u32 / 8u;
+        if (bx >= max_bx || by >= pc.h + 2u) {
+            return;
+        }
+        uint dst = pc.scratch_base_u32 + ct * pc.scratch_plane_stride_u32 +
+                   by * pc.scratch_row_stride_u32 + bx * 8u;
+        if (bx == 0u || bx > pc.w || by == 0u || by > pc.h) {
+            for (uint cp = 0u; cp < 8u; ++cp) {
+                scratch_buf.data[dst + cp] = 0u;
+            }
+            return;
+        }
+        uint x = bx - 1u;
+        uint y = by - 1u;
+        uint xp = x >> 1u;
+        uint shift = (x & 1u) * 16u;
+        uint c_base = ct * 16u;
+        uint src_xy = y * pc.ane_row_stride_u32 + xp;
+        for (uint cp = 0u; cp < 8u; ++cp) {
+            uint a = (ane_buf.data[(c_base + cp * 2u + 0u) * pc.ane_plane_stride_u32 + src_xy] >> shift) & 0xFFFFu;
+            uint b = (ane_buf.data[(c_base + cp * 2u + 1u) * pc.ane_plane_stride_u32 + src_xy] >> shift) & 0xFFFFu;
+            scratch_buf.data[dst + cp] = a | (b << 16u);
+        }
+    }
+}

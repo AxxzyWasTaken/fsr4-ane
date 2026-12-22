@@ -49,6 +49,7 @@ typedef void (VKAPI_PTR *PFN_vkCmdPushDataEXT)(
 #include "ane_h16_runtime.h"
 #include "fsr4_ane_protocol.h"
 #include "vk_hybrid_exec.h"
+#include "vk_mlfi_exec.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -672,6 +673,11 @@ typedef struct TrackedCommandBuffer {
     Fsr4AneGeometry               sentinel_geom;
     Fsr4AneBoundResources         sentinel_res;
 
+    /* Multi-split MLFI (FSR 4.0.0 ML FG) stages on this command buffer */
+    uint32_t                      mlfi_split_count;
+    MlfiCmdSplit                  mlfi_splits[MLFI_MAX_SPLITS];
+    VkCommandBuffer               mlfi_seg_cmds[MLFI_MAX_SPLITS];
+
     /* Intrusive per-pool list guarded by dev->cmd_pool_lock */
     TrackedCommandPool           *pool_node;
     struct TrackedCommandBuffer  *pool_prev;
@@ -851,6 +857,7 @@ typedef struct DeviceData {
     pthread_mutex_t                  ane_lock;
     VkAneInteropState                ane;
     VkHybridExecState                hybrid;
+    VkMlfiState                      mlfi;
 
     /* Optional opt-in live profiler (FSR4_ANE_PROFILE=1, zero overhead when off) */
     bool                             prof_enabled;
@@ -897,6 +904,7 @@ void layer_destroy_all_cached_image_views(DeviceData *dev);
 void layer_free_push_desc_set(TrackedPushDescSet *pds);
 void layer_free_cmd_buf_push_desc_sets(TrackedCommandBuffer *cb);
 bool layer_try_begin_cmd_post_split(DeviceData *dev, TrackedCommandBuffer *cb);
+bool layer_try_begin_mlfi_split(DeviceData *dev, TrackedCommandBuffer *cb, uint32_t split_idx);
 
 /* Interop lifecycle & command recording (vk_ane_interop.c) */
 void vk_ane_interop_init(DeviceData *dev);

@@ -36,7 +36,10 @@ SPV_HEADERS   := $(GEN_DIR)/fsr4_pack_s2d_spv.h \
                  $(GEN_DIR)/gpu_unet_s1_block_scratch_out_cmat_bda_spv.h \
                  $(GEN_DIR)/gpu_unet_s1_block_head_bda_gpu_cmat_bda_spv.h \
                  $(GEN_DIR)/gpu_unet_s1_block_head_bda_ane_cmat_bda_spv.h \
-                 $(GEN_DIR)/fsr4_ane_head_pack_spv.h
+                 $(GEN_DIR)/fsr4_ane_head_pack_spv.h \
+                 $(GEN_DIR)/mlfi_stageB_pack_spv.h \
+                 $(GEN_DIR)/mlfi_stageB_unpack_softmax_spv.h \
+                 $(GEN_DIR)/mlfi_tiled16_copy_spv.h
 
 E2E_SPV_HEADERS := $(E2E_GEN_DIR)/e2e_pre_marker_spv.h \
                    $(E2E_GEN_DIR)/e2e_post_marker_spv.h \
@@ -48,6 +51,7 @@ LAYER_SRCS    := src/ane_h16_runtime.c \
                  src/vk_dispatch.c \
                  src/vk_ane_interop.c \
                  src/vk_hybrid_exec.c \
+                 src/vk_mlfi_exec.c \
                  src/vk_postpass_spirv.c \
                  src/vk_sentinel_submit.c
 
@@ -146,6 +150,27 @@ $(GEN_DIR)/gpu_unet_s1_block_head_bda_ane_cmat_bda.spv: shaders/gpu_unet_s1_bloc
 		$(SPIRV_VAL) --target-env vulkan1.3 $@; \
 	fi
 
+$(GEN_DIR)/mlfi_stageB_pack.spv: shaders/mlfi_stageB_pack.comp
+	@mkdir -p $(GEN_DIR)
+	$(GLSLC) -O --target-env=vulkan1.3 $< -o $@
+	@if command -v $(SPIRV_VAL) >/dev/null 2>&1; then \
+		$(SPIRV_VAL) --target-env vulkan1.3 $@; \
+	fi
+
+$(GEN_DIR)/mlfi_stageB_unpack_softmax.spv: shaders/mlfi_stageB_unpack_softmax.comp
+	@mkdir -p $(GEN_DIR)
+	$(GLSLC) -O --target-env=vulkan1.3 $< -o $@
+	@if command -v $(SPIRV_VAL) >/dev/null 2>&1; then \
+		$(SPIRV_VAL) --target-env vulkan1.3 $@; \
+	fi
+
+$(GEN_DIR)/mlfi_tiled16_copy.spv: shaders/mlfi_tiled16_copy.comp
+	@mkdir -p $(GEN_DIR)
+	$(GLSLC) -O --target-env=vulkan1.3 $< -o $@
+	@if command -v $(SPIRV_VAL) >/dev/null 2>&1; then \
+		$(SPIRV_VAL) --target-env vulkan1.3 $@; \
+	fi
+
 $(GEN_DIR)/%.spv: shaders/%.comp
 	@mkdir -p $(GEN_DIR)
 	$(GLSLC) -O --target-env=vulkan1.1 $< -o $@
@@ -165,6 +190,7 @@ LAYER_HDRS    := include/fsr4_ane_protocol.h \
                  src/ane_h16_runtime.h \
                  src/fsr4_dll_extract.h \
                  src/vk_hybrid_exec.h \
+                 src/vk_mlfi_exec.h \
                  src/vk_postpass_spirv.h \
                  src/layer_internal.h
 

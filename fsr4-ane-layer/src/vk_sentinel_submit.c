@@ -1382,7 +1382,7 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
                             : false;
     uint32_t cap_bits = is_probe ? vk_hybrid_capability_bits(dev) : 0U;
 
-    /* Probe-only handshake from OptiScaler: acknowledge with H1 + hybrid capability bitmask */
+    /* Probe-only handshake from OptiScaler / client: acknowledge with H1 + capability bitmask */
     if (is_probe) {
         VkBuffer status_buf = VK_NULL_HANDLE;
         VkDeviceSize status_off = 0;
@@ -1390,6 +1390,27 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
         resolve_status_buffer(dev, cb, &hdr, has_ext, &ext, &status_buf, &status_off, &status_range);
         if (cb->split_active) {
             cb->split_post_has_cmds = true;
+        }
+        if ((hdr.flags & FSR4_ANE_FLAG_MLFI_STAGE) != 0U) {
+            bool mlfi_q = atomic_load_explicit(&dev->mlfi.quarantined, memory_order_acquire);
+            if (mlfi_q && status_buf != VK_NULL_HANDLE && dev->vt.CmdFillBuffer) {
+                emit_status_fill_and_barrier(
+                    dev, dst, status_buf, status_off, status_range,
+                    FSR4_STATUS_WORD_QUARANTINED, FSR4_ANE_CAP_NONE,
+                    hdr.frame_index, hdr.checksum);
+                return;
+            }
+            if (dev->interop_ready && !mlfi_q &&
+                vk_mlfi_prepare_stage(dev, &hdr, &geom) &&
+                status_buf != VK_NULL_HANDLE && dev->vt.CmdFillBuffer) {
+                emit_status_fill_and_barrier(
+                    dev, dst, status_buf, status_off, status_range,
+                    FSR4_STATUS_WORD_LAYER_ACK, FSR4_ANE_CAP_MID_CMDBUF_SPLIT,
+                    hdr.frame_index, hdr.checksum);
+                return;
+            }
+            dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
+            return;
         }
         if (((dev->interop_ready && !quarantined) || can_gpu_only) &&
             status_buf != VK_NULL_HANDLE && dev->vt.CmdFillBuffer) {
@@ -1407,6 +1428,45 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
             return;
         }
         dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
+        return;
+    }
+
+    /* MLFI (AMD FSR 4.0.0 ML Frame Generation) multi-split ANE stage path */
+    if ((hdr.flags & FSR4_ANE_FLAG_MLFI_STAGE) != 0U) {
+        if ((hdr.flags & FSR4_ANE_FLAG_PASSTHROUGH_HINT) != 0U ||
+            cb->has_sentinel || cb->mlfi_split_count >= MLFI_MAX_SPLITS) {
+            cb->has_prior_cmds = true;
+            dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
+            return;
+        }
+        Fsr4AneBoundResources mres;
+        bool mhave = has_ext && resolve_handles_ext_resources(dev, cb, &hdr, &ext, &mres);
+        if (!mhave || mres.in_buffer == VK_NULL_HANDLE || mres.out_buffer == VK_NULL_HANDLE ||
+            !vk_mlfi_prepare_stage(dev, &hdr, &geom)) {
+            cb->has_prior_cmds = true;
+            dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
+            return;
+        }
+        uint32_t sidx = cb->mlfi_split_count;
+        MlfiCmdSplit *sp = &cb->mlfi_splits[sidx];
+        memset(sp, 0, sizeof(*sp));
+        sp->hdr = hdr;
+        sp->geom = geom;
+        sp->in_buf = mres.in_buffer;
+        sp->in_offset = mres.in_offset;
+        sp->in_range = mres.in_range;
+        sp->out_buf = mres.out_buffer;
+        sp->out_offset = mres.out_offset;
+        sp->out_range = mres.out_range;
+        sp->status_buf = mres.status_buffer;
+        sp->status_offset = mres.status_offset;
+        sp->status_range = mres.status_range;
+        sp->stage_idx = hdr.mode;
+
+        dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
+        if (layer_try_begin_mlfi_split(dev, cb, sidx)) {
+            cb->mlfi_split_count = sidx + 1U;
+        }
         return;
     }
 
@@ -2606,7 +2666,8 @@ VKAPI_ATTR VkResult VKAPI_CALL layer_vkQueueSubmit(
         for (uint32_t s = 0; s < submitCount && !need_intercept; ++s) {
             for (uint32_t c = 0; c < pSubmits[s].commandBufferCount; ++c) {
                 TrackedCommandBuffer *cb = layer_find_cmd_buf(pSubmits[s].pCommandBuffers[c]);
-                if (cb_can_run_sentinel(dev, cb) || cb_has_active_post(cb)) {
+                if (cb_can_run_sentinel(dev, cb) || cb_has_active_post(cb) ||
+                    (cb && cb->mlfi_split_count > 0U)) {
                     need_intercept = true;
                     break;
                 }
@@ -2622,25 +2683,56 @@ VKAPI_ATTR VkResult VKAPI_CALL layer_vkQueueSubmit(
         VkFence sub_fence = (s + 1U == submitCount) ? fence : VK_NULL_HANDLE;
         const VkSubmitInfo *si = &pSubmits[s];
 
-        uint32_t found_idx = UINT32_MAX;
-        TrackedCommandBuffer *found_cb = NULL;
-        for (uint32_t c = 0; c < si->commandBufferCount; ++c) {
-            TrackedCommandBuffer *cb = layer_find_cmd_buf(si->pCommandBuffers[c]);
-            if (cb_can_run_sentinel(dev, cb)) {
-                found_idx = c;
-                found_cb = cb;
+        uint32_t start = 0U;
+        while (start < si->commandBufferCount || (start == 0U && si->commandBufferCount == 0U)) {
+            uint32_t spec_idx = UINT32_MAX;
+            TrackedCommandBuffer *spec_cb = NULL;
+            bool spec_is_mlfi = false;
+            uint32_t end = si->commandBufferCount;
+            for (uint32_t c = start; c < si->commandBufferCount; ++c) {
+                TrackedCommandBuffer *cb = layer_find_cmd_buf(si->pCommandBuffers[c]);
+                bool is_up = cb_can_run_sentinel(dev, cb);
+                bool is_mlfi = (!is_up && cb && cb->mlfi_split_count > 0U);
+                if (is_up || is_mlfi) {
+                    if (!spec_cb) {
+                        spec_idx = c;
+                        spec_cb = cb;
+                        spec_is_mlfi = is_mlfi;
+                    } else {
+                        end = c;
+                        break;
+                    }
+                }
+            }
+            VkSubmitInfo chunk = *si;
+            chunk.commandBufferCount = end - start;
+            chunk.pCommandBuffers = si->pCommandBuffers + start;
+            if (start > 0U) {
+                chunk.waitSemaphoreCount = 0U;
+                chunk.pWaitSemaphores = NULL;
+                chunk.pWaitDstStageMask = NULL;
+            }
+            bool is_last = (end >= si->commandBufferCount);
+            if (!is_last) {
+                chunk.signalSemaphoreCount = 0U;
+                chunk.pSignalSemaphores = NULL;
+            }
+            VkFence chunk_fence = is_last ? sub_fence : VK_NULL_HANDLE;
+            VkResult res;
+            if (spec_cb && !spec_is_mlfi) {
+                res = submit_one_with_sentinel_v1(dev, queue, qf, &chunk, spec_idx - start, spec_cb, chunk_fence);
+            } else if (spec_cb && spec_is_mlfi) {
+                res = vk_mlfi_submit_one(dev, queue, qf, &chunk, spec_idx - start, spec_cb, chunk_fence);
+            } else {
+                res = submit_passthrough_spliced_v1(dev, queue, &chunk, chunk_fence);
+            }
+            if (res != VK_SUCCESS) {
+                return res;
+            }
+            if (is_last) {
                 break;
             }
-        }
-
-        VkResult res;
-        if (found_cb) {
-            res = submit_one_with_sentinel_v1(dev, queue, qf, si, found_idx, found_cb, sub_fence);
-        } else {
-            res = submit_passthrough_spliced_v1(dev, queue, si, sub_fence);
-        }
-        if (res != VK_SUCCESS) {
-            return res;
+            start = end;
         }
     }
     return VK_SUCCESS;
@@ -3035,7 +3127,8 @@ VKAPI_ATTR VkResult VKAPI_CALL layer_vkQueueSubmit2(
             for (uint32_t c = 0; c < pSubmits[s].commandBufferInfoCount; ++c) {
                 TrackedCommandBuffer *cb =
                     layer_find_cmd_buf(pSubmits[s].pCommandBufferInfos[c].commandBuffer);
-                if (cb_can_run_sentinel(dev, cb) || cb_has_active_post(cb)) {
+                if (cb_can_run_sentinel(dev, cb) || cb_has_active_post(cb) ||
+                    (cb && cb->mlfi_split_count > 0U)) {
                     need_intercept = true;
                     break;
                 }
@@ -3051,26 +3144,56 @@ VKAPI_ATTR VkResult VKAPI_CALL layer_vkQueueSubmit2(
         VkFence sub_fence = (s + 1U == submitCount) ? fence : VK_NULL_HANDLE;
         const VkSubmitInfo2 *si = &pSubmits[s];
 
-        uint32_t found_idx = UINT32_MAX;
-        TrackedCommandBuffer *found_cb = NULL;
-        for (uint32_t c = 0; c < si->commandBufferInfoCount; ++c) {
-            TrackedCommandBuffer *cb =
-                layer_find_cmd_buf(si->pCommandBufferInfos[c].commandBuffer);
-            if (cb_can_run_sentinel(dev, cb)) {
-                found_idx = c;
-                found_cb = cb;
+        uint32_t start = 0U;
+        while (start < si->commandBufferInfoCount || (start == 0U && si->commandBufferInfoCount == 0U)) {
+            uint32_t spec_idx = UINT32_MAX;
+            TrackedCommandBuffer *spec_cb = NULL;
+            bool spec_is_mlfi = false;
+            uint32_t end = si->commandBufferInfoCount;
+            for (uint32_t c = start; c < si->commandBufferInfoCount; ++c) {
+                TrackedCommandBuffer *cb =
+                    layer_find_cmd_buf(si->pCommandBufferInfos[c].commandBuffer);
+                bool is_up = cb_can_run_sentinel(dev, cb);
+                bool is_mlfi = (!is_up && cb && cb->mlfi_split_count > 0U);
+                if (is_up || is_mlfi) {
+                    if (!spec_cb) {
+                        spec_idx = c;
+                        spec_cb = cb;
+                        spec_is_mlfi = is_mlfi;
+                    } else {
+                        end = c;
+                        break;
+                    }
+                }
+            }
+            VkSubmitInfo2 chunk = *si;
+            chunk.commandBufferInfoCount = end - start;
+            chunk.pCommandBufferInfos = si->pCommandBufferInfos + start;
+            if (start > 0U) {
+                chunk.waitSemaphoreInfoCount = 0U;
+                chunk.pWaitSemaphoreInfos = NULL;
+            }
+            bool is_last = (end >= si->commandBufferInfoCount);
+            if (!is_last) {
+                chunk.signalSemaphoreInfoCount = 0U;
+                chunk.pSignalSemaphoreInfos = NULL;
+            }
+            VkFence chunk_fence = is_last ? sub_fence : VK_NULL_HANDLE;
+            VkResult res;
+            if (spec_cb && !spec_is_mlfi) {
+                res = submit_one_with_sentinel_v2(dev, queue, qf, &chunk, spec_idx - start, spec_cb, chunk_fence);
+            } else if (spec_cb && spec_is_mlfi) {
+                res = vk_mlfi_submit2_one(dev, queue, qf, &chunk, spec_idx - start, spec_cb, chunk_fence);
+            } else {
+                res = submit_passthrough_spliced_v2(dev, queue, &chunk, chunk_fence);
+            }
+            if (res != VK_SUCCESS) {
+                return res;
+            }
+            if (is_last) {
                 break;
             }
-        }
-
-        VkResult res;
-        if (found_cb) {
-            res = submit_one_with_sentinel_v2(dev, queue, qf, si, found_idx, found_cb, sub_fence);
-        } else {
-            res = submit_passthrough_spliced_v2(dev, queue, si, sub_fence);
-        }
-        if (res != VK_SUCCESS) {
-            return res;
+            start = end;
         }
     }
     return VK_SUCCESS;

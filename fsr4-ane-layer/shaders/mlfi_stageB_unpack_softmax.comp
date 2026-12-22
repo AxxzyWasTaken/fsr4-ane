@@ -1,0 +1,73 @@
+#version 460
+// SPDX-License-Identifier: MIT
+//
+// AMD FSR 4.0.0 ML FG (mlfi_4k) Stage B unpack + 5-channel Softmax + halo-zero shader:
+//   Reads ANE H16 planar FP16 logits [8, ane_h, ane_w] (c = 0..4), computes exact
+//   FP32 5-channel Softmax, and writes ScratchBuffer interleaved 6-ch FP16 (12 B/px = 3 uint32s)
+//   at (y+1, x+1), while zeroing the surrounding border halo (replacing mlfi_4k_pass189).
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) writeonly buffer ScratchOut {
+    uint data[];
+} scratch_out;
+
+layout(std430, set = 0, binding = 1) readonly buffer AneIn {
+    uint data[];
+} ane_in;
+
+layout(push_constant) uniform MlfiStageBUnpackPC {
+    uint active_w;
+    uint active_h;
+    uint ane_w;
+    uint ane_h;
+    uint scratch_base_u32;
+    uint scratch_row_stride_u32;
+    uint ane_row_stride_u32;
+    uint ane_plane_stride_u32;
+    uint clear_bx_end;
+    uint clear_by_end;
+} pc;
+
+float read_ane_f16(uint c, uint y, uint x) {
+    uint w = ane_in.data[c * pc.ane_plane_stride_u32 + y * pc.ane_row_stride_u32 + (x >> 1u)];
+    vec2 pair = unpackHalf2x16(w);
+    return ((x & 1u) == 0u) ? pair.x : pair.y;
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint by = gl_GlobalInvocationID.y;
+    if (bx >= pc.clear_bx_end || by >= pc.clear_by_end) {
+        return;
+    }
+
+    uint dst = pc.scratch_base_u32 + by * pc.scratch_row_stride_u32 + bx * 3u;
+    if (bx == 0u || bx > pc.ane_w || by == 0u || by > pc.ane_h) {
+        scratch_out.data[dst + 0u] = 0u;
+        scratch_out.data[dst + 1u] = 0u;
+        scratch_out.data[dst + 2u] = 0u;
+        return;
+    }
+
+    uint x = bx - 1u;
+    uint y = by - 1u;
+
+    float l0 = read_ane_f16(0u, y, x);
+    float l1 = read_ane_f16(1u, y, x);
+    float l2 = read_ane_f16(2u, y, x);
+    float l3 = read_ane_f16(3u, y, x);
+    float l4 = read_ane_f16(4u, y, x);
+
+    float m = max(max(max(l0, l1), max(l2, l3)), l4);
+    float e0 = exp(l0 - m);
+    float e1 = exp(l1 - m);
+    float e2 = exp(l2 - m);
+    float e3 = exp(l3 - m);
+    float e4 = exp(l4 - m);
+    float inv = 1.0 / (e0 + e1 + e2 + e3 + e4);
+
+    scratch_out.data[dst + 0u] = packHalf2x16(vec2(e0 * inv, e1 * inv));
+    scratch_out.data[dst + 1u] = packHalf2x16(vec2(e2 * inv, e3 * inv));
+    scratch_out.data[dst + 2u] = packHalf2x16(vec2(e4 * inv, 0.0));
+}

@@ -1,0 +1,55 @@
+#version 460
+// SPDX-License-Identifier: MIT
+//
+// AMD FSR 4.0.0 ML FG (mlfi_4k) Stage B pack shader:
+//   Reads ScratchBuffer interleaved 24-ch FP16 (48 B/px = 12 uint32s) at (y+1, x+1),
+//   zero-pads rows y >= active_h, and writes ANE H16 planar FP16 [24, ane_h, ane_w]
+//   using coalesced 32-bit pixel-pair stores (x = 2*xp, 2*xp+1).
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ScratchIn {
+    uint data[];
+} scratch_in;
+
+layout(std430, set = 0, binding = 1) writeonly buffer AneOut {
+    uint data[];
+} ane_out;
+
+layout(push_constant) uniform MlfiStageBPackPC {
+    uint active_w;
+    uint active_h;
+    uint ane_w;
+    uint ane_h;
+    uint scratch_base_u32;
+    uint scratch_row_stride_u32;
+    uint ane_row_stride_u32;
+    uint ane_plane_stride_u32;
+} pc;
+
+void main() {
+    uint xp = gl_GlobalInvocationID.x;
+    uint y  = gl_GlobalInvocationID.y;
+    uint x0 = xp * 2u;
+    if (x0 >= pc.ane_w || y >= pc.ane_h) {
+        return;
+    }
+
+    bool in_y = (y < pc.active_h);
+    bool in_x0 = in_y && (x0 < pc.active_w);
+    bool in_x1 = in_y && ((x0 + 1u) < pc.active_w);
+
+    uint row_off = pc.scratch_base_u32 + (y + 1u) * pc.scratch_row_stride_u32;
+    uint p0_off  = row_off + (x0 + 1u) * 12u;
+    uint p1_off  = p0_off + 12u;
+    uint dst_xy  = y * pc.ane_row_stride_u32 + xp;
+
+    for (uint cp = 0u; cp < 12u; ++cp) {
+        uint w0 = in_x0 ? scratch_in.data[p0_off + cp] : 0u;
+        uint w1 = in_x1 ? scratch_in.data[p1_off + cp] : 0u;
+        uint lo_pair = (w0 & 0xFFFFu) | ((w1 & 0xFFFFu) << 16u);
+        uint hi_pair = (w0 >> 16u) | (w1 & 0xFFFF0000u);
+        ane_out.data[(cp * 2u + 0u) * pc.ane_plane_stride_u32 + dst_xy] = lo_pair;
+        ane_out.data[(cp * 2u + 1u) * pc.ane_plane_stride_u32 + dst_xy] = hi_pair;
+    }
+}
