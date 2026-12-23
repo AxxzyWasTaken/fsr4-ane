@@ -2468,20 +2468,33 @@ static VkResult submit_one_with_sentinel_v1(
         tl1.pSignalSemaphoreValues = &sig_val;
     }
 
-    VkSubmitInfo s1;
-    memset(&s1, 0, sizeof(s1));
-    s1.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    s1.pNext = chain_pnext_with_timeline(si->pNext, orig_tl, &tl1, need_tl1);
-    s1.waitSemaphoreCount = si->waitSemaphoreCount;
-    s1.pWaitSemaphores = si->pWaitSemaphores;
-    s1.pWaitDstStageMask = si->pWaitDstStageMask;
-    s1.commandBufferCount = pre_count;
-    s1.pCommandBuffers = pre_cmds;
-    s1.signalSemaphoreCount = 1U;
-    s1.pSignalSemaphores = &s1_sig_sem;
+    VkSubmitInfo s1_batch[2];
+    memset(s1_batch, 0, sizeof(s1_batch));
+    s1_batch[0].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    s1_batch[0].pNext = chain_pnext_with_timeline(si->pNext, orig_tl, &tl1, need_tl1);
+    s1_batch[0].waitSemaphoreCount = si->waitSemaphoreCount;
+    s1_batch[0].pWaitSemaphores = si->pWaitSemaphores;
+    s1_batch[0].pWaitDstStageMask = si->pWaitDstStageMask;
+    s1_batch[0].commandBufferCount = pre_count;
+    s1_batch[0].pCommandBuffers = pre_cmds;
+    s1_batch[0].signalSemaphoreCount = 1U;
+    s1_batch[0].pSignalSemaphores = &s1_sig_sem;
+
+    uint32_t s1_batch_count = 1U;
+    if (ctx.cmd_gpu_concurrent != VK_NULL_HANDLE) {
+        /* Batch Stage 2b (HYBRID_TILE top-strip GPU U-Net) immediately behind
+         * Stage 1 in the same QueueSubmit call so Stage 1 still signals
+         * s1_sig_sem to ANE on completion while Stage 2b is already queued on
+         * the GPU without the CPU-side ANE ioctl gap or cross-queue preemption.
+         */
+        s1_batch[1].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        s1_batch[1].commandBufferCount = 1U;
+        s1_batch[1].pCommandBuffers = &ctx.cmd_gpu_concurrent;
+        s1_batch_count = 2U;
+    }
 
     uint64_t t_s1_0 = dev->prof_enabled ? prof_now_ns() : 0ULL;
-    VkResult res = dev->vt.QueueSubmit(queue, 1U, &s1, VK_NULL_HANDLE);
+    VkResult res = dev->vt.QueueSubmit(queue, s1_batch_count, s1_batch, VK_NULL_HANDLE);
     uint64_t t_s1_1 = dev->prof_enabled ? prof_now_ns() : 0ULL;
     if (pre_cmds != stack_pre) {
         free(pre_cmds);
@@ -2588,20 +2601,9 @@ static VkResult submit_one_with_sentinel_v1(
         return r2;
     }
 
-    /* Stage 2b (HYBRID_TILE): Run top-strip Borealis GPU U-Net concurrently with ANE */
-    uint64_t t_sgpu_0 = dev->prof_enabled ? prof_now_ns() : 0ULL;
-    if (ctx.cmd_gpu_concurrent != VK_NULL_HANDLE) {
-        VkSubmitInfo s_gpu;
-        memset(&s_gpu, 0, sizeof(s_gpu));
-        s_gpu.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        s_gpu.commandBufferCount = 1U;
-        s_gpu.pCommandBuffers = &ctx.cmd_gpu_concurrent;
-        VkResult rg = dev->vt.QueueSubmit(queue, 1U, &s_gpu, VK_NULL_HANDLE);
-        if (rg != VK_SUCCESS) {
-            layer_log_err("HYBRID_TILE concurrent GPU top-strip submit failed: %d", (int)rg);
-        }
-    }
-    uint64_t t_sgpu_1 = dev->prof_enabled ? prof_now_ns() : 0ULL;
+    /* Stage 2b (HYBRID_TILE) was batched right behind Stage 1 above. */
+    uint64_t t_sgpu_0 = 0ULL;
+    uint64_t t_sgpu_1 = 0ULL;
 
     /* Stage 3: wait ANE->GPU semaphore -> [cmd_stage3, (cmd_post), trailing] -> caller signals + fence */
     VkTimelineSemaphoreSubmitInfo tl3;
@@ -2941,20 +2943,39 @@ static VkResult submit_one_with_sentinel_v2(
     sig_ane.value = ctx.use_timeline ? ctx.tl_point : 0ULL;
     sig_ane.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 
-    VkSubmitInfo2 s1;
-    memset(&s1, 0, sizeof(s1));
-    s1.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-    s1.pNext = si->pNext;
-    s1.flags = si->flags;
-    s1.waitSemaphoreInfoCount = si->waitSemaphoreInfoCount;
-    s1.pWaitSemaphoreInfos = si->pWaitSemaphoreInfos;
-    s1.commandBufferInfoCount = pre_count;
-    s1.pCommandBufferInfos = pre_cmds;
-    s1.signalSemaphoreInfoCount = 1U;
-    s1.pSignalSemaphoreInfos = &sig_ane;
+    VkSubmitInfo2 s1_batch[2];
+    memset(s1_batch, 0, sizeof(s1_batch));
+    s1_batch[0].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    s1_batch[0].pNext = si->pNext;
+    s1_batch[0].flags = si->flags;
+    s1_batch[0].waitSemaphoreInfoCount = si->waitSemaphoreInfoCount;
+    s1_batch[0].pWaitSemaphoreInfos = si->pWaitSemaphoreInfos;
+    s1_batch[0].commandBufferInfoCount = pre_count;
+    s1_batch[0].pCommandBufferInfos = pre_cmds;
+    s1_batch[0].signalSemaphoreInfoCount = 1U;
+    s1_batch[0].pSignalSemaphoreInfos = &sig_ane;
+
+    VkCommandBufferSubmitInfo cbi_gpu;
+    uint32_t s1_batch_count = 1U;
+    if (ctx.cmd_gpu_concurrent != VK_NULL_HANDLE) {
+        /* Batch Stage 2b (HYBRID_TILE top-strip GPU U-Net) immediately behind
+         * Stage 1 in the same QueueSubmit2 call so Stage 1 still signals
+         * sig_ane to ANE on completion while Stage 2b is already queued on
+         * the GPU without the CPU-side ANE ioctl gap or cross-queue preemption.
+         */
+        memset(&cbi_gpu, 0, sizeof(cbi_gpu));
+        cbi_gpu.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+        cbi_gpu.commandBuffer = ctx.cmd_gpu_concurrent;
+        cbi_gpu.deviceMask = si->pCommandBufferInfos[sentinel_idx].deviceMask;
+
+        s1_batch[1].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+        s1_batch[1].commandBufferInfoCount = 1U;
+        s1_batch[1].pCommandBufferInfos = &cbi_gpu;
+        s1_batch_count = 2U;
+    }
 
     uint64_t t_s1_0 = dev->prof_enabled ? prof_now_ns() : 0ULL;
-    VkResult res = dev->vt.QueueSubmit2(queue, 1U, &s1, VK_NULL_HANDLE);
+    VkResult res = dev->vt.QueueSubmit2(queue, s1_batch_count, s1_batch, VK_NULL_HANDLE);
     uint64_t t_s1_1 = dev->prof_enabled ? prof_now_ns() : 0ULL;
     if (pre_cmds != stack_pre) {
         free(pre_cmds);
@@ -3048,26 +3069,9 @@ static VkResult submit_one_with_sentinel_v2(
         return r2;
     }
 
-    /* Stage 2b (HYBRID_TILE): Run top-strip Borealis GPU U-Net concurrently with ANE */
-    uint64_t t_sgpu_0 = dev->prof_enabled ? prof_now_ns() : 0ULL;
-    if (ctx.cmd_gpu_concurrent != VK_NULL_HANDLE) {
-        VkCommandBufferSubmitInfo cbi_gpu;
-        memset(&cbi_gpu, 0, sizeof(cbi_gpu));
-        cbi_gpu.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-        cbi_gpu.commandBuffer = ctx.cmd_gpu_concurrent;
-        cbi_gpu.deviceMask = si->pCommandBufferInfos[sentinel_idx].deviceMask;
-
-        VkSubmitInfo2 s_gpu;
-        memset(&s_gpu, 0, sizeof(s_gpu));
-        s_gpu.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-        s_gpu.commandBufferInfoCount = 1U;
-        s_gpu.pCommandBufferInfos = &cbi_gpu;
-        VkResult rg = dev->vt.QueueSubmit2(queue, 1U, &s_gpu, VK_NULL_HANDLE);
-        if (rg != VK_SUCCESS) {
-            layer_log_err("HYBRID_TILE concurrent GPU top-strip submit2 failed: %d", (int)rg);
-        }
-    }
-    uint64_t t_sgpu_1 = dev->prof_enabled ? prof_now_ns() : 0ULL;
+    /* Stage 2b (HYBRID_TILE) was batched right behind Stage 1 above. */
+    uint64_t t_sgpu_0 = 0ULL;
+    uint64_t t_sgpu_1 = 0ULL;
 
     VkSemaphoreSubmitInfo wait_ane;
     memset(&wait_ane, 0, sizeof(wait_ane));
