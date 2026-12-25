@@ -78,7 +78,7 @@ const uint IN_H   = 18u;
 const uint IN_PX  = 324u;
 const uint WG_THR = 256u;
 
-shared uvec4 sh_in[512];
+shared uvec4 sh_in[648];
 
 void main() {
 #if FSR4_USE_BDA
@@ -86,56 +86,59 @@ void main() {
     Uvec4RO w_buf   = Uvec4RO(pc.w_bda);
 #endif
     bool add_res    = RESOLVE_ADD_RES(pc.flags);
+    uint tid        = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+    int wg_x        = int(gl_WorkGroupID.x * 16u);
+    int wg_y        = int(gl_WorkGroupID.y * TILE_H);
+
+    // Coalesced ic8=0+1 load with uniform interior fast-path
+    if (wg_x >= 1 && wg_y >= 1 && uint(wg_x + 17) <= pc.in_w && uint(wg_y + 17) <= pc.in_h) {
+        uint ty0 = tid / IN_W;
+        uint tx0 = tid % IN_W;
+        uint d0  = gpu_packed_uvec4_idx(uint(wg_y + int(ty0) - 1), uint(wg_x + int(tx0) - 1), 0u, pc.in_w, 4u);
+        sh_in[tid]         = src_buf.data[d0 + 0u];
+        sh_in[IN_PX + tid] = src_buf.data[d0 + 1u];
+        if (tid < IN_PX - WG_THR) {
+            uint px1 = tid + WG_THR;
+            uint ty1 = px1 / IN_W;
+            uint tx1 = px1 % IN_W;
+            uint d1  = gpu_packed_uvec4_idx(uint(wg_y + int(ty1) - 1), uint(wg_x + int(tx1) - 1), 0u, pc.in_w, 4u);
+            sh_in[px1]         = src_buf.data[d1 + 0u];
+            sh_in[IN_PX + px1] = src_buf.data[d1 + 1u];
+        }
+    } else {
+        for (uint px = tid; px < IN_PX; px += WG_THR) {
+            uint ty = px / IN_W;
+            uint tx = px % IN_W;
+            int sy  = wg_y + int(ty) - 1;
+            int sx  = wg_x + int(tx) - 1;
+            if (sy >= 0 && sx >= 0 && sy < int(pc.in_h) && sx < int(pc.in_w)) {
+                uint d = gpu_packed_uvec4_idx(uint(sy), uint(sx), 0u, pc.in_w, 4u);
+                sh_in[px]         = src_buf.data[d + 0u];
+                sh_in[IN_PX + px] = src_buf.data[d + 1u];
+            } else {
+                sh_in[px]         = uvec4(0u);
+                sh_in[IN_PX + px] = uvec4(0u);
+            }
+        }
+    }
+    barrier();
 
     CMAT8_ACC out_c[4][4];
     CMAT8_ACC mid[4][2];
-
-    for (uint ic8 = 0u; ic8 < 2u; ++ic8) {
-        {
-            uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
-            int wg_x = int(gl_WorkGroupID.x * 16u);
-            int wg_y = int(gl_WorkGroupID.y * TILE_H);
-            for (uint px = tid; px < IN_PX; px += WG_THR) {
-                uint ty = px / IN_W;
-                uint tx = px % IN_W;
-                int sy  = wg_y + int(ty) - 1;
-                int sx  = wg_x + int(tx) - 1;
-                if (sy >= 0 && sx >= 0 && sy < int(pc.in_h) && sx < int(pc.in_w)) {
-                    sh_in[px] = src_buf.data[gpu_packed_uvec4_idx(uint(sy), uint(sx), ic8, pc.in_w, 4u)];
-                } else {
-                    sh_in[px] = uvec4(0u);
-                }
-            }
-            if (ic8 == 0u) {
-                if (tid < 16u) sh_in[324u + tid] = W_ARR[tid];
-                if (tid >= 16u && tid < 32u) sh_in[324u + tid] = W_ARR[80u + (tid - 16u)];
-            } else {
-                if (tid < 16u) sh_in[324u + tid] = W_ARR[96u + tid];
-            }
+    {
+        CMAT8_ACC b0, b1;
+        CMAT8_LOAD_ACC(b0, W_ARR, 0u, 1u);
+        CMAT8_LOAD_ACC(b1, W_ARR, 8u, 1u);
+        for (uint m = 0u; m < 4u; ++m) { mid[m][0] = b0; mid[m][1] = b1; }
+        for (uint oc8 = 0u; oc8 < 4u; ++oc8) {
+            CMAT8_ACC bc;
+            CMAT8_LOAD_ACC(bc, W_ARR, 80u + oc8 * 8u, 1u);
+            for (uint m = 0u; m < 4u; ++m) out_c[m][oc8] = bc;
         }
-        barrier();
-        if (ic8 == 0u) {
-            CMAT8_ACC b0, b1;
-            CMAT8_LOAD_ACC(b0, sh_in, 324u, 1u);
-            CMAT8_LOAD_ACC(b1, sh_in, 332u, 1u);
-            for (uint m = 0u; m < 4u; ++m) { mid[m][0] = b0; mid[m][1] = b1; }
-            for (uint oc8 = 0u; oc8 < 2u; ++oc8) {
-                CMAT8_ACC bc;
-                CMAT8_LOAD_ACC(bc, sh_in, 340u + oc8 * 8u, 1u);
-                for (uint m = 0u; m < 4u; ++m) out_c[m][oc8] = bc;
-            }
-        }
-        uint wy = gl_LocalInvocationID.y * 2u;
-        CMAT8_WINOGRAD3X3_WAVE4_IC8(sh_in, W_ARR, 112u, wy, IN_W, ic8, mid, out_c, add_res);
-        if (ic8 == 1u) {
-            for (uint oc8 = 2u; oc8 < 4u; ++oc8) {
-                CMAT8_ACC bc;
-                CMAT8_LOAD_ACC(bc, sh_in, 324u + (oc8 - 2u) * 8u, 1u);
-                for (uint m = 0u; m < 4u; ++m) out_c[m][oc8] = bc;
-            }
-        }
-        barrier();
     }
+    uint wy = gl_LocalInvocationID.y * 2u;
+    CMAT8_WINOGRAD3X3_WAVE4_2IC8(sh_in, W_ARR, 112u, wy, IN_W, IN_PX, mid, out_c, add_res);
+    barrier();
 
     CMAT8_A x[4][4];
     for (uint m = 0u; m < 4u; ++m) {
@@ -145,15 +148,12 @@ void main() {
     {
         uint lane = gl_LocalInvocationID.x;
         uint wid  = gl_LocalInvocationID.y;
-        uint wg_x = gl_WorkGroupID.x * 16u;
-        uint wg_y = gl_WorkGroupID.y * TILE_H;
-        uint wy   = wid * 2u;
         uint sh_w = wid * 64u;
-        bool interior = (wg_x + 16u <= pc.in_w) && (wg_y + TILE_H <= pc.in_h);
+        bool interior = (uint(wg_x) + 16u <= pc.in_w) && (uint(wg_y) + TILE_H <= pc.in_h);
         if (interior) {
             for (uint m = 0u; m < 4u; ++m) {
-                uint gy = wg_y + wy + (m >> 1u);
-                uint gx = wg_x + (m & 1u);
+                uint gy = uint(wg_y) + wy + (m >> 1u);
+                uint gx = uint(wg_x) + (m & 1u);
                 uint s  = gpu_packed_uvec4_idx(gy, gx, 0u, pc.in_w, 4u);
                 CMAT8_LOAD_A(x[m][2], src_buf.data, s + 2u, 8u);
                 CMAT8_LOAD_A(x[m][3], src_buf.data, s + 3u, 8u);
@@ -164,8 +164,8 @@ void main() {
                 }
             }
         } else {
-            uint gy = wg_y + wy + (lane >> 4u);
-            uint gx = wg_x + (lane & 15u);
+            uint gy = uint(wg_y) + wy + (lane >> 4u);
+            uint gx = uint(wg_x) + (lane & 15u);
             if (gx < pc.in_w && gy < pc.in_h) {
                 uint s = gpu_packed_uvec4_idx(gy, gx, 0u, pc.in_w, 4u);
                 sh_in[sh_w + lane * 2u + 0u] = src_buf.data[s + 2u];
@@ -189,25 +189,21 @@ void main() {
         }
     }
 
+    // 1-shot coalesced load of ALL Phase-2 weights (576 uvec4: 1 barrier instead of 15!)
+    sh_in[tid]        = W_ARR[624u + tid];
+    sh_in[256u + tid] = W_ARR[880u + tid];
+    if (tid < 64u) sh_in[512u + tid] = W_ARR[16u + tid];
+    barrier();
+
     uint block_act = CMAT8_RESOLVE_ACT(pc.act_type);
-    [[dont_unroll]] for (uint eg8 = 0u; eg8 < 8u; ++eg8) {
-        if (eg8 > 0u) barrier();
-        {
-            uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
-            if (tid < 72u) {
-                uint src_idx = (tid < 8u)  ? (16u + eg8 * 8u + tid)
-                             : (tid < 40u) ? (624u + eg8 * 32u + (tid - 8u))
-                                           : (880u + eg8 * 32u + (tid - 40u));
-                sh_in[tid] = W_ARR[src_idx];
-            }
-        }
-        barrier();
+    [[unroll]] for (uint eg8 = 0u; eg8 < 8u; ++eg8) {
         CMAT8_ACC be;
-        CMAT8_LOAD_ACC(be, sh_in, 0u, 1u);
+        CMAT8_LOAD_ACC(be, sh_in, 512u + eg8 * 8u, 1u);
         CMAT8_ACC e0 = be, e1 = be, e2 = be, e3 = be;
+        uint w_off = eg8 * 32u;
         for (uint ic8 = 0u; ic8 < 4u; ++ic8) {
             CMAT8_B we;
-            CMAT8_LOAD_B(we, sh_in, 8u + ic8 * 8u, 1u);
+            CMAT8_LOAD_B(we, sh_in, w_off + ic8 * 8u, 1u);
             e0 = CMAT8_MAD(x[0][ic8], we, e0); e1 = CMAT8_MAD(x[1][ic8], we, e1);
             e2 = CMAT8_MAD(x[2][ic8], we, e2); e3 = CMAT8_MAD(x[3][ic8], we, e3);
         }
@@ -218,7 +214,7 @@ void main() {
         CMAT8_ACC_TO_A(ea2, e2); CMAT8_ACC_TO_A(ea3, e3);
         for (uint oc8 = 0u; oc8 < 4u; ++oc8) {
             CMAT8_B wc;
-            CMAT8_LOAD_B(wc, sh_in, 40u + oc8 * 8u, 1u);
+            CMAT8_LOAD_B(wc, sh_in, 256u + w_off + oc8 * 8u, 1u);
             out_c[0][oc8] = CMAT8_MAD(ea0, wc, out_c[0][oc8]); out_c[1][oc8] = CMAT8_MAD(ea1, wc, out_c[1][oc8]);
             out_c[2][oc8] = CMAT8_MAD(ea2, wc, out_c[2][oc8]); out_c[3][oc8] = CMAT8_MAD(ea3, wc, out_c[3][oc8]);
         }
@@ -232,9 +228,6 @@ void main() {
 #endif
     uint lane = gl_LocalInvocationID.x;
     uint wid  = gl_LocalInvocationID.y;
-    uint wg_x = gl_WorkGroupID.x * 16u;
-    uint wg_y = gl_WorkGroupID.y * TILE_H;
-    uint wy   = wid * 2u;
     uint sh_w = wid * 64u;
 
     CMAT8_ACC d0, d1, d2, d3, d4, d5, d6, d7;

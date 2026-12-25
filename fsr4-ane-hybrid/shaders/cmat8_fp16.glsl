@@ -529,4 +529,212 @@ do { \
     } \
 } while (false)
 
+// Joint ic8=0+1 Winograd F(2x2, 3x3) row step: accumulates M[p][q] = V0*W0 + V1*W1
+// across 4 independent matmad8 chains BEFORE inverse transform A^T * M * A,
+// cutting inverse-transform F16 ALU in half (-96 F16 ops/block) with 4-way ILP.
+#define CMAT8_WINO_ROW_STEP_2IC8(w_arr, wp0, wp1, va0, va1, va2, va3, vb0, vb1, vb2, vb3, \
+                                 y00_0, y00_1, y01_0, y01_1, y10_0, y10_1, y11_0, y11_1, MODE) \
+do { \
+    CMAT8_B _w; \
+    CMAT8_ACC _m1, _m2; \
+    if ((MODE) == 0u) { \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) +  0u, 1u); (y00_0) = CMAT8_MAD((va0), _w, (y00_0)); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 48u, 1u); (y01_0) = CMAT8_MAD((va3), _w, (y01_0)); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 16u, 1u); _m1     = CMAT8_MAD((va1), _w, CMAT8_ZERO_ACC()); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 32u, 1u); _m2     = CMAT8_MAD((va2), _w, CMAT8_ZERO_ACC()); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) +  0u, 1u); (y00_0) = CMAT8_MAD((vb0), _w, (y00_0)); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 48u, 1u); (y01_0) = CMAT8_MAD((vb3), _w, (y01_0)); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 16u, 1u); _m1     = CMAT8_MAD((vb1), _w, _m1); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 32u, 1u); _m2     = CMAT8_MAD((vb2), _w, _m2); \
+        CMAT8_ADD_ACC((y00_0), _m1); CMAT8_ADD_ACC((y01_0), _m1); \
+        CMAT8_ADD_ACC((y00_0), _m2); CMAT8_SUB_ACC((y01_0), _m2); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) +  8u, 1u); (y00_1) = CMAT8_MAD((va0), _w, (y00_1)); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 56u, 1u); (y01_1) = CMAT8_MAD((va3), _w, (y01_1)); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 24u, 1u); _m1     = CMAT8_MAD((va1), _w, CMAT8_ZERO_ACC()); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 40u, 1u); _m2     = CMAT8_MAD((va2), _w, CMAT8_ZERO_ACC()); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) +  8u, 1u); (y00_1) = CMAT8_MAD((vb0), _w, (y00_1)); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 56u, 1u); (y01_1) = CMAT8_MAD((vb3), _w, (y01_1)); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 24u, 1u); _m1     = CMAT8_MAD((vb1), _w, _m1); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 40u, 1u); _m2     = CMAT8_MAD((vb2), _w, _m2); \
+        CMAT8_ADD_ACC((y00_1), _m1); CMAT8_ADD_ACC((y01_1), _m1); \
+        CMAT8_ADD_ACC((y00_1), _m2); CMAT8_SUB_ACC((y01_1), _m2); \
+    } else if ((MODE) == 3u) { \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) +  0u, 1u); (y10_0) = CMAT8_MAD((va0), _w, (y10_0)); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 48u, 1u); (y11_0) = CMAT8_MAD((va3), _w, (y11_0)); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 16u, 1u); _m1     = CMAT8_MAD((va1), _w, CMAT8_ZERO_ACC()); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 32u, 1u); _m2     = CMAT8_MAD((va2), _w, CMAT8_ZERO_ACC()); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) +  0u, 1u); (y10_0) = CMAT8_MAD((vb0), _w, (y10_0)); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 48u, 1u); (y11_0) = CMAT8_MAD((vb3), _w, (y11_0)); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 16u, 1u); _m1     = CMAT8_MAD((vb1), _w, _m1); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 32u, 1u); _m2     = CMAT8_MAD((vb2), _w, _m2); \
+        CMAT8_ADD_ACC((y10_0), _m1); CMAT8_ADD_ACC((y11_0), _m1); \
+        CMAT8_ADD_ACC((y10_0), _m2); CMAT8_SUB_ACC((y11_0), _m2); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) +  8u, 1u); (y10_1) = CMAT8_MAD((va0), _w, (y10_1)); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 56u, 1u); (y11_1) = CMAT8_MAD((va3), _w, (y11_1)); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 24u, 1u); _m1     = CMAT8_MAD((va1), _w, CMAT8_ZERO_ACC()); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 40u, 1u); _m2     = CMAT8_MAD((va2), _w, CMAT8_ZERO_ACC()); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) +  8u, 1u); (y10_1) = CMAT8_MAD((vb0), _w, (y10_1)); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 56u, 1u); (y11_1) = CMAT8_MAD((vb3), _w, (y11_1)); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 24u, 1u); _m1     = CMAT8_MAD((vb1), _w, _m1); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 40u, 1u); _m2     = CMAT8_MAD((vb2), _w, _m2); \
+        CMAT8_ADD_ACC((y10_1), _m1); CMAT8_ADD_ACC((y11_1), _m1); \
+        CMAT8_ADD_ACC((y10_1), _m2); CMAT8_SUB_ACC((y11_1), _m2); \
+    } else { \
+        CMAT8_ACC _s0, _s1; \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) +  0u, 1u); _s0 = CMAT8_MAD((va0), _w, CMAT8_ZERO_ACC()); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 48u, 1u); _s1 = CMAT8_MAD((va3), _w, CMAT8_ZERO_ACC()); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 16u, 1u); _m1 = CMAT8_MAD((va1), _w, CMAT8_ZERO_ACC()); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 32u, 1u); _m2 = CMAT8_MAD((va2), _w, CMAT8_ZERO_ACC()); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) +  0u, 1u); _s0 = CMAT8_MAD((vb0), _w, _s0); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 48u, 1u); _s1 = CMAT8_MAD((vb3), _w, _s1); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 16u, 1u); _m1 = CMAT8_MAD((vb1), _w, _m1); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 32u, 1u); _m2 = CMAT8_MAD((vb2), _w, _m2); \
+        CMAT8_ADD_ACC(_s0, _m1); CMAT8_ADD_ACC(_s1, _m1); \
+        CMAT8_ADD_ACC(_s0, _m2); CMAT8_SUB_ACC(_s1, _m2); \
+        if ((MODE) == 1u) { \
+            CMAT8_ADD_ACC((y00_0), _s0); CMAT8_ADD_ACC((y01_0), _s1); \
+            CMAT8_ADD_ACC((y10_0), _s0); CMAT8_ADD_ACC((y11_0), _s1); \
+        } else { \
+            CMAT8_ADD_ACC((y00_0), _s0); CMAT8_ADD_ACC((y01_0), _s1); \
+            CMAT8_SUB_ACC((y10_0), _s0); CMAT8_SUB_ACC((y11_0), _s1); \
+        } \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) +  8u, 1u); _s0 = CMAT8_MAD((va0), _w, CMAT8_ZERO_ACC()); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 56u, 1u); _s1 = CMAT8_MAD((va3), _w, CMAT8_ZERO_ACC()); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 24u, 1u); _m1 = CMAT8_MAD((va1), _w, CMAT8_ZERO_ACC()); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 40u, 1u); _m2 = CMAT8_MAD((va2), _w, CMAT8_ZERO_ACC()); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) +  8u, 1u); _s0 = CMAT8_MAD((vb0), _w, _s0); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 56u, 1u); _s1 = CMAT8_MAD((vb3), _w, _s1); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 24u, 1u); _m1 = CMAT8_MAD((vb1), _w, _m1); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 40u, 1u); _m2 = CMAT8_MAD((vb2), _w, _m2); \
+        CMAT8_ADD_ACC(_s0, _m1); CMAT8_ADD_ACC(_s1, _m1); \
+        CMAT8_ADD_ACC(_s0, _m2); CMAT8_SUB_ACC(_s1, _m2); \
+        if ((MODE) == 1u) { \
+            CMAT8_ADD_ACC((y00_1), _s0); CMAT8_ADD_ACC((y01_1), _s1); \
+            CMAT8_ADD_ACC((y10_1), _s0); CMAT8_ADD_ACC((y11_1), _s1); \
+        } else { \
+            CMAT8_ADD_ACC((y00_1), _s0); CMAT8_ADD_ACC((y01_1), _s1); \
+            CMAT8_SUB_ACC((y10_1), _s0); CMAT8_SUB_ACC((y11_1), _s1); \
+        } \
+    } \
+} while (false)
+
+// Wave-4 joint ic8=0+1 Winograd over split-plane sh_arr[0..323] (ic8=0) and sh_arr[324..647] (ic8=1).
+#define CMAT8_WINOGRAD3X3_WAVE4_2IC8(sh_arr, w_arr, w_base, wy_off, in_w, plane_stride, mid, out_c, add_res) \
+do { \
+    uint _wb0 = (w_base); \
+    uint _wb1 = (w_base) + 256u; \
+    uint _ps  = (plane_stride); \
+    CMAT8_A _r2a_0, _r2a_1, _r2a_2, _r2a_3; \
+    CMAT8_A _r2b_0, _r2b_1, _r2b_2, _r2b_3; \
+    CMAT8_LOAD_A(_r2a_0, (sh_arr), ((wy_off) + 2u) * (in_w) + 0u, 2u); \
+    CMAT8_LOAD_A(_r2a_1, (sh_arr), ((wy_off) + 2u) * (in_w) + 1u, 2u); \
+    CMAT8_LOAD_A(_r2a_2, (sh_arr), ((wy_off) + 2u) * (in_w) + 2u, 2u); \
+    CMAT8_LOAD_A(_r2a_3, (sh_arr), ((wy_off) + 2u) * (in_w) + 3u, 2u); \
+    CMAT8_LOAD_A(_r2b_0, (sh_arr), _ps + ((wy_off) + 2u) * (in_w) + 0u, 2u); \
+    CMAT8_LOAD_A(_r2b_1, (sh_arr), _ps + ((wy_off) + 2u) * (in_w) + 1u, 2u); \
+    CMAT8_LOAD_A(_r2b_2, (sh_arr), _ps + ((wy_off) + 2u) * (in_w) + 2u, 2u); \
+    CMAT8_LOAD_A(_r2b_3, (sh_arr), _ps + ((wy_off) + 2u) * (in_w) + 3u, 2u); \
+    { \
+        CMAT8_A _t0, _t1, _t2, _t3; \
+        CMAT8_A _va0, _va1, _va2, _va3, _vb0, _vb1, _vb2, _vb3; \
+        CMAT8_LOAD_A(_t0, (sh_arr), ((wy_off) + 0u) * (in_w) + 0u, 2u); \
+        CMAT8_LOAD_A(_t1, (sh_arr), ((wy_off) + 0u) * (in_w) + 1u, 2u); \
+        CMAT8_LOAD_A(_t2, (sh_arr), ((wy_off) + 0u) * (in_w) + 2u, 2u); \
+        CMAT8_LOAD_A(_t3, (sh_arr), ((wy_off) + 0u) * (in_w) + 3u, 2u); \
+        CMAT8_SUB_A(_t0, _t0, _r2a_0); CMAT8_SUB_A(_t1, _t1, _r2a_1); \
+        CMAT8_SUB_A(_t2, _t2, _r2a_2); CMAT8_SUB_A(_t3, _t3, _r2a_3); \
+        CMAT8_SUB_A(_va0, _t0, _t2); CMAT8_ADD_A(_va1, _t1, _t2); \
+        CMAT8_SUB_A(_va2, _t2, _t1); CMAT8_SUB_A(_va3, _t3, _t1); \
+        CMAT8_LOAD_A(_t0, (sh_arr), _ps + ((wy_off) + 0u) * (in_w) + 0u, 2u); \
+        CMAT8_LOAD_A(_t1, (sh_arr), _ps + ((wy_off) + 0u) * (in_w) + 1u, 2u); \
+        CMAT8_LOAD_A(_t2, (sh_arr), _ps + ((wy_off) + 0u) * (in_w) + 2u, 2u); \
+        CMAT8_LOAD_A(_t3, (sh_arr), _ps + ((wy_off) + 0u) * (in_w) + 3u, 2u); \
+        CMAT8_SUB_A(_t0, _t0, _r2b_0); CMAT8_SUB_A(_t1, _t1, _r2b_1); \
+        CMAT8_SUB_A(_t2, _t2, _r2b_2); CMAT8_SUB_A(_t3, _t3, _r2b_3); \
+        CMAT8_SUB_A(_vb0, _t0, _t2); CMAT8_ADD_A(_vb1, _t1, _t2); \
+        CMAT8_SUB_A(_vb2, _t2, _t1); CMAT8_SUB_A(_vb3, _t3, _t1); \
+        CMAT8_WINO_ROW_STEP_2IC8((w_arr), _wb0 + 0u, _wb1 + 0u, \
+            _va0, _va1, _va2, _va3, _vb0, _vb1, _vb2, _vb3, \
+            (mid)[0][0], (mid)[0][1], (mid)[1][0], (mid)[1][1], \
+            (mid)[2][0], (mid)[2][1], (mid)[3][0], (mid)[3][1], 0u); \
+    } \
+    CMAT8_A _r1a_0, _r1a_1, _r1a_2, _r1a_3; \
+    CMAT8_A _r1b_0, _r1b_1, _r1b_2, _r1b_3; \
+    CMAT8_LOAD_A(_r1a_0, (sh_arr), ((wy_off) + 1u) * (in_w) + 0u, 2u); \
+    CMAT8_LOAD_A(_r1a_1, (sh_arr), ((wy_off) + 1u) * (in_w) + 1u, 2u); \
+    CMAT8_LOAD_A(_r1a_2, (sh_arr), ((wy_off) + 1u) * (in_w) + 2u, 2u); \
+    CMAT8_LOAD_A(_r1a_3, (sh_arr), ((wy_off) + 1u) * (in_w) + 3u, 2u); \
+    CMAT8_LOAD_A(_r1b_0, (sh_arr), _ps + ((wy_off) + 1u) * (in_w) + 0u, 2u); \
+    CMAT8_LOAD_A(_r1b_1, (sh_arr), _ps + ((wy_off) + 1u) * (in_w) + 1u, 2u); \
+    CMAT8_LOAD_A(_r1b_2, (sh_arr), _ps + ((wy_off) + 1u) * (in_w) + 2u, 2u); \
+    CMAT8_LOAD_A(_r1b_3, (sh_arr), _ps + ((wy_off) + 1u) * (in_w) + 3u, 2u); \
+    if (add_res) { \
+        CMAT8_ACC _rr0, _rr1, _rr2, _rr3; \
+        CMAT8_A_TO_ACC(_rr0, _r1a_1); CMAT8_ADD_ACC((out_c)[0][0], _rr0); \
+        CMAT8_A_TO_ACC(_rr1, _r1a_2); CMAT8_ADD_ACC((out_c)[1][0], _rr1); \
+        CMAT8_A_TO_ACC(_rr2, _r2a_1); CMAT8_ADD_ACC((out_c)[2][0], _rr2); \
+        CMAT8_A_TO_ACC(_rr3, _r2a_2); CMAT8_ADD_ACC((out_c)[3][0], _rr3); \
+        CMAT8_A_TO_ACC(_rr0, _r1b_1); CMAT8_ADD_ACC((out_c)[0][1], _rr0); \
+        CMAT8_A_TO_ACC(_rr1, _r1b_2); CMAT8_ADD_ACC((out_c)[1][1], _rr1); \
+        CMAT8_A_TO_ACC(_rr2, _r2b_1); CMAT8_ADD_ACC((out_c)[2][1], _rr2); \
+        CMAT8_A_TO_ACC(_rr3, _r2b_2); CMAT8_ADD_ACC((out_c)[3][1], _rr3); \
+    } \
+    { \
+        CMAT8_A _t0, _t1, _t2, _t3; \
+        CMAT8_A _va0, _va1, _va2, _va3, _vb0, _vb1, _vb2, _vb3; \
+        CMAT8_ADD_A(_t0, _r1a_0, _r2a_0); CMAT8_ADD_A(_t1, _r1a_1, _r2a_1); \
+        CMAT8_ADD_A(_t2, _r1a_2, _r2a_2); CMAT8_ADD_A(_t3, _r1a_3, _r2a_3); \
+        CMAT8_SUB_A(_va0, _t0, _t2); CMAT8_ADD_A(_va1, _t1, _t2); \
+        CMAT8_SUB_A(_va2, _t2, _t1); CMAT8_SUB_A(_va3, _t3, _t1); \
+        CMAT8_ADD_A(_t0, _r1b_0, _r2b_0); CMAT8_ADD_A(_t1, _r1b_1, _r2b_1); \
+        CMAT8_ADD_A(_t2, _r1b_2, _r2b_2); CMAT8_ADD_A(_t3, _r1b_3, _r2b_3); \
+        CMAT8_SUB_A(_vb0, _t0, _t2); CMAT8_ADD_A(_vb1, _t1, _t2); \
+        CMAT8_SUB_A(_vb2, _t2, _t1); CMAT8_SUB_A(_vb3, _t3, _t1); \
+        CMAT8_WINO_ROW_STEP_2IC8((w_arr), _wb0 + 64u, _wb1 + 64u, \
+            _va0, _va1, _va2, _va3, _vb0, _vb1, _vb2, _vb3, \
+            (mid)[0][0], (mid)[0][1], (mid)[1][0], (mid)[1][1], \
+            (mid)[2][0], (mid)[2][1], (mid)[3][0], (mid)[3][1], 1u); \
+    } \
+    { \
+        CMAT8_A _t0, _t1, _t2, _t3; \
+        CMAT8_A _va0, _va1, _va2, _va3, _vb0, _vb1, _vb2, _vb3; \
+        CMAT8_SUB_A(_t0, _r2a_0, _r1a_0); CMAT8_SUB_A(_t1, _r2a_1, _r1a_1); \
+        CMAT8_SUB_A(_t2, _r2a_2, _r1a_2); CMAT8_SUB_A(_t3, _r2a_3, _r1a_3); \
+        CMAT8_SUB_A(_va0, _t0, _t2); CMAT8_ADD_A(_va1, _t1, _t2); \
+        CMAT8_SUB_A(_va2, _t2, _t1); CMAT8_SUB_A(_va3, _t3, _t1); \
+        CMAT8_SUB_A(_t0, _r2b_0, _r1b_0); CMAT8_SUB_A(_t1, _r2b_1, _r1b_1); \
+        CMAT8_SUB_A(_t2, _r2b_2, _r1b_2); CMAT8_SUB_A(_t3, _r2b_3, _r1b_3); \
+        CMAT8_SUB_A(_vb0, _t0, _t2); CMAT8_ADD_A(_vb1, _t1, _t2); \
+        CMAT8_SUB_A(_vb2, _t2, _t1); CMAT8_SUB_A(_vb3, _t3, _t1); \
+        CMAT8_WINO_ROW_STEP_2IC8((w_arr), _wb0 + 128u, _wb1 + 128u, \
+            _va0, _va1, _va2, _va3, _vb0, _vb1, _vb2, _vb3, \
+            (mid)[0][0], (mid)[0][1], (mid)[1][0], (mid)[1][1], \
+            (mid)[2][0], (mid)[2][1], (mid)[3][0], (mid)[3][1], 2u); \
+    } \
+    { \
+        CMAT8_A _t0, _t1, _t2, _t3; \
+        CMAT8_A _va0, _va1, _va2, _va3, _vb0, _vb1, _vb2, _vb3; \
+        CMAT8_LOAD_A(_t0, (sh_arr), ((wy_off) + 3u) * (in_w) + 0u, 2u); \
+        CMAT8_LOAD_A(_t1, (sh_arr), ((wy_off) + 3u) * (in_w) + 1u, 2u); \
+        CMAT8_LOAD_A(_t2, (sh_arr), ((wy_off) + 3u) * (in_w) + 2u, 2u); \
+        CMAT8_LOAD_A(_t3, (sh_arr), ((wy_off) + 3u) * (in_w) + 3u, 2u); \
+        CMAT8_SUB_A(_t0, _t0, _r1a_0); CMAT8_SUB_A(_t1, _t1, _r1a_1); \
+        CMAT8_SUB_A(_t2, _t2, _r1a_2); CMAT8_SUB_A(_t3, _t3, _r1a_3); \
+        CMAT8_SUB_A(_va0, _t0, _t2); CMAT8_ADD_A(_va1, _t1, _t2); \
+        CMAT8_SUB_A(_va2, _t2, _t1); CMAT8_SUB_A(_va3, _t3, _t1); \
+        CMAT8_LOAD_A(_t0, (sh_arr), _ps + ((wy_off) + 3u) * (in_w) + 0u, 2u); \
+        CMAT8_LOAD_A(_t1, (sh_arr), _ps + ((wy_off) + 3u) * (in_w) + 1u, 2u); \
+        CMAT8_LOAD_A(_t2, (sh_arr), _ps + ((wy_off) + 3u) * (in_w) + 2u, 2u); \
+        CMAT8_LOAD_A(_t3, (sh_arr), _ps + ((wy_off) + 3u) * (in_w) + 3u, 2u); \
+        CMAT8_SUB_A(_t0, _t0, _r1b_0); CMAT8_SUB_A(_t1, _t1, _r1b_1); \
+        CMAT8_SUB_A(_t2, _t2, _r1b_2); CMAT8_SUB_A(_t3, _t3, _r1b_3); \
+        CMAT8_SUB_A(_vb0, _t0, _t2); CMAT8_ADD_A(_vb1, _t1, _t2); \
+        CMAT8_SUB_A(_vb2, _t2, _t1); CMAT8_SUB_A(_vb3, _t3, _t1); \
+        CMAT8_WINO_ROW_STEP_2IC8((w_arr), _wb0 + 192u, _wb1 + 192u, \
+            _va0, _va1, _va2, _va3, _vb0, _vb1, _vb2, _vb3, \
+            (mid)[0][0], (mid)[0][1], (mid)[1][0], (mid)[1][1], \
+            (mid)[2][0], (mid)[2][1], (mid)[3][0], (mid)[3][1], 3u); \
+    } \
+} while (false)
+
 #endif // FSR4_CMAT8_FP16_GLSL

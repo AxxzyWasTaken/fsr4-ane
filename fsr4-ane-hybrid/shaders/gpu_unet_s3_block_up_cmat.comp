@@ -192,47 +192,45 @@ void main() {
         barrier();
     }
 
+    // 4x eg4 contiguous 512-uvec4 load (halves barriers 15->7, zero branch) + 4-accumulator ILP!
     uint block_act = CMAT8_RESOLVE_ACT(pc.act_type);
-    [[dont_unroll]] for (uint eg2 = 0u; eg2 < 8u; ++eg2) {
-        if (eg2 > 0u) barrier();
-        for (uint i = tid; i < 272u; i += 256u) {
-            uint sub = (i >= 136u) ? 1u : 0u;
-            uint k   = (sub != 0u) ? (i - 136u) : i;
-            uint eg8 = eg2 * 2u + sub;
-            uint src_idx;
-            if (k < 8u) {
-                src_idx = 32u + eg8 * 8u + k;
-            } else if (k < 72u) {
-                uint j = k - 8u;
-                uint ic8 = j >> 3u; uint u = j & 7u;
-                src_idx = 1248u + (eg8 >> 1u) * 128u + (eg8 & 1u) * 8u + ic8 * 16u + u;
-            } else {
-                src_idx = 2272u + eg8 * 64u + (k - 72u);
-            }
-            sh_in[i] = W_ARR[src_idx];
-        }
+    [[dont_unroll]] for (uint eg4 = 0u; eg4 < 4u; ++eg4) {
+        if (eg4 > 0u) barrier();
+        sh_in[tid]        = W_ARR[1248u + eg4 * 256u + tid];
+        sh_in[256u + tid] = W_ARR[2272u + eg4 * 256u + tid];
         barrier();
-        for (uint sub = 0u; sub < 2u; ++sub) {
-            uint base = sub * 136u;
-            CMAT8_ACC el;
-            CMAT8_LOAD_ACC(el, sh_in, base, 1u);
-            CMAT8_ACC er = el;
+        [[dont_unroll]] for (uint p = 0u; p < 2u; ++p) {
+            uint eg0 = eg4 * 4u + p * 2u;
+            CMAT8_ACC el0, er0, el1, er1;
+            CMAT8_LOAD_ACC(el0, W_ARR, 32u + (eg0 + 0u) * 8u, 1u); er0 = el0;
+            CMAT8_LOAD_ACC(el1, W_ARR, 32u + (eg0 + 1u) * 8u, 1u); er1 = el1;
+            uint we_base = p * 128u;
             for (uint c = 0u; c < 8u; ++c) {
-                CMAT8_B w;
-                CMAT8_LOAD_B(w, sh_in, base + 8u + c * 8u, 1u);
-                el = CMAT8_MAD(x_l[c], w, el);
-                er = CMAT8_MAD(x_r[c], w, er);
+                CMAT8_B w0, w1;
+                CMAT8_LOAD_B(w0, sh_in, we_base + c * 16u + 0u, 1u);
+                CMAT8_LOAD_B(w1, sh_in, we_base + c * 16u + 8u, 1u);
+                el0 = CMAT8_MAD(x_l[c], w0, el0);
+                er0 = CMAT8_MAD(x_r[c], w0, er0);
+                el1 = CMAT8_MAD(x_l[c], w1, el1);
+                er1 = CMAT8_MAD(x_r[c], w1, er1);
             }
-            CMAT8_ACT_ACC(el, block_act);
-            CMAT8_ACT_ACC(er, block_act);
-            CMAT8_A eal, ear;
-            CMAT8_ACC_TO_A(eal, el);
-            CMAT8_ACC_TO_A(ear, er);
+            CMAT8_ACT_ACC(el0, block_act); CMAT8_ACT_ACC(er0, block_act);
+            CMAT8_ACT_ACC(el1, block_act); CMAT8_ACT_ACC(er1, block_act);
+            CMAT8_A eal0, ear0, eal1, ear1;
+            CMAT8_ACC_TO_A(eal0, el0); CMAT8_ACC_TO_A(ear0, er0);
+            CMAT8_ACC_TO_A(eal1, el1); CMAT8_ACC_TO_A(ear1, er1);
+            uint wc_base = 256u + p * 128u;
             for (uint c = 0u; c < 8u; ++c) {
-                CMAT8_B w;
-                CMAT8_LOAD_B(w, sh_in, base + 72u + c * 8u, 1u);
-                oc_l[c] = CMAT8_MAD(eal, w, oc_l[c]);
-                oc_r[c] = CMAT8_MAD(ear, w, oc_r[c]);
+                CMAT8_B w0;
+                CMAT8_LOAD_B(w0, sh_in, wc_base + c * 8u, 1u);
+                oc_l[c] = CMAT8_MAD(eal0, w0, oc_l[c]);
+                oc_r[c] = CMAT8_MAD(ear0, w0, oc_r[c]);
+            }
+            for (uint c = 0u; c < 8u; ++c) {
+                CMAT8_B w1;
+                CMAT8_LOAD_B(w1, sh_in, wc_base + 64u + c * 8u, 1u);
+                oc_l[c] = CMAT8_MAD(eal1, w1, oc_l[c]);
+                oc_r[c] = CMAT8_MAD(ear1, w1, oc_r[c]);
             }
         }
     }
@@ -348,6 +346,6 @@ void main() {
                 dst_buf.data[d] = uv;
             }
         }
-        barrier();
+        if (ot_dy < 3u) barrier();
     }
 }
