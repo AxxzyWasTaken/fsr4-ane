@@ -2152,7 +2152,7 @@ static void test_c2_after_sentinel_has_prior_and_secondary_m6(void) {
     record_valid_sentinel(dev, sec_cmd, 1U);
     CHECK(g_rm.dispatch_calls == 1U); /* Forwarded untouched! */
     TrackedCommandBuffer *sec_tb = layer_find_cmd_buf(sec_cmd);
-    CHECK(sec_tb && !sec_tb->has_sentinel);
+    CHECK(sec_tb && !sec_tb->reset.has_sentinel);
 
     /* 2. Open query blocks mid-cmdbuf split -> after_sentinel forces clean unsplit passthrough */
     VkCommandBuffer pri_cmd = VK_NULL_HANDLE;
@@ -2163,9 +2163,9 @@ static void test_c2_after_sentinel_has_prior_and_secondary_m6(void) {
             0, 0, NULL, 0, NULL, 0, NULL);
     pfn_bq(pri_cmd, (VkQueryPool)(uintptr_t)0x900ULL, 0U, 0U);
     TrackedCommandBuffer *pri_tb = layer_find_cmd_buf(pri_cmd);
-    CHECK(pri_tb && pri_tb->has_prior_cmds && pri_tb->active_query_depth == 1U);
+    CHECK(pri_tb && pri_tb->reset.has_prior_cmds && pri_tb->reset.active_query_depth == 1U);
     record_valid_sentinel(dev, pri_cmd, 2U);
-    CHECK(pri_tb->has_sentinel && !pri_tb->split_active && !pri_tb->after_sentinel);
+    CHECK(pri_tb->reset.has_sentinel && !pri_tb->reset.split_active && !pri_tb->reset.after_sentinel);
     /* M4: in_foreign must remain false at record time! */
     CHECK(!dd->ane.banks[0].in_foreign);
 
@@ -2174,7 +2174,7 @@ static void test_c2_after_sentinel_has_prior_and_secondary_m6(void) {
     pfn_ev(pri_cmd, (VkEvent)(uintptr_t)0x444ULL, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     pfn_eq(pri_cmd, (VkQueryPool)(uintptr_t)0x900ULL, 0U);
     CHECK(pfn_ecb(pri_cmd) == VK_SUCCESS);
-    CHECK(pri_tb->after_sentinel && pri_tb->active_query_depth == 0U);
+    CHECK(pri_tb->reset.after_sentinel && pri_tb->reset.active_query_depth == 0U);
 
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -2492,7 +2492,7 @@ static void test_push_offset24_and_push_constants2(void) {
     pfn_disp(cmd, 1U, 1U, 1U);
 
     TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
-    CHECK(cb && cb->has_sentinel && !cb->after_sentinel);
+    CHECK(cb && cb->reset.has_sentinel && !cb->reset.after_sentinel);
 
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -2518,7 +2518,7 @@ static void test_push_offset24_and_push_constants2(void) {
     pfn_pc2khr(cmd, &pci);
     pfn_disp(cmd, 1U, 1U, 1U);
     CHECK(g_rm.push_constants2_calls == 1U);
-    CHECK(cb->has_sentinel && !cb->after_sentinel);
+    CHECK(cb->reset.has_sentinel && !cb->reset.after_sentinel);
     CHECK(pfn_sub(q, 1U, &si, (VkFence)(uintptr_t)0x902ULL) == VK_SUCCESS);
     CHECK(g_rm.sync_exec_calls == 2U);
 
@@ -2847,7 +2847,7 @@ static void test_mid_cmdbuf_split_state_replay_and_post_dispatch(void) {
     /* Sentinel triggers transparent mid-cmdbuf split! */
     record_valid_sentinel(dev, cmd, 10U);
     TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
-    CHECK(cb && cb->has_sentinel && cb->split_active && !cb->after_sentinel);
+    CHECK(cb && cb->reset.has_sentinel && cb->reset.split_active && !cb->reset.after_sentinel);
     CHECK(cb->split_cmd_post != VK_NULL_HANDLE && cb->split_cmd_post != cmd);
     CHECK(cb->active_downstream_cmd == cb->split_cmd_post);
     VkCommandBuffer cmd_post = cb->split_cmd_post;
@@ -2866,7 +2866,7 @@ static void test_mid_cmdbuf_split_state_replay_and_post_dispatch(void) {
     pfn_elbl(cmd);
     CHECK(g_rm.end_label_calls == 2U && g_rm.end_label_cmds[1] == cmd_post);
     pfn_disp(cmd, 16U, 1U, 1U);
-    CHECK(cb->split_post_has_cmds && !cb->after_sentinel);
+    CHECK(cb->reset.split_post_has_cmds && !cb->reset.after_sentinel);
     /* Dispatch 0: pre-marker (8) on cmd_pre; Dispatch 1: sentinel (1) on cmd_pre; Dispatch 2: post-marker (16) on cmd_post! */
     CHECK(g_rm.dispatch_record_count == 3U);
     CHECK(g_rm.dispatch_cmds[0] == cmd && g_rm.dispatch_gx[0] == 8U);
@@ -3051,7 +3051,7 @@ static void test_m1_m2_m3_l1_audit_guarantees(void) {
     pfn_disp(cmd, 1U, 1U, 1U);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
     /* No descriptor sets bound + non-adjacent HNDL ignored -> missing resources -> passthrough */
-    CHECK(!cb->has_sentinel);
+    CHECK(!cb->reset.has_sentinel);
 
     /* 3. M3: Random 16-byte pushed storage buffer at binding 4 (out_binding_base=2 -> expects 6) is NEVER filled! */
     g_rm.fill_buffer_calls = 0U;
@@ -3144,7 +3144,7 @@ static void test_high1_ext_dynamic_state_xfb_rt_forwarding_and_replay(void) {
     /* Trigger sentinel split -> ALL dynamic state + stencil compare mask + XFB MUST replay onto cmd_post */
     record_valid_sentinel(dev, cmd, 20U);
     TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
-    CHECK(cb && cb->split_active && cb->split_cmd_post != VK_NULL_HANDLE);
+    CHECK(cb && cb->reset.split_active && cb->split_cmd_post != VK_NULL_HANDLE);
     VkCommandBuffer cmd_post = cb->split_cmd_post;
 
     CHECK(g_rm.set_cull_mode_calls == 2U && g_rm.last_set_cull_mode_cmd == cmd_post && g_rm.last_cull_mode == VK_CULL_MODE_BACK_BIT);
@@ -3166,7 +3166,7 @@ static void test_high1_ext_dynamic_state_xfb_rt_forwarding_and_replay(void) {
     CHECK(g_rm.draw_indirect_byte_count_calls == 1U && g_rm.last_draw_indirect_byte_count_cmd == cmd_post);
     CHECK(g_rm.trace_rays_calls == 1U && g_rm.last_trace_rays_cmd == cmd_post);
     CHECK(g_rm.push_desc_template_calls == 1U && g_rm.last_push_desc_template_cmd == cmd_post);
-    CHECK(cb->split_post_has_cmds && !cb->after_sentinel);
+    CHECK(cb->reset.split_post_has_cmds && !cb->reset.after_sentinel);
 
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
     pfn_dd(dev, NULL);
@@ -3250,7 +3250,7 @@ static void test_high2_push_constants_and_push_descriptors_replay(void) {
     /* Trigger sentinel split -> check replayed push constants, push data, and push descriptors on cmd_post */
     record_valid_sentinel(dev, cmd, 30U);
     TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
-    CHECK(cb && cb->split_active && cb->split_cmd_post != VK_NULL_HANDLE);
+    CHECK(cb && cb->reset.split_active && cb->split_cmd_post != VK_NULL_HANDLE);
     VkCommandBuffer cmd_post = cb->split_cmd_post;
 
     bool saw_gfx_pc = false;
@@ -3345,7 +3345,7 @@ static void test_medium1_begin_flags_preservation(void) {
         CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
         record_valid_sentinel(dev, cmd, 40U + i);
         TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
-        CHECK(cb && cb->split_active && cb->split_cmd_post != VK_NULL_HANDLE);
+        CHECK(cb && cb->reset.split_active && cb->split_cmd_post != VK_NULL_HANDLE);
         CHECK(g_rm.begin_cmd_buf_calls == 2U);
         CHECK(g_rm.begin_cmd_bufs[0] == cmd && g_rm.begin_cmd_flags[0] == cases[i]);
         CHECK(g_rm.begin_cmd_bufs[1] == cb->split_cmd_post && g_rm.begin_cmd_flags[1] == cases[i]);
@@ -3396,31 +3396,31 @@ static void test_medium2_cond_render_xfb_indexed_query_split_guard(void) {
     };
     CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
     pfn_bcr(cmd, &crbi);
-    CHECK(cb->active_cond_render_depth == 1U);
+    CHECK(cb->reset.active_cond_render_depth == 1U);
     record_valid_sentinel(dev, cmd, 50U);
-    CHECK(cb->has_sentinel && !cb->split_active);
+    CHECK(cb->reset.has_sentinel && !cb->reset.split_active);
     pfn_ecr(cmd);
-    CHECK(cb->active_cond_render_depth == 0U && cb->after_sentinel);
+    CHECK(cb->reset.active_cond_render_depth == 0U && cb->reset.after_sentinel);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
 
     /* Case 2: Active transform feedback MUST block mid-cmdbuf split */
     CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
     pfn_bxfb(cmd, 0U, 0U, NULL, NULL);
-    CHECK(cb->active_xfb_depth == 1U);
+    CHECK(cb->reset.active_xfb_depth == 1U);
     record_valid_sentinel(dev, cmd, 51U);
-    CHECK(cb->has_sentinel && !cb->split_active);
+    CHECK(cb->reset.has_sentinel && !cb->reset.split_active);
     pfn_exfb(cmd, 0U, 0U, NULL, NULL);
-    CHECK(cb->active_xfb_depth == 0U && cb->after_sentinel);
+    CHECK(cb->reset.active_xfb_depth == 0U && cb->reset.after_sentinel);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
 
     /* Case 3: Active indexed query MUST block mid-cmdbuf split */
     CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
     pfn_bqi(cmd, (VkQueryPool)(uintptr_t)0x6200ULL, 0U, 0U, 0U);
-    CHECK(cb->active_query_depth == 1U);
+    CHECK(cb->reset.active_query_depth == 1U);
     record_valid_sentinel(dev, cmd, 52U);
-    CHECK(cb->has_sentinel && !cb->split_active);
+    CHECK(cb->reset.has_sentinel && !cb->reset.split_active);
     pfn_eqi(cmd, (VkQueryPool)(uintptr_t)0x6200ULL, 0U, 0U);
-    CHECK(cb->active_query_depth == 0U && cb->after_sentinel);
+    CHECK(cb->reset.active_query_depth == 0U && cb->reset.after_sentinel);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
 
     pfn_dd(dev, NULL);
@@ -3845,7 +3845,7 @@ static void test_hybrid_tile_and_scale1_submit_paths(void) {
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
 
     TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
-    CHECK(cb && cb->has_sentinel && cb->split_active && cb->split_post_has_cmds);
+    CHECK(cb && cb->reset.has_sentinel && cb->reset.split_active && cb->reset.split_post_has_cmds);
     CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
     CHECK(cb->sentinel_route.tile_plan.split_y == 864U);
     CHECK(cb->sentinel_route.tile_plan.ane.in_h == 248U);
@@ -3912,7 +3912,7 @@ static void test_hybrid_tile_and_scale1_submit_paths(void) {
     pfn_disp(cmd, 2U, 2U, 1U);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
 
-    CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_SCALE1);
+    CHECK(cb->reset.has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_SCALE1);
     g_rm.submit_v1_calls = 0U;
     g_rm.timeline_exec_calls = 0U;
     CHECK(pfn_sub1(q, 1U, &si, caller_fence) == VK_SUCCESS);
@@ -3988,7 +3988,7 @@ static void test_hybrid_gpu_fp16_fallback_and_quarantine(void) {
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
 
     TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
-    CHECK(cb && cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
+    CHECK(cb && cb->reset.has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
     CHECK(dd->hybrid.pipelines_ready && !dd->hybrid.use_cmat);
     for (uint32_t ef = 0U; ef < 3U; ++ef) {
         CHECK(dd->hybrid.p_s1_scratch_in_fmt[ef].pipe == VK_NULL_HANDLE);
@@ -4019,7 +4019,7 @@ static void test_hybrid_gpu_fp16_fallback_and_quarantine(void) {
     CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
     record_sentinel_with_mode(dev, cmd, FSR4_ANE_MODE_AUTO, 1920U, 1080U, 21U, status_buf);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
-    CHECK(!cb->has_sentinel);
+    CHECK(!cb->reset.has_sentinel);
     CHECK(g_rm.fill_buffer_calls == 4U);
     CHECK(g_rm.last_fill_buffer == status_buf);
     CHECK(g_rm.last_fill_words[0] == FSR4_ANE_STATUS_QUARANTINED);
@@ -4513,7 +4513,7 @@ static void test_scratch_post_stem_routes_and_submits(void) {
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
 
     TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
-    CHECK(cb && cb->has_sentinel && cb->split_active && cb->split_post_has_cmds);
+    CHECK(cb && cb->reset.has_sentinel && cb->reset.split_active && cb->reset.split_post_has_cmds);
     CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
     CHECK(cb->sentinel_res.in_buffer == scratch_buf && cb->sentinel_res.in_offset == in_off);
     CHECK(cb->sentinel_res.out_buffer == scratch_buf && cb->sentinel_res.out_offset == out_off);
@@ -4560,7 +4560,7 @@ static void test_scratch_post_stem_routes_and_submits(void) {
                                  stride_4k, res1_fp8, 2U,
                                  scratch_buf, in_off, slice_bytes, out_off, slice_bytes, status_buf);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
-    CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
+    CHECK(cb->reset.has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
 
     /* 3. Explicit HYBRID_SCALE1 -> GPU S1 enc -> ANE S2+3 -> GPU S1 dec -> ScratchBuffer */
     dd->ane.loaded_mode = FSR4_ANE_MODE_HYBRID_SCALE1;
@@ -4576,7 +4576,7 @@ static void test_scratch_post_stem_routes_and_submits(void) {
                                  scratch_buf, in_off, slice_bytes, out_off, slice_bytes, status_buf);
     pfn_disp(cmd, 2U, 2U, 1U);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
-    CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_SCALE1);
+    CHECK(cb->reset.has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_SCALE1);
 
     g_rm.submit_v1_calls = 0U;
     g_rm.timeline_exec_calls = 0U;
@@ -4605,7 +4605,7 @@ static void test_scratch_post_stem_routes_and_submits(void) {
                                  scratch_buf, in_off, slice_bytes, out_off, slice_bytes, status_buf);
     pfn_disp(cmd, 2U, 2U, 1U);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
-    CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
+    CHECK(cb->reset.has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
     CHECK(cb->sentinel_route.ane_geom.ane_in_channels == 16U);
     CHECK(cb->sentinel_route.ane_geom.ane_out_channels == 16U);
     unsetenv("AURORA_FSR4_ANE_MODE");
@@ -4630,7 +4630,7 @@ static void test_scratch_post_stem_routes_and_submits(void) {
                                  stride_4k, res1_fp8, 5U,
                                  scratch_buf, in_off, slice_bytes, out_off, slice_bytes, status_buf);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
-    CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_PURE_ANE);
+    CHECK(cb->reset.has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_PURE_ANE);
 
     g_rm.submit_v1_calls = 0U;
     g_rm.timeline_exec_calls = 0U;
@@ -4963,7 +4963,7 @@ static void test_overnight_perf_route_cache_timeline_and_fence(void) {
                                  stride_4k, res1_p5, 3U,
                                  scratch_buf, 0ULL, slice_bytes, 66547328ULL, slice_bytes, status_buf);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
-    CHECK(!cb->has_sentinel); /* Passthrough instead of corrupting output with mismatched p0..4 weights! */
+    CHECK(!cb->reset.has_sentinel); /* Passthrough instead of corrupting output with mismatched p0..4 weights! */
 
     unsetenv("AURORA_FSR4_ANE_MODE");
     unsetenv("AURORA_FSR4_ANE_CACHE_DIR");
@@ -5051,7 +5051,7 @@ static void test_p3_micro_cleanups(void) {
                                  scratch_buf, 0ULL, slice_bytes, 66547328ULL, slice_bytes, status_buf);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
     TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
-    CHECK(cb && cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
+    CHECK(cb && cb->reset.has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
     unsetenv("AURORA_FSR4_ANE_MODE");
 
     /* Submit 4 frames with NON-NULL caller_fence so slot 0 wraps around and recycles via tl_slot_done */
@@ -5223,7 +5223,7 @@ static void test_wsplit_dual_half_4bank_dispatch(void) {
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
 
     TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
-    CHECK(cb && cb->has_sentinel);
+    CHECK(cb && cb->reset.has_sentinel);
     CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
     CHECK(cb->sentinel_route.wsplit == true);
     CHECK(cb->sentinel_route.ane_geom.grid_w == 896U);
@@ -5320,7 +5320,7 @@ static void test_wsplit_dual_half_4bank_dispatch(void) {
                                  stride_3456, res1_fp8, 101U,
                                  scratch_buf, 0ULL, slice_bytes, 66547328ULL, slice_bytes, status_buf);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
-    CHECK(cb->has_sentinel);
+    CHECK(cb->reset.has_sentinel);
     CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
     CHECK(cb->sentinel_route.wsplit == false);
     CHECK(cb->sentinel_route.ane_geom.grid_w == 1728U);
@@ -5438,7 +5438,7 @@ static void test_wsplit_dual_half_6bank_dispatch(void) {
                                  scratch_buf, 0ULL, slice_bytes, 66547328ULL, slice_bytes, status_buf);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
     TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
-    CHECK(cb && cb->has_sentinel);
+    CHECK(cb && cb->reset.has_sentinel);
     CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
     CHECK(cb->sentinel_route.wsplit == true);
 
@@ -5470,7 +5470,7 @@ static void test_wsplit_dual_half_6bank_dispatch(void) {
                                  stride_1024, res1_fp8, 201U,
                                  scratch_buf, 0ULL, slice_1024, 33554432ULL, slice_1024, status_buf);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
-    CHECK(cb->has_sentinel);
+    CHECK(cb->reset.has_sentinel);
     CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
 
     const uint32_t stride_1728 = 15392U;
@@ -5480,7 +5480,7 @@ static void test_wsplit_dual_half_6bank_dispatch(void) {
                                  stride_1728, res1_fp8, 202U,
                                  scratch_buf, 0ULL, slice_1728, 33554432ULL, slice_1728, status_buf);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
-    CHECK(cb->has_sentinel);
+    CHECK(cb->reset.has_sentinel);
     CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
 
     unsetenv("AURORA_FSR4_ANE_GPU_FRACTION");
@@ -6736,9 +6736,9 @@ static void test_postpass_cmat_layer_e2e_routes(void) {
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
 
     TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
-    CHECK(cb && cb->has_sentinel);
+    CHECK(cb && cb->reset.has_sentinel);
     CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
-    CHECK(cb->postpass_intercepted == true);
+    CHECK(cb->reset.postpass_intercepted == true);
     CHECK(dd->hybrid.use_cmat_bda == true);
     g_rm.watch_s1_scratch_out_pl = dd->hybrid.p_s1_scratch_out_fmt[2].pl;
     CHECK(g_rm.watch_s1_scratch_out_pl != VK_NULL_HANDLE);
@@ -6779,7 +6779,7 @@ static void test_postpass_cmat_layer_e2e_routes(void) {
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
     CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
     CHECK(cb->sentinel_route.wsplit == true);
-    CHECK(cb->postpass_intercepted == true);
+    CHECK(cb->reset.postpass_intercepted == true);
     CHECK(g_rm.postpass_dispatch_count == 1U);
     CHECK(g_rm.postpass_dispatch_pipes[0] == fast_pp_pipe);
 
@@ -6843,7 +6843,7 @@ static void test_postpass_cmat_layer_e2e_routes(void) {
     pfn_bp(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, orig_pp_pipe);
     pfn_disp(cmd, (864U + 15U) / 16U, (558U + 15U) / 16U, 1U);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
-    CHECK(cb->postpass_intercepted == false);
+    CHECK(cb->reset.postpass_intercepted == false);
     CHECK(g_rm.postpass_dispatch_count == 1U);
     CHECK(g_rm.postpass_dispatch_pipes[0] == orig_pp_pipe);
     CHECK(pfn_sub2(q, 1U, &si2, caller_fence) == VK_SUCCESS);
@@ -7017,7 +7017,7 @@ static void test_odd_dim_1728x1117_ane_tile(void) {
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
 
     TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
-    CHECK(cb && cb->has_sentinel);
+    CHECK(cb && cb->reset.has_sentinel);
     CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
     CHECK(cb->sentinel_route.wsplit == false);
     CHECK(cb->sentinel_route.tile_plan.out_w == 1728U);
@@ -7029,7 +7029,7 @@ static void test_odd_dim_1728x1117_ane_tile(void) {
     CHECK(cb->sentinel_route.tile_plan.ane.padded_h == 256U);
     CHECK(cb->sentinel_route.ane_geom.grid_w == 864U);
     CHECK(cb->sentinel_route.ane_geom.grid_h == 128U);
-    CHECK(cb->postpass_intercepted == true);
+    CHECK(cb->reset.postpass_intercepted == true);
     CHECK(dd->hybrid.use_cmat_bda == true);
     g_rm.watch_s1_scratch_out_pl = dd->hybrid.p_s1_scratch_out_fmt[2].pl;
 
@@ -7075,7 +7075,7 @@ static void test_odd_dim_1728x1117_ane_tile(void) {
     pfn_disp(cmd, (864U + 15U) / 16U, (559U + 15U) / 16U, 1U);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
     CHECK(cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
-    CHECK(cb->postpass_intercepted == false);
+    CHECK(cb->reset.postpass_intercepted == false);
     CHECK(pfn_sub2(q, 1U, &si2, caller_fence) == VK_SUCCESS);
     CHECK(g_rm.timeline_exec_calls == 1U);
     CHECK(g_rm.head_bda_gpu_count == 0U && g_rm.head_bda_ane_count == 0U);
@@ -7446,7 +7446,7 @@ static void test_abi_v32_gate_and_auto_route_order(void) {
                                  scratch_buf, 0ULL, slice_bytes, 66547328ULL, slice_bytes, status_buf);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
     TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
-    CHECK(cb && cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
+    CHECK(cb && cb->reset.has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
 
     /* 2. ABI v3.2 explicit HYBRID_TILE -> safely falls back to GPU_FP16 instead of hanging */
     setenv("AURORA_FSR4_ANE_MODE", "tile", 1);
@@ -7455,7 +7455,7 @@ static void test_abi_v32_gate_and_auto_route_order(void) {
                                  stride_4k, res1_fp8, 2U,
                                  scratch_buf, 0ULL, slice_bytes, 66547328ULL, slice_bytes, status_buf);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
-    CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
+    CHECK(cb->reset.has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
     unsetenv("AURORA_FSR4_ANE_MODE");
 
     /* 3. ABI v3.3 at 1920x1080 AUTO with cmat-8x8 -> picks faster GPU_FP16 (not HYBRID_TILE, not PURE_ANE) */
@@ -7466,7 +7466,7 @@ static void test_abi_v32_gate_and_auto_route_order(void) {
                                  stride_4k, res1_fp8, 3U,
                                  scratch_buf, 0ULL, slice_bytes, 66547328ULL, slice_bytes, status_buf);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
-    CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
+    CHECK(cb->reset.has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_GPU_FP16);
 
     /* 4. ABI v3.3 at 3456x2234 AUTO on 32c Max -> picks HYBRID_TILE @ 0.80 */
     CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
@@ -7474,7 +7474,7 @@ static void test_abi_v32_gate_and_auto_route_order(void) {
                                  stride_4k, res1_fp8, 4U,
                                  scratch_buf, 0ULL, slice_bytes, 66547328ULL, slice_bytes, status_buf);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
-    CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
+    CHECK(cb->reset.has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
     CHECK(cb->sentinel_route.tile_plan.split_y == 1792U);
 
     /* 5. ABI v3.3 at 3456x2234 AUTO on 16c Pro -> core-scales HYBRID_TILE to 0.77 */
@@ -7485,7 +7485,7 @@ static void test_abi_v32_gate_and_auto_route_order(void) {
                                  stride_4k, res1_fp8, 5U,
                                  scratch_buf, 0ULL, slice_bytes, 66547328ULL, slice_bytes, status_buf);
     CHECK(pfn_ecb(cmd) == VK_SUCCESS);
-    CHECK(cb->has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
+    CHECK(cb->reset.has_sentinel && cb->sentinel_route.route == VK_HYBRID_ROUTE_HYBRID_TILE);
     CHECK(cb->sentinel_route.tile_plan.split_y == 1728U);
 
     unsetenv("AURORA_FSR4_ANE_CACHE_DIR");
@@ -7632,9 +7632,9 @@ static void *mt_pool_worker(void *raw) {
                       0U, sizeof(pc_val), pc_val);
             TrackedCommandBuffer *tcb = layer_find_cmd_buf(cmd);
             if (!tcb || tcb->cmd != cmd ||
-                tcb->bound_pipelines[1] != (VkPipeline)(uintptr_t)(0x7000ULL + ci) ||
-                (tcb->bound_sets_mask & 1U) == 0U ||
-                tcb->push_const_entry_count != 1U) {
+                tcb->reset.bound_pipelines[1] != (VkPipeline)(uintptr_t)(0x7000ULL + ci) ||
+                (tcb->reset.bound_sets_mask & 1U) == 0U ||
+                tcb->reset.push_const_entry_count != 1U) {
                 a->ok = false;
                 break;
             }
@@ -7706,10 +7706,10 @@ static void test_mt_cmd_pool_reset_and_tls_invalidation(void) {
     CHECK(pfn_rcp(dev, pool_a, 0U) == VK_SUCCESS);
     TrackedCommandBuffer *tcb_a0 = layer_find_cmd_buf(cmd_a[0]);
     TrackedCommandBuffer *tcb_b = layer_find_cmd_buf(cmd_b);
-    CHECK(tcb_a0 != NULL && tcb_a0->bound_pipelines[1] == VK_NULL_HANDLE &&
-          tcb_a0->bound_sets_mask == 0U && tcb_a0->push_const_entry_count == 0U);
-    CHECK(tcb_b != NULL && tcb_b->bound_pipelines[1] == (VkPipeline)(uintptr_t)0xB100ULL &&
-          (tcb_b->bound_sets_mask & (1U << 1U)) != 0U && tcb_b->push_const_entry_count == 1U);
+    CHECK(tcb_a0 != NULL && tcb_a0->reset.bound_pipelines[1] == VK_NULL_HANDLE &&
+          tcb_a0->reset.bound_sets_mask == 0U && tcb_a0->reset.push_const_entry_count == 0U);
+    CHECK(tcb_b != NULL && tcb_b->reset.bound_pipelines[1] == (VkPipeline)(uintptr_t)0xB100ULL &&
+          (tcb_b->reset.bound_sets_mask & (1U << 1U)) != 0U && tcb_b->reset.push_const_entry_count == 1U);
 
     /* 2. TLS cache invalidation on vkFreeCommandBuffers and vkDestroyCommandPool */
     pfn_fcb(dev, pool_a, 1U, &cmd_a[0]);
@@ -7776,6 +7776,577 @@ static void test_mt_cmd_pool_reset_and_tls_invalidation(void) {
     pfn_di(inst, NULL);
 }
 
+static _Atomic uintptr_t g_mt_img_seq = 0x900000ULL;
+static _Atomic uintptr_t g_mt_view_seq = 0xA00000ULL;
+static _Atomic uint32_t  g_mt_view_creates = 0U;
+static _Atomic uint32_t  g_mt_view_destroys = 0U;
+
+static VKAPI_ATTR VkResult VKAPI_CALL mt_atomic_CreateImage(
+    VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *img)
+{
+    (void)d; (void)ci; (void)a;
+    *img = (VkImage)atomic_fetch_add_explicit(&g_mt_img_seq, 1U, memory_order_relaxed);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mt_atomic_DestroyImage(
+    VkDevice d, VkImage img, const VkAllocationCallbacks *a)
+{
+    (void)d; (void)img; (void)a;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mt_atomic_CreateImageView(
+    VkDevice d, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *iv)
+{
+    (void)d; (void)ci; (void)a;
+    atomic_fetch_add_explicit(&g_mt_view_creates, 1U, memory_order_relaxed);
+    *iv = (VkImageView)atomic_fetch_add_explicit(&g_mt_view_seq, 1U, memory_order_relaxed);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mt_atomic_DestroyImageView(
+    VkDevice d, VkImageView iv, const VkAllocationCallbacks *a)
+{
+    (void)d; (void)iv; (void)a;
+    atomic_fetch_add_explicit(&g_mt_view_destroys, 1U, memory_order_relaxed);
+}
+
+static void test_hashed_cmd_pools_and_state_dirty_reset(void) {
+    /* 1. Verify hot 64-byte header + contiguous TrackedCmdResetState layout invariants */
+    CHECK(offsetof(TrackedCommandBuffer, cmd) == 0U);
+    CHECK(offsetof(TrackedCommandBuffer, next) < 64U);
+    CHECK(offsetof(TrackedCommandBuffer, dev) < 64U);
+    CHECK(offsetof(TrackedCommandBuffer, active_downstream_cmd) < 64U);
+    CHECK(offsetof(TrackedCommandBuffer, pool_node) < 64U);
+    CHECK(offsetof(TrackedCommandBuffer, pool_prev) < 64U);
+    CHECK(offsetof(TrackedCommandBuffer, pool_next) < 64U);
+    CHECK(offsetof(TrackedCommandBuffer, state_dirty) < 64U);
+    CHECK(offsetof(TrackedCommandBuffer, has_push_desc_sets) < 64U);
+    CHECK(offsetof(TrackedCommandBuffer, reset) == 64U);
+    CHECK(sizeof(TrackedCmdResetState) <= 256U);
+
+    VkInstance inst = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue q = VK_NULL_HANDLE;
+    VkCommandPool pool0 = VK_NULL_HANDLE;
+    DeviceData *dd = setup_rich_mock_device(true, 2U, &inst, &dev, &q, &pool0);
+
+    PFN_vkCreateCommandPool pfn_ccp = (PFN_vkCreateCommandPool)vkGetDeviceProcAddr(dev, "vkCreateCommandPool");
+    PFN_vkDestroyCommandPool pfn_dcp = (PFN_vkDestroyCommandPool)vkGetDeviceProcAddr(dev, "vkDestroyCommandPool");
+    PFN_vkResetCommandPool pfn_rcp = (PFN_vkResetCommandPool)vkGetDeviceProcAddr(dev, "vkResetCommandPool");
+    PFN_vkAllocateCommandBuffers pfn_acb = (PFN_vkAllocateCommandBuffers)vkGetDeviceProcAddr(dev, "vkAllocateCommandBuffers");
+    PFN_vkBeginCommandBuffer pfn_bcb = (PFN_vkBeginCommandBuffer)vkGetDeviceProcAddr(dev, "vkBeginCommandBuffer");
+    PFN_vkCmdBindPipeline pfn_bp = (PFN_vkCmdBindPipeline)vkGetDeviceProcAddr(dev, "vkCmdBindPipeline");
+    PFN_vkCmdSetViewport pfn_vp = (PFN_vkCmdSetViewport)vkGetDeviceProcAddr(dev, "vkCmdSetViewport");
+    PFN_vkCmdSetScissor pfn_sc = (PFN_vkCmdSetScissor)vkGetDeviceProcAddr(dev, "vkCmdSetScissor");
+    PFN_vkCmdSetDepthBias pfn_db = (PFN_vkCmdSetDepthBias)vkGetDeviceProcAddr(dev, "vkCmdSetDepthBias");
+    PFN_vkCmdBindVertexBuffers pfn_vb = (PFN_vkCmdBindVertexBuffers)vkGetDeviceProcAddr(dev, "vkCmdBindVertexBuffers");
+    PFN_vkCmdBindIndexBuffer pfn_ib = (PFN_vkCmdBindIndexBuffer)vkGetDeviceProcAddr(dev, "vkCmdBindIndexBuffer");
+    PFN_vkCmdPushConstants pfn_pc = (PFN_vkCmdPushConstants)vkGetDeviceProcAddr(dev, "vkCmdPushConstants");
+    PFN_vkCmdDraw pfn_draw = (PFN_vkCmdDraw)vkGetDeviceProcAddr(dev, "vkCmdDraw");
+    PFN_vkDestroyDevice pfn_dd = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(dev, "vkDestroyDevice");
+    PFN_vkDestroyInstance pfn_di = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(inst, "vkDestroyInstance");
+
+    PFN_vkResetCommandPool orig_rcp = dd->vt.ResetCommandPool;
+    dd->vt.ResetCommandPool = mt_noop_ResetCommandPool;
+
+    /* 2. Create 320 command pools (> CMD_POOL_HASH_BUCKETS=256) to exercise bucket collisions */
+    enum { NUM_POOLS = 320 };
+    VkCommandPool pools[NUM_POOLS];
+    for (uint32_t i = 0U; i < NUM_POOLS; ++i) {
+        VkCommandPoolCreateInfo cpci = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .queueFamilyIndex = (i & 3U),
+        };
+        CHECK(pfn_ccp(dev, &cpci, NULL, &pools[i]) == VK_SUCCESS);
+    }
+    pthread_mutex_lock(&dd->cmd_pool_lock);
+    for (uint32_t i = 0U; i < NUM_POOLS; ++i) {
+        CHECK(layer_find_cmd_pool_qf_locked(dd, pools[i]) == (i & 3U));
+    }
+    pthread_mutex_unlock(&dd->cmd_pool_lock);
+
+    /* Allocate 2 CBs on pools[0] and 1 CB on pools[256] (likely colliding or distinct pool) */
+    VkCommandBuffer cmds_a[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkCommandBuffer cmd_b = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pools[0],
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 2U,
+    };
+    CHECK(pfn_acb(dev, &cbai, cmds_a) == VK_SUCCESS);
+    cbai.commandPool = pools[256];
+    cbai.commandBufferCount = 1U;
+    CHECK(pfn_acb(dev, &cbai, &cmd_b) == VK_SUCCESS);
+
+    TrackedCommandBuffer *tcb_a0 = layer_find_cmd_buf(cmds_a[0]);
+    TrackedCommandBuffer *tcb_a1 = layer_find_cmd_buf(cmds_a[1]);
+    TrackedCommandBuffer *tcb_b = layer_find_cmd_buf(cmd_b);
+    CHECK(tcb_a0 && tcb_a1 && tcb_b);
+
+    /* 3. Freshly allocated CBs start clean (state_dirty == false); pool reset is a no-op */
+    CHECK(!tcb_a0->state_dirty && !tcb_a1->state_dirty && !tcb_b->state_dirty);
+    CHECK(pfn_rcp(dev, pools[0], 0U) == VK_SUCCESS);
+    CHECK(!tcb_a0->state_dirty && !tcb_a1->state_dirty);
+
+    /* 4. Record rich state on cmds_a[0] and cmd_b, leaving cmds_a[1] untouched */
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    VkViewport vp = { 0.0f, 0.0f, 1920.0f, 1080.0f, 0.0f, 1.0f };
+    VkRect2D sc = { { 0, 0 }, { 1920U, 1080U } };
+    VkBuffer vb = (VkBuffer)(uintptr_t)0x3301ULL;
+    VkDeviceSize vb_off = 0U;
+    uint32_t pc_vals[4] = { 11U, 22U, 33U, 44U };
+
+    CHECK(pfn_bcb(cmds_a[0], &bi) == VK_SUCCESS);
+    CHECK(tcb_a0->state_dirty == true);
+    pfn_bp(cmds_a[0], VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)(uintptr_t)0x4401ULL);
+    pfn_bp(cmds_a[0], VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)(uintptr_t)0x4402ULL);
+    pfn_vp(cmds_a[0], 0U, 1U, &vp);
+    pfn_sc(cmds_a[0], 0U, 1U, &sc);
+    pfn_db(cmds_a[0], 1.0f, 0.0f, 2.0f);
+    pfn_vb(cmds_a[0], 0U, 1U, &vb, &vb_off);
+    pfn_ib(cmds_a[0], (VkBuffer)(uintptr_t)0x3302ULL, 0U, VK_INDEX_TYPE_UINT32);
+    pfn_pc(cmds_a[0], (VkPipelineLayout)(uintptr_t)0x4403ULL, VK_SHADER_STAGE_COMPUTE_BIT,
+           0U, sizeof(pc_vals), pc_vals);
+    pfn_draw(cmds_a[0], 3U, 1U, 0U, 0U);
+    CHECK(!tcb_a1->state_dirty);
+
+    CHECK(pfn_bcb(cmd_b, &bi) == VK_SUCCESS);
+    pfn_bp(cmd_b, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)(uintptr_t)0x5501ULL);
+    pfn_pc(cmd_b, (VkPipelineLayout)(uintptr_t)0x5502ULL, VK_SHADER_STAGE_COMPUTE_BIT,
+           0U, sizeof(pc_vals), pc_vals);
+    CHECK(tcb_b->state_dirty == true);
+
+    /* 5. Reset pools[0]: clears ALL reset fields of cmds_a[0], preserves cmd_b on pools[256] */
+    CHECK(pfn_rcp(dev, pools[0], 0U) == VK_SUCCESS);
+    TrackedCmdResetState zero_reset;
+    memset(&zero_reset, 0, sizeof(zero_reset));
+    CHECK(tcb_a0->state_dirty == false);
+    CHECK(tcb_a0->active_downstream_cmd == cmds_a[0]);
+    CHECK(memcmp(&tcb_a0->reset, &zero_reset, sizeof(zero_reset)) == 0);
+    CHECK(tcb_a0->push_const_shadow[0] == 0U);
+    /* pool[256] untouched */
+    CHECK(tcb_b->state_dirty == true);
+    CHECK(tcb_b->reset.bound_pipelines[1] == (VkPipeline)(uintptr_t)0x5501ULL);
+    CHECK(tcb_b->reset.push_const_entry_count == 1U);
+
+    /* 6. Double-reset of pools[0] hits !state_dirty fast path and leaves everything clean */
+    CHECK(pfn_rcp(dev, pools[0], 0U) == VK_SUCCESS);
+    CHECK(tcb_a0->state_dirty == false);
+    CHECK(memcmp(&tcb_a0->reset, &zero_reset, sizeof(zero_reset)) == 0);
+    CHECK(tcb_b->reset.bound_pipelines[1] == (VkPipeline)(uintptr_t)0x5501ULL);
+
+    /* Cleanup */
+    dd->vt.ResetCommandPool = orig_rcp;
+    for (uint32_t i = 0U; i < NUM_POOLS; ++i) {
+        pfn_dcp(dev, pools[i], NULL);
+    }
+    CHECK(layer_find_cmd_buf(cmds_a[0]) == NULL);
+    CHECK(layer_find_cmd_buf(cmd_b) == NULL);
+    pfn_dcp(dev, pool0, NULL);
+    pfn_dd(dev, NULL);
+    pfn_di(inst, NULL);
+}
+
+typedef struct MtImageWorkerArg {
+    VkDevice dev;
+    DeviceData *dd;
+    PFN_vkCreateImage pfn_ci;
+    PFN_vkDestroyImage pfn_di;
+    uint32_t tid;
+    uint32_t iters;
+    bool ok;
+} MtImageWorkerArg;
+
+static void *mt_image_worker(void *raw) {
+    MtImageWorkerArg *a = (MtImageWorkerArg *)raw;
+    a->ok = true;
+    const VkFormat fmts[4] = {
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_FORMAT_R32_SFLOAT,
+        VK_FORMAT_R16G16_SFLOAT,
+    };
+    const VkImageUsageFlags usages[4] = {
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+        VK_IMAGE_USAGE_SAMPLED_BIT,
+        VK_IMAGE_USAGE_STORAGE_BIT,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+    };
+
+    for (uint32_t it = 0U; it < a->iters; ++it) {
+        VkImage imgs[4] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+        for (uint32_t k = 0U; k < 4U; ++k) {
+            VkImageCreateInfo ici;
+            memset(&ici, 0, sizeof(ici));
+            ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ici.imageType = VK_IMAGE_TYPE_2D;
+            ici.format = fmts[(a->tid + k) & 3U];
+            ici.extent.width = 64U;
+            ici.extent.height = 64U;
+            ici.extent.depth = 1U;
+            ici.mipLevels = 1U;
+            ici.arrayLayers = 1U;
+            ici.usage = usages[(a->tid + k) & 3U];
+            if (a->pfn_ci(a->dev, &ici, NULL, &imgs[k]) != VK_SUCCESS || imgs[k] == VK_NULL_HANDLE) {
+                a->ok = false;
+                return NULL;
+            }
+            VkFormat got_fmt = VK_FORMAT_UNDEFINED;
+            VkImageUsageFlags got_usage = 0U;
+            if (!layer_lookup_image_info(a->dd, imgs[k], &got_fmt, &got_usage) ||
+                got_fmt != ici.format || got_usage != ici.usage) {
+                a->ok = false;
+                return NULL;
+            }
+            if (k == 0U && ((it & 15U) == 0U)) {
+                VkImageView v1 = layer_get_or_create_cached_image_view(a->dd, imgs[k], VK_FORMAT_UNDEFINED);
+                VkImageView v2 = layer_get_or_create_cached_image_view(a->dd, imgs[k], ici.format);
+                if (v1 == VK_NULL_HANDLE || v1 != v2) {
+                    a->ok = false;
+                    return NULL;
+                }
+            }
+        }
+        for (uint32_t k = 0U; k < 4U; ++k) {
+            a->pfn_di(a->dev, imgs[k], NULL);
+            if (layer_lookup_image_info(a->dd, imgs[k], NULL, NULL)) {
+                a->ok = false;
+                return NULL;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void test_sharded_images_concurrent_and_cached_view_fastpath(void) {
+    VkInstance inst = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue q = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    DeviceData *dd = setup_rich_mock_device(true, 2U, &inst, &dev, &q, &pool);
+
+    PFN_vkCreateImage pfn_ci = (PFN_vkCreateImage)vkGetDeviceProcAddr(dev, "vkCreateImage");
+    PFN_vkDestroyImage pfn_di_img = (PFN_vkDestroyImage)vkGetDeviceProcAddr(dev, "vkDestroyImage");
+    PFN_vkDestroyDevice pfn_dd = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(dev, "vkDestroyDevice");
+    PFN_vkDestroyInstance pfn_di = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(inst, "vkDestroyInstance");
+
+    PFN_vkCreateImage orig_ci = dd->vt.CreateImage;
+    PFN_vkDestroyImage orig_di = dd->vt.DestroyImage;
+    PFN_vkCreateImageView orig_civ = dd->vt.CreateImageView;
+    PFN_vkDestroyImageView orig_div = dd->vt.DestroyImageView;
+    dd->vt.CreateImage = mt_atomic_CreateImage;
+    dd->vt.DestroyImage = mt_atomic_DestroyImage;
+    dd->vt.CreateImageView = mt_atomic_CreateImageView;
+    dd->vt.DestroyImageView = mt_atomic_DestroyImageView;
+    atomic_store_explicit(&g_mt_view_creates, 0U, memory_order_relaxed);
+    atomic_store_explicit(&g_mt_view_destroys, 0U, memory_order_relaxed);
+
+    /* 1. cached_view_count == 0 fast path on vkDestroyImage */
+    CHECK(atomic_load_explicit(&dd->cached_view_count, memory_order_acquire) == 0U);
+    VkImageCreateInfo ici;
+    memset(&ici, 0, sizeof(ici));
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    ici.extent.width = 128U;
+    ici.extent.height = 128U;
+    ici.extent.depth = 1U;
+    ici.mipLevels = 1U;
+    ici.arrayLayers = 1U;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+
+    VkImage img_noview = VK_NULL_HANDLE;
+    CHECK(pfn_ci(dev, &ici, NULL, &img_noview) == VK_SUCCESS);
+    VkFormat fmt = VK_FORMAT_UNDEFINED;
+    VkImageUsageFlags usage = 0U;
+    CHECK(layer_lookup_image_info(dd, img_noview, &fmt, &usage));
+    CHECK(fmt == VK_FORMAT_R16G16B16A16_SFLOAT &&
+          usage == (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT));
+    pfn_di_img(dev, img_noview, NULL);
+    CHECK(!layer_lookup_image_info(dd, img_noview, NULL, NULL));
+    CHECK(atomic_load_explicit(&dd->cached_view_count, memory_order_acquire) == 0U);
+
+    /* 2. Cached view create increments cached_view_count, destroy decrements back to 0 */
+    VkImage img_withview = VK_NULL_HANDLE;
+    CHECK(pfn_ci(dev, &ici, NULL, &img_withview) == VK_SUCCESS);
+    VkImageView v1 = layer_get_or_create_cached_image_view(dd, img_withview, VK_FORMAT_UNDEFINED);
+    VkImageView v2 = layer_get_or_create_cached_image_view(dd, img_withview, VK_FORMAT_R16G16B16A16_SFLOAT);
+    CHECK(v1 != VK_NULL_HANDLE && v1 == v2);
+    CHECK(atomic_load_explicit(&dd->cached_view_count, memory_order_acquire) == 1U);
+    CHECK(atomic_load_explicit(&g_mt_view_creates, memory_order_relaxed) == 1U);
+    pfn_di_img(dev, img_withview, NULL);
+    CHECK(atomic_load_explicit(&dd->cached_view_count, memory_order_acquire) == 0U);
+    CHECK(atomic_load_explicit(&g_mt_view_destroys, memory_order_relaxed) == 1U);
+
+    /* 3. 4 concurrent threads exercising sharded image create/resolve/view/destroy */
+    MtImageWorkerArg wargs[4];
+    pthread_t th[4];
+    for (uint32_t t = 0U; t < 4U; ++t) {
+        wargs[t].dev = dev;
+        wargs[t].dd = dd;
+        wargs[t].pfn_ci = pfn_ci;
+        wargs[t].pfn_di = pfn_di_img;
+        wargs[t].tid = t;
+        wargs[t].iters = 250U;
+        wargs[t].ok = false;
+        CHECK(pthread_create(&th[t], NULL, mt_image_worker, &wargs[t]) == 0);
+    }
+    for (uint32_t t = 0U; t < 4U; ++t) {
+        CHECK(pthread_join(th[t], NULL) == 0);
+        CHECK(wargs[t].ok);
+    }
+    CHECK(atomic_load_explicit(&dd->cached_view_count, memory_order_acquire) == 0U);
+    CHECK(atomic_load_explicit(&g_mt_view_creates, memory_order_relaxed) ==
+          atomic_load_explicit(&g_mt_view_destroys, memory_order_relaxed));
+
+    dd->vt.CreateImage = orig_ci;
+    dd->vt.DestroyImage = orig_di;
+    dd->vt.CreateImageView = orig_civ;
+    dd->vt.DestroyImageView = orig_div;
+
+    pfn_dd(dev, NULL);
+    pfn_di(inst, NULL);
+}
+
+static void test_direct_mapped_tls_cmd_buf_cache_64(void) {
+    VkInstance inst = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue q = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    (void)setup_rich_mock_device(true, 2U, &inst, &dev, &q, &pool);
+
+    PFN_vkAllocateCommandBuffers pfn_acb = (PFN_vkAllocateCommandBuffers)vkGetDeviceProcAddr(dev, "vkAllocateCommandBuffers");
+    PFN_vkFreeCommandBuffers pfn_fcb = (PFN_vkFreeCommandBuffers)vkGetDeviceProcAddr(dev, "vkFreeCommandBuffers");
+    PFN_vkDestroyCommandPool pfn_dcp = (PFN_vkDestroyCommandPool)vkGetDeviceProcAddr(dev, "vkDestroyCommandPool");
+    PFN_vkDestroyDevice pfn_dd = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(dev, "vkDestroyDevice");
+    PFN_vkDestroyInstance pfn_di = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(inst, "vkDestroyInstance");
+
+    /* Allocate 96 CBs (> 64 direct-mapped TLS slots) to force both hits and slot evictions */
+    enum { NUM_CBS = 96 };
+    VkCommandBuffer cmds[NUM_CBS];
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = NUM_CBS,
+    };
+    CHECK(pfn_acb(dev, &cbai, cmds) == VK_SUCCESS);
+
+    TrackedCommandBuffer *cbs[NUM_CBS];
+    for (uint32_t i = 0U; i < NUM_CBS; ++i) {
+        cbs[i] = layer_find_cmd_buf(cmds[i]);
+        CHECK(cbs[i] != NULL && cbs[i]->cmd == cmds[i]);
+    }
+    /* Re-probe in forward, reverse, and strided orders (hits + direct-mapped evictions) */
+    for (uint32_t round = 0U; round < 3U; ++round) {
+        for (uint32_t i = 0U; i < NUM_CBS; ++i) {
+            uint32_t idx = (round == 0U) ? i : (round == 1U ? (NUM_CBS - 1U - i) : ((i * 17U) % NUM_CBS));
+            CHECK(layer_find_cmd_buf(cmds[idx]) == cbs[idx]);
+        }
+    }
+
+    /* Free even-indexed CBs -> g_cmd_buf_free_gen must invalidate stale TLS slots */
+    for (uint32_t i = 0U; i < NUM_CBS; i += 2U) {
+        pfn_fcb(dev, pool, 1U, &cmds[i]);
+    }
+    for (uint32_t i = 0U; i < NUM_CBS; ++i) {
+        TrackedCommandBuffer *got = layer_find_cmd_buf(cmds[i]);
+        if ((i & 1U) == 0U) {
+            CHECK(got == NULL);
+        } else {
+            CHECK(got == cbs[i] && got->cmd == cmds[i]);
+        }
+    }
+
+    /* Destroy pool -> all remaining CBs invalidated from TLS */
+    pfn_dcp(dev, pool, NULL);
+    for (uint32_t i = 0U; i < NUM_CBS; ++i) {
+        CHECK(layer_find_cmd_buf(cmds[i]) == NULL);
+    }
+
+    pfn_dd(dev, NULL);
+    pfn_di(inst, NULL);
+}
+
+static void test_push_desc_inline_retention_and_heap_fallback(void) {
+    VkInstance inst = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue q = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    (void)setup_rich_mock_device(true, 2U, &inst, &dev, &q, &pool);
+
+    PFN_vkAllocateCommandBuffers pfn_acb = (PFN_vkAllocateCommandBuffers)vkGetDeviceProcAddr(dev, "vkAllocateCommandBuffers");
+    PFN_vkFreeCommandBuffers pfn_fcb = (PFN_vkFreeCommandBuffers)vkGetDeviceProcAddr(dev, "vkFreeCommandBuffers");
+    PFN_vkBeginCommandBuffer pfn_bcb = (PFN_vkBeginCommandBuffer)vkGetDeviceProcAddr(dev, "vkBeginCommandBuffer");
+    PFN_vkEndCommandBuffer pfn_ecb = (PFN_vkEndCommandBuffer)vkGetDeviceProcAddr(dev, "vkEndCommandBuffer");
+    PFN_vkResetCommandBuffer pfn_rcb = (PFN_vkResetCommandBuffer)vkGetDeviceProcAddr(dev, "vkResetCommandBuffer");
+    PFN_vkCmdPushDescriptorSetKHR pfn_pds = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetKHR");
+    PFN_vkDestroyDevice pfn_dd = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(dev, "vkDestroyDevice");
+    PFN_vkDestroyInstance pfn_di = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(inst, "vkDestroyInstance");
+
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1U,
+    };
+    CHECK(pfn_acb(dev, &cbai, &cmd) == VK_SUCCESS);
+
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+
+    VkPipelineLayout pl = (VkPipelineLayout)(uintptr_t)0xC100ULL;
+
+    /* 1. Inline writes (descriptorCount <= 2) + heap fallback (> 2) + >8 writes to force realloc! */
+    VkDescriptorImageInfo imgs_inline[2] = {
+        { .imageView = (VkImageView)(uintptr_t)0x6001ULL, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        { .imageView = (VkImageView)(uintptr_t)0x6002ULL, .imageLayout = VK_IMAGE_LAYOUT_GENERAL },
+    };
+    VkDescriptorBufferInfo bufs_inline[2] = {
+        { .buffer = (VkBuffer)(uintptr_t)0x6101ULL, .offset = 0U, .range = 128U },
+        { .buffer = (VkBuffer)(uintptr_t)0x6102ULL, .offset = 128U, .range = 256U },
+    };
+    VkBufferView texels_inline[2] = {
+        (VkBufferView)(uintptr_t)0x6201ULL,
+        (VkBufferView)(uintptr_t)0x6202ULL,
+    };
+    VkDescriptorImageInfo imgs_heap[4] = {
+        { .imageView = (VkImageView)(uintptr_t)0x6301ULL, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        { .imageView = (VkImageView)(uintptr_t)0x6302ULL, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        { .imageView = (VkImageView)(uintptr_t)0x6303ULL, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        { .imageView = (VkImageView)(uintptr_t)0x6304ULL, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+    };
+    VkDescriptorBufferInfo bufs_heap[3] = {
+        { .buffer = (VkBuffer)(uintptr_t)0x6401ULL, .offset = 0U, .range = 64U },
+        { .buffer = (VkBuffer)(uintptr_t)0x6402ULL, .offset = 64U, .range = 64U },
+        { .buffer = (VkBuffer)(uintptr_t)0x6403ULL, .offset = 128U, .range = 64U },
+    };
+    VkBufferView texels_heap[3] = {
+        (VkBufferView)(uintptr_t)0x6501ULL,
+        (VkBufferView)(uintptr_t)0x6502ULL,
+        (VkBufferView)(uintptr_t)0x6503ULL,
+    };
+
+    VkWriteDescriptorSet ws[10];
+    memset(ws, 0, sizeof(ws));
+    ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    ws[0].dstBinding = 0U; ws[0].descriptorCount = 2U;
+    ws[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; ws[0].pImageInfo = imgs_inline;
+
+    ws[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    ws[1].dstBinding = 1U; ws[1].descriptorCount = 2U;
+    ws[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[1].pBufferInfo = bufs_inline;
+
+    ws[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    ws[2].dstBinding = 2U; ws[2].descriptorCount = 2U;
+    ws[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER; ws[2].pTexelBufferView = texels_inline;
+
+    ws[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    ws[3].dstBinding = 3U; ws[3].descriptorCount = 4U;
+    ws[3].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; ws[3].pImageInfo = imgs_heap;
+
+    ws[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    ws[4].dstBinding = 4U; ws[4].descriptorCount = 3U;
+    ws[4].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; ws[4].pBufferInfo = bufs_heap;
+
+    ws[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    ws[5].dstBinding = 5U; ws[5].descriptorCount = 3U;
+    ws[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER; ws[5].pTexelBufferView = texels_heap;
+
+    for (uint32_t k = 6U; k < 10U; ++k) {
+        ws[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        ws[k].dstBinding = k; ws[k].descriptorCount = 1U;
+        ws[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[k].pBufferInfo = &bufs_inline[0];
+    }
+
+    pfn_pds(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0U, 10U, ws);
+
+    /* Clobber caller stack arrays to verify deep copy */
+    memset(imgs_inline, 0, sizeof(imgs_inline));
+    memset(bufs_inline, 0, sizeof(bufs_inline));
+    memset(texels_inline, 0, sizeof(texels_inline));
+    memset(imgs_heap, 0, sizeof(imgs_heap));
+    memset(bufs_heap, 0, sizeof(bufs_heap));
+    memset(texels_heap, 0, sizeof(texels_heap));
+
+    TrackedCommandBuffer *cb = layer_find_cmd_buf(cmd);
+    CHECK(cb != NULL && cb->has_push_desc_sets && cb->has_push_desc_alloc);
+    TrackedPushDescSet *pds = &cb->push_desc_sets[0][0];
+    CHECK(pds->valid && pds->write_count == 10U && pds->write_cap >= 16U && pds->writes != NULL);
+
+    /* Verify inline writes used ZERO heap allocations and >2 writes used heap fallback */
+    CHECK(pds->writes[0].image_infos == NULL &&
+          pds->writes[0].inline_img[0].imageView == (VkImageView)(uintptr_t)0x6001ULL &&
+          pds->writes[0].inline_img[1].imageView == (VkImageView)(uintptr_t)0x6002ULL);
+    CHECK(pds->writes[1].buffer_infos == NULL &&
+          pds->writes[1].inline_buf[0].buffer == (VkBuffer)(uintptr_t)0x6101ULL &&
+          pds->writes[1].inline_buf[1].buffer == (VkBuffer)(uintptr_t)0x6102ULL);
+    CHECK(pds->writes[2].texel_views == NULL &&
+          pds->writes[2].inline_texel[0] == (VkBufferView)(uintptr_t)0x6201ULL &&
+          pds->writes[2].inline_texel[1] == (VkBufferView)(uintptr_t)0x6202ULL);
+    CHECK(pds->writes[3].image_infos != NULL &&
+          pds->writes[3].image_infos[3].imageView == (VkImageView)(uintptr_t)0x6304ULL);
+    CHECK(pds->writes[4].buffer_infos != NULL &&
+          pds->writes[4].buffer_infos[2].buffer == (VkBuffer)(uintptr_t)0x6403ULL);
+    CHECK(pds->writes[5].texel_views != NULL &&
+          pds->writes[5].texel_views[2] == (VkBufferView)(uintptr_t)0x6503ULL);
+
+    /* Trigger split and verify replay sees valid resolved pointers even after realloc */
+    g_rm.pds_rec_count = 0U;
+    record_valid_sentinel(dev, cmd, 31U);
+    CHECK(cb->reset.split_active && cb->split_cmd_post != VK_NULL_HANDLE);
+    bool replayed = false;
+    for (uint32_t i = 0U; i < g_rm.pds_rec_count; ++i) {
+        if (g_rm.pds_rec_cmds[i] == cb->split_cmd_post &&
+            g_rm.pds_rec_bps[i] == VK_PIPELINE_BIND_POINT_GRAPHICS &&
+            g_rm.pds_rec_sets[i] == 0U && g_rm.pds_rec_wcounts[i] == 10U &&
+            g_rm.pds_rec_img_views[i] == (VkImageView)(uintptr_t)0x6001ULL &&
+            g_rm.pds_rec_bufs[i] == (VkBuffer)(uintptr_t)0x6101ULL &&
+            g_rm.pds_rec_texel_views[i] == (VkBufferView)(uintptr_t)0x6201ULL) {
+            replayed = true;
+        }
+    }
+    CHECK(replayed);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+
+    /* 2. Reset CB: retains pds->writes buffer & capacity while clearing write_count/valid! */
+    TrackedPushDescWrite *saved_writes = pds->writes;
+    uint32_t saved_cap = pds->write_cap;
+    CHECK(pfn_rcb(cmd, 0U) == VK_SUCCESS);
+    CHECK(!cb->state_dirty && !cb->has_push_desc_sets && cb->has_push_desc_alloc);
+    CHECK(!pds->valid && pds->write_count == 0U);
+    CHECK(pds->writes == saved_writes && pds->write_cap == saved_cap);
+
+    /* 3. Second recording reuses exact same writes buffer with zero realloc */
+    CHECK(pfn_bcb(cmd, &bi) == VK_SUCCESS);
+    VkDescriptorImageInfo img2 = { .imageView = (VkImageView)(uintptr_t)0x7001ULL, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+    VkWriteDescriptorSet w2;
+    memset(&w2, 0, sizeof(w2));
+    w2.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w2.dstBinding = 0U; w2.descriptorCount = 1U;
+    w2.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; w2.pImageInfo = &img2;
+    pfn_pds(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0U, 1U, &w2);
+    CHECK(pds->writes == saved_writes && pds->write_cap == saved_cap && pds->write_count == 1U);
+    CHECK(pds->writes[0].image_infos == NULL &&
+          pds->writes[0].inline_img[0].imageView == (VkImageView)(uintptr_t)0x7001ULL);
+    CHECK(pfn_ecb(cmd) == VK_SUCCESS);
+
+    /* Reset then free: verifies retained capacity is still freed via has_push_desc_alloc */
+    CHECK(pfn_rcb(cmd, 0U) == VK_SUCCESS);
+    CHECK(!cb->has_push_desc_sets && cb->has_push_desc_alloc);
+    pfn_fcb(dev, pool, 1U, &cmd);
+    CHECK(layer_find_cmd_buf(cmd) == NULL);
+
+    pfn_dd(dev, NULL);
+    pfn_di(inst, NULL);
+}
+
 int main(void) {
     RUN_TEST(test_sentinel_pure_ane_1080p_1440p);
     RUN_TEST(test_sentinel_hybrid_modes_and_rejections);
@@ -7817,6 +8388,10 @@ int main(void) {
     RUN_TEST(test_abi_v32_gate_and_auto_route_order);
     RUN_TEST(test_dll_auto_extract_fsr4w);
     RUN_TEST(test_mt_cmd_pool_reset_and_tls_invalidation);
+    RUN_TEST(test_hashed_cmd_pools_and_state_dirty_reset);
+    RUN_TEST(test_sharded_images_concurrent_and_cached_view_fastpath);
+    RUN_TEST(test_direct_mapped_tls_cmd_buf_cache_64);
+    RUN_TEST(test_push_desc_inline_retention_and_heap_fallback);
 
     printf("\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

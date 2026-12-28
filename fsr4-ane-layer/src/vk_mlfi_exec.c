@@ -928,7 +928,7 @@ static VkResult mlfi_submit_chain_common(
     VkFence caller_fence)
 {
     VkMlfiState *st = &dev->mlfi;
-    uint32_t n = cb->mlfi_split_count;
+    uint32_t n = cb->reset.mlfi_split_count;
     if (n == 0U || n > MLFI_MAX_SPLITS ||
         atomic_load_explicit(&st->quarantined, memory_order_acquire)) {
         if (si2) return dev->vt.QueueSubmit2(queue, 1U, si2, caller_fence);

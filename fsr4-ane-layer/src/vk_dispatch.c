@@ -21,15 +21,29 @@ static _Atomic uintptr_t g_fast_dev = 0U;
 static _Atomic uintptr_t g_fast_queues[FAST_QUEUE_SLOTS];
 static _Atomic uint64_t  g_cmd_buf_free_gen = 1ULL;
 
-#define CMD_TLS_SLOTS 4U
+#define CMD_TLS_SLOTS 64U
+typedef struct CmdBufTlsEntry {
+    VkCommandBuffer       cmd;
+    TrackedCommandBuffer *cb;
+} CmdBufTlsEntry;
+
 typedef struct CmdBufTlsCache {
-    uint64_t              free_gen;
-    uint32_t              next_evict;
-    VkCommandBuffer       cmds[CMD_TLS_SLOTS];
-    TrackedCommandBuffer *cbs[CMD_TLS_SLOTS];
+    uint64_t       free_gen;
+    CmdBufTlsEntry entries[CMD_TLS_SLOTS];
 } CmdBufTlsCache;
 
 static _Thread_local CmdBufTlsCache g_cmd_tls;
+
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(offsetof(TrackedCommandBuffer, next) < 64U,
+               "TrackedCommandBuffer.next must reside in hot 64-byte header");
+_Static_assert(offsetof(TrackedCommandBuffer, state_dirty) < 64U,
+               "TrackedCommandBuffer.state_dirty must reside in hot 64-byte header");
+_Static_assert(offsetof(TrackedCommandBuffer, has_push_desc_sets) < 64U,
+               "TrackedCommandBuffer.has_push_desc_sets must reside in hot 64-byte header");
+_Static_assert(offsetof(TrackedCommandBuffer, reset) == 64U,
+               "TrackedCommandBuffer.reset must immediately follow 64-byte header");
+#endif
 
 static bool profile_env_enabled(void) {
     const char *env = getenv("FSR4_ANE_PROFILE");
@@ -81,11 +95,11 @@ void layer_log_err(const char *fmt, ...) {
     va_end(ap);
 }
 
-static size_t hash_u64(uint64_t v) {
+static inline uint64_t hash_u64(uint64_t v) {
     v ^= v >> 33;
     v *= 0xff51afd7ed558ccdULL;
     v ^= v >> 33;
-    return (size_t)(v & (HASH_BUCKETS - 1U));
+    return v;
 }
 
 InstanceData *layer_find_instance(void *dispatch_key) {
@@ -154,35 +168,23 @@ TrackedCommandBuffer *layer_find_cmd_buf(VkCommandBuffer cmd) {
     if (__builtin_expect(cmd == VK_NULL_HANDLE, 0)) {
         return NULL;
     }
+    uint64_t h = hash_u64((uint64_t)(uintptr_t)cmd);
+    size_t idx = (size_t)(h & (CMD_TLS_SLOTS - 1U));
     uint64_t gen = atomic_load_explicit(&g_cmd_buf_free_gen, memory_order_acquire);
     if (__builtin_expect(g_cmd_tls.free_gen == gen, 1)) {
-        if (__builtin_expect(g_cmd_tls.cmds[0] == cmd, 1)) {
-            return g_cmd_tls.cbs[0];
-        }
-        for (uint32_t i = 1U; i < CMD_TLS_SLOTS; ++i) {
-            if (g_cmd_tls.cmds[i] == cmd) {
-                TrackedCommandBuffer *hit = g_cmd_tls.cbs[i];
-                g_cmd_tls.cmds[i] = g_cmd_tls.cmds[0];
-                g_cmd_tls.cbs[i] = g_cmd_tls.cbs[0];
-                g_cmd_tls.cmds[0] = cmd;
-                g_cmd_tls.cbs[0] = hit;
-                return hit;
-            }
+        if (__builtin_expect(g_cmd_tls.entries[idx].cmd == cmd, 1)) {
+            return g_cmd_tls.entries[idx].cb;
         }
     } else {
-        for (uint32_t i = 0U; i < CMD_TLS_SLOTS; ++i) {
-            g_cmd_tls.cmds[i] = VK_NULL_HANDLE;
-            g_cmd_tls.cbs[i] = NULL;
-        }
+        memset(g_cmd_tls.entries, 0, sizeof(g_cmd_tls.entries));
         g_cmd_tls.free_gen = gen;
-        g_cmd_tls.next_evict = 0U;
     }
 
     DeviceData *dev = layer_find_device(vk_dispatch_key(cmd));
     if (!dev) {
         return NULL;
     }
-    size_t b = hash_u64((uint64_t)(uintptr_t)cmd);
+    size_t b = (size_t)(h & (CMD_BUF_HASH_BUCKETS - 1U));
     size_t shard = b & (CMD_BUF_LOCK_SHARDS - 1U);
     pthread_rwlock_rdlock(&dev->cmd_buf_locks[shard]);
     TrackedCommandBuffer *it = dev->cmd_bufs[b];
@@ -192,22 +194,14 @@ TrackedCommandBuffer *layer_find_cmd_buf(VkCommandBuffer cmd) {
     pthread_rwlock_unlock(&dev->cmd_buf_locks[shard]);
 
     if (it) {
-        /* Insert at slot 0 (MRU), shifting displaced entry to next_evict */
-        uint32_t ev = g_cmd_tls.next_evict;
-        if (ev == 0U) {
-            ev = 1U;
-        }
-        g_cmd_tls.cmds[ev] = g_cmd_tls.cmds[0];
-        g_cmd_tls.cbs[ev] = g_cmd_tls.cbs[0];
-        g_cmd_tls.cmds[0] = cmd;
-        g_cmd_tls.cbs[0] = it;
-        g_cmd_tls.next_evict = (ev + 1U < CMD_TLS_SLOTS) ? (ev + 1U) : 1U;
+        g_cmd_tls.entries[idx].cmd = cmd;
+        g_cmd_tls.entries[idx].cb = it;
     }
     return it;
 }
 
 TrackedDescriptorSet *layer_find_desc_set_locked(DeviceData *dev, VkDescriptorSet set) {
-    size_t b = hash_u64((uint64_t)(uintptr_t)set);
+    size_t b = (size_t)(hash_u64((uint64_t)(uintptr_t)set) & (HASH_BUCKETS - 1U));
     TrackedDescriptorSet *it = dev->desc_sets[b];
     while (it && it->set != set) {
         it = it->next;
@@ -231,14 +225,14 @@ TrackedDescriptorSet *layer_find_or_create_desc_set_wrlocked(
     }
     ds->set = set;
     ds->pool = pool;
-    size_t b = hash_u64((uint64_t)(uintptr_t)set);
+    size_t b = (size_t)(hash_u64((uint64_t)(uintptr_t)set) & (HASH_BUCKETS - 1U));
     ds->next = dev->desc_sets[b];
     dev->desc_sets[b] = ds;
     return ds;
 }
 
 void layer_remove_desc_set_wrlocked(DeviceData *dev, VkDescriptorSet set) {
-    size_t b = hash_u64((uint64_t)(uintptr_t)set);
+    size_t b = (size_t)(hash_u64((uint64_t)(uintptr_t)set) & (HASH_BUCKETS - 1U));
     TrackedDescriptorSet **pp = &dev->desc_sets[b];
     while (*pp) {
         if ((*pp)->set == set) {
@@ -267,7 +261,8 @@ void layer_remove_desc_sets_for_pool_wrlocked(DeviceData *dev, VkDescriptorPool 
 }
 
 uint32_t layer_find_cmd_pool_qf_locked(DeviceData *dev, VkCommandPool pool) {
-    TrackedCommandPool *it = dev->cmd_pools;
+    size_t pb = (size_t)(hash_u64((uint64_t)(uintptr_t)pool) & (CMD_POOL_HASH_BUCKETS - 1U));
+    TrackedCommandPool *it = dev->cmd_pools[pb];
     while (it) {
         if (it->pool == pool) {
             return it->queue_family_index;
@@ -295,12 +290,38 @@ static VkImageAspectFlags aspect_for_format(VkFormat fmt) {
 }
 
 TrackedImage *layer_find_image_locked(DeviceData *dev, VkImage image) {
-    size_t b = hash_u64((uint64_t)(uintptr_t)image);
+    size_t b = (size_t)(hash_u64((uint64_t)(uintptr_t)image) & (IMAGE_HASH_BUCKETS - 1U));
     TrackedImage *it = dev->images[b];
     while (it && it->image != image) {
         it = it->next;
     }
     return it;
+}
+
+bool layer_lookup_image_info(
+    DeviceData *dev, VkImage image, VkFormat *out_format, VkImageUsageFlags *out_usage)
+{
+    if (!dev || image == VK_NULL_HANDLE) {
+        return false;
+    }
+    size_t b = (size_t)(hash_u64((uint64_t)(uintptr_t)image) & (IMAGE_HASH_BUCKETS - 1U));
+    size_t shard = b & (IMAGE_LOCK_SHARDS - 1U);
+    pthread_rwlock_rdlock(&dev->image_locks[shard]);
+    TrackedImage *it = dev->images[b];
+    while (it && it->image != image) {
+        it = it->next;
+    }
+    bool found = (it != NULL);
+    if (found) {
+        if (out_format) {
+            *out_format = it->format;
+        }
+        if (out_usage) {
+            *out_usage = it->usage;
+        }
+    }
+    pthread_rwlock_unlock(&dev->image_locks[shard]);
+    return found;
 }
 
 VkImageView layer_get_or_create_cached_image_view(
@@ -310,17 +331,14 @@ VkImageView layer_get_or_create_cached_image_view(
         return VK_NULL_HANDLE;
     }
 
-    size_t b = hash_u64((uint64_t)(uintptr_t)image);
+    size_t b = (size_t)(hash_u64((uint64_t)(uintptr_t)image) & (HASH_BUCKETS - 1U));
     VkFormat eff_fmt = format_hint;
 
-    pthread_rwlock_rdlock(&dev->handle_lock);
     if (eff_fmt == VK_FORMAT_UNDEFINED) {
-        TrackedImage *ti = layer_find_image_locked(dev, image);
-        if (ti) {
-            eff_fmt = ti->format;
-        }
+        (void)layer_lookup_image_info(dev, image, &eff_fmt, NULL);
     }
     if (eff_fmt != VK_FORMAT_UNDEFINED) {
+        pthread_rwlock_rdlock(&dev->handle_lock);
         CachedImageView *it = dev->cached_views[b];
         while (it) {
             if (it->image == image && it->format == eff_fmt) {
@@ -330,8 +348,8 @@ VkImageView layer_get_or_create_cached_image_view(
             }
             it = it->next;
         }
+        pthread_rwlock_unlock(&dev->handle_lock);
     }
-    pthread_rwlock_unlock(&dev->handle_lock);
 
     if (eff_fmt == VK_FORMAT_UNDEFINED) {
         layer_log_warn("Cannot create cached VkImageView: unknown format for VkImage %p",
@@ -391,6 +409,7 @@ VkImageView layer_get_or_create_cached_image_view(
         entry->next = dev->cached_views[b];
         dev->cached_views[b] = entry;
         entry = NULL;
+        atomic_fetch_add_explicit(&dev->cached_view_count, 1U, memory_order_release);
     }
     pthread_rwlock_unlock(&dev->handle_lock);
 
@@ -419,6 +438,7 @@ void layer_destroy_all_cached_image_views(DeviceData *dev) {
         }
         dev->cached_views[b] = NULL;
     }
+    atomic_store_explicit(&dev->cached_view_count, 0U, memory_order_release);
     pthread_rwlock_unlock(&dev->handle_lock);
 
     while (to_destroy) {
@@ -431,18 +451,47 @@ void layer_destroy_all_cached_image_views(DeviceData *dev) {
     }
 }
 
-void layer_free_push_desc_set(TrackedPushDescSet *pds) {
+void layer_reset_push_desc_set(TrackedPushDescSet *pds) {
     if (!pds) {
         return;
     }
     if (pds->writes) {
         for (uint32_t i = 0; i < pds->write_count; ++i) {
-            free(pds->writes[i].image_infos);
-            free(pds->writes[i].buffer_infos);
-            free(pds->writes[i].texel_views);
+            if (pds->writes[i].image_infos) {
+                free(pds->writes[i].image_infos);
+            }
+            if (pds->writes[i].buffer_infos) {
+                free(pds->writes[i].buffer_infos);
+            }
+            if (pds->writes[i].texel_views) {
+                free(pds->writes[i].texel_views);
+            }
         }
-        free(pds->writes);
     }
+    pds->valid = false;
+    pds->layout = VK_NULL_HANDLE;
+    pds->write_count = 0U;
+}
+
+void layer_reset_cmd_buf_push_desc_sets(TrackedCommandBuffer *cb) {
+    if (!cb) {
+        return;
+    }
+    for (uint32_t bp = 0; bp < 2U; ++bp) {
+        for (uint32_t s = 0; s < MAX_TRACKED_SETS; ++s) {
+            if (cb->push_desc_sets[bp][s].valid || cb->push_desc_sets[bp][s].write_count > 0U) {
+                layer_reset_push_desc_set(&cb->push_desc_sets[bp][s]);
+            }
+        }
+    }
+}
+
+void layer_free_push_desc_set(TrackedPushDescSet *pds) {
+    if (!pds) {
+        return;
+    }
+    layer_reset_push_desc_set(pds);
+    free(pds->writes);
     memset(pds, 0, sizeof(*pds));
 }
 
@@ -458,113 +507,27 @@ void layer_free_cmd_buf_push_desc_sets(TrackedCommandBuffer *cb) {
 }
 
 static void reset_cmd_buf_state(TrackedCommandBuffer *cb) {
+    if (!cb->state_dirty) {
+        return;
+    }
     if (__builtin_expect(cb->has_push_desc_sets, 0)) {
-        layer_free_cmd_buf_push_desc_sets(cb);
+        layer_reset_cmd_buf_push_desc_sets(cb);
         cb->has_push_desc_sets = false;
     }
-
-    cb->active_downstream_cmd = cb->cmd;
-    cb->split_active = false;
-    cb->split_post_has_cmds = false;
-    cb->mlfi_split_count = 0U;
-    cb->begin_flags = 0U;
-    cb->active_render_pass = 0U;
-    cb->active_query_depth = 0U;
-    cb->active_cond_render_depth = 0U;
-    cb->active_xfb_depth = 0U;
-
-    cb->bound_pipelines[0] = VK_NULL_HANDLE;
-    cb->bound_pipelines[1] = VK_NULL_HANDLE;
-    cb->bound_pipelines[2] = VK_NULL_HANDLE;
-    cb->ds_bind_count[0] = 0U;
-    cb->ds_bind_count[1] = 0U;
-    cb->push_const_entry_count = 0U;
-    cb->push_data_entry_count = 0U;
-
-    cb->has_desc_buffers = false;
-    cb->desc_buffer_count = 0U;
-    cb->db_offset_count[0] = 0U;
-    cb->db_offset_count[1] = 0U;
-    cb->emb_sampler_count[0] = 0U;
-    cb->emb_sampler_count[1] = 0U;
-
-    cb->has_resource_heap = false;
-    cb->has_sampler_heap = false;
-
-    cb->has_viewports = false;
-    cb->viewports_with_count = false;
-    cb->viewport_count = 0U;
-    cb->has_scissors = false;
-    cb->scissors_with_count = false;
-    cb->scissor_count = 0U;
-
-    cb->vb_bound_mask = 0U;
-    cb->has_index_buffer = false;
-
-    cb->has_blend_constants = false;
-    cb->has_depth_bias = false;
-    cb->has_depth_bias_enable = false;
-    cb->has_depth_bounds = false;
-    cb->has_depth_test_enable = false;
-    cb->has_depth_write_enable = false;
-    cb->has_depth_compare_op = false;
-    cb->has_depth_bounds_test_enable = false;
-    cb->has_stencil_test_enable = false;
-    cb->has_stencil_op[0] = false;
-    cb->has_stencil_op[1] = false;
-    cb->has_stencil_compare_mask[0] = false;
-    cb->has_stencil_compare_mask[1] = false;
-    cb->has_stencil_ref[0] = false;
-    cb->has_stencil_ref[1] = false;
-    cb->has_stencil_write_mask[0] = false;
-    cb->has_stencil_write_mask[1] = false;
-    cb->has_cull_mode = false;
-    cb->has_front_face = false;
-    cb->has_prim_topology = false;
-    cb->has_prim_restart_enable = false;
-    cb->has_rasterizer_discard_enable = false;
-    cb->has_patch_ctrl_pts = false;
-    cb->has_logic_op = false;
-    cb->has_color_write_enable = false;
-    cb->color_write_enable_count = 0U;
-    cb->has_vertex_input = false;
-    cb->vi_binding_count = 0U;
-    cb->vi_attrib_count = 0U;
-    cb->has_sample_locations = false;
-    cb->has_rasterization_samples = false;
-    cb->has_polygon_mode = false;
-    cb->has_alpha_to_coverage_enable = false;
-    cb->color_blend_enable_mask = 0U;
-    cb->color_blend_eq_mask = 0U;
-    cb->color_write_mask_mask = 0U;
-    cb->has_fragment_shading_rate = false;
-
-    cb->xfb_bound_mask = 0U;
-    cb->label_depth = 0U;
-
-    cb->has_prior_cmds = false;
-    cb->after_sentinel = false;
-    cb->has_unreplayable_state = false;
-    if (cb->push_const_shadow_len > 0U) {
-        memset(cb->push_const_shadow, 0, cb->push_const_shadow_len);
-        cb->push_const_shadow_len = 0U;
+    if (__builtin_expect(cb->reset.push_const_shadow_len > 0U, 0)) {
+        memset(cb->push_const_shadow, 0, cb->reset.push_const_shadow_len);
     }
-    cb->bound_sets_mask = 0U;
-    cb->push_bindings_set_mask = 0U;
-    cb->saw_prepass_pipeline = false;
-    cb->prepass_intercepted = false;
-    cb->prepass_s1_w = 0U;
-    cb->prepass_s1_h = 0U;
-
-    if (__builtin_expect(cb->has_sentinel, 0)) {
-        cb->has_sentinel = false;
-        cb->postpass_intercepted = false;
-        cb->sentinel_program_gen = 0;
+    if (__builtin_expect(cb->reset.has_sentinel, 0)) {
+        cb->sentinel_program_gen = 0ULL;
         memset(&cb->sentinel_route, 0, sizeof(cb->sentinel_route));
         memset(&cb->sentinel_hdr, 0, sizeof(cb->sentinel_hdr));
         memset(&cb->sentinel_geom, 0, sizeof(cb->sentinel_geom));
         memset(&cb->sentinel_res, 0, sizeof(cb->sentinel_res));
     }
+
+    cb->active_downstream_cmd = cb->cmd;
+    memset(&cb->reset, 0, sizeof(cb->reset));
+    cb->state_dirty = false;
 }
 
 static bool layer_try_begin_split_into(
@@ -577,17 +540,17 @@ static bool layer_try_begin_split_into(
     if (!dev || !cb || !target_slot || cb->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
         return false;
     }
-    if (cb->active_render_pass != 0U ||
-        cb->active_query_depth != 0U ||
-        cb->active_cond_render_depth != 0U ||
-        cb->active_xfb_depth != 0U ||
-        cb->has_unreplayable_state ||
-        cb->bound_pipelines[2] != VK_NULL_HANDLE) {
+    if (cb->reset.active_render_pass != 0U ||
+        cb->reset.active_query_depth != 0U ||
+        cb->reset.active_cond_render_depth != 0U ||
+        cb->reset.active_xfb_depth != 0U ||
+        cb->reset.has_unreplayable_state ||
+        cb->reset.bound_pipelines[2] != VK_NULL_HANDLE) {
         layer_log_warn("Cannot split cmdbuf mid-scope (rp=%u query=%u cond=%u xfb=%u unreplay=%d rt=%d); fallback",
-                       cb->active_render_pass, cb->active_query_depth,
-                       cb->active_cond_render_depth, cb->active_xfb_depth,
-                       cb->has_unreplayable_state ? 1 : 0,
-                       cb->bound_pipelines[2] != VK_NULL_HANDLE ? 1 : 0);
+                       cb->reset.active_render_pass, cb->reset.active_query_depth,
+                       cb->reset.active_cond_render_depth, cb->reset.active_xfb_depth,
+                       cb->reset.has_unreplayable_state ? 1 : 0,
+                       cb->reset.bound_pipelines[2] != VK_NULL_HANDLE ? 1 : 0);
         return false;
     }
     if (!dev->vt.CreateCommandPool || !dev->vt.AllocateCommandBuffers ||
@@ -627,7 +590,7 @@ static bool layer_try_begin_split_into(
     VkCommandBufferBeginInfo bi;
     memset(&bi, 0, sizeof(bi));
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = cb->begin_flags &
+    bi.flags = cb->reset.begin_flags &
                (VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
                 VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
     if (dev->vt.BeginCommandBuffer(*target_slot, &bi) != VK_SUCCESS) {
@@ -637,15 +600,15 @@ static bool layer_try_begin_split_into(
     VkCommandBuffer post = *target_slot;
 
     /* Cleanly close active debug labels on prev_cmd before switching to post */
-    if (cb->label_depth > 0U && dev->vt.CmdEndDebugUtilsLabelEXT) {
-        for (uint32_t i = 0; i < cb->label_depth; ++i) {
+    if (cb->reset.label_depth > 0U && dev->vt.CmdEndDebugUtilsLabelEXT) {
+        for (uint32_t i = 0; i < cb->reset.label_depth; ++i) {
             dev->vt.CmdEndDebugUtilsLabelEXT(prev_cmd);
         }
     }
 
     /* Re-open active debug labels in bottom-to-top order on cmd_post */
-    if (cb->label_depth > 0U && dev->vt.CmdBeginDebugUtilsLabelEXT) {
-        for (uint32_t i = 0; i < cb->label_depth; ++i) {
+    if (cb->reset.label_depth > 0U && dev->vt.CmdBeginDebugUtilsLabelEXT) {
+        for (uint32_t i = 0; i < cb->reset.label_depth; ++i) {
             VkDebugUtilsLabelEXT lbl;
             memset(&lbl, 0, sizeof(lbl));
             lbl.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
@@ -657,34 +620,34 @@ static bool layer_try_begin_split_into(
 
     /* Replay pipelines (graphics, compute & ray tracing) */
     if (dev->vt.CmdBindPipeline) {
-        if (cb->bound_pipelines[0] != VK_NULL_HANDLE) {
-            dev->vt.CmdBindPipeline(post, VK_PIPELINE_BIND_POINT_GRAPHICS, cb->bound_pipelines[0]);
+        if (cb->reset.bound_pipelines[0] != VK_NULL_HANDLE) {
+            dev->vt.CmdBindPipeline(post, VK_PIPELINE_BIND_POINT_GRAPHICS, cb->reset.bound_pipelines[0]);
         }
-        if (cb->bound_pipelines[1] != VK_NULL_HANDLE) {
-            dev->vt.CmdBindPipeline(post, VK_PIPELINE_BIND_POINT_COMPUTE, cb->bound_pipelines[1]);
+        if (cb->reset.bound_pipelines[1] != VK_NULL_HANDLE) {
+            dev->vt.CmdBindPipeline(post, VK_PIPELINE_BIND_POINT_COMPUTE, cb->reset.bound_pipelines[1]);
         }
-        if (cb->bound_pipelines[2] != VK_NULL_HANDLE) {
-            dev->vt.CmdBindPipeline(post, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, cb->bound_pipelines[2]);
+        if (cb->reset.bound_pipelines[2] != VK_NULL_HANDLE) {
+            dev->vt.CmdBindPipeline(post, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, cb->reset.bound_pipelines[2]);
         }
     }
 
     /* Replay VK_EXT_descriptor_heap bindings */
-    if (cb->has_resource_heap && dev->vt.CmdBindResourceHeapEXT) {
+    if (cb->reset.has_resource_heap && dev->vt.CmdBindResourceHeapEXT) {
         dev->vt.CmdBindResourceHeapEXT(post, &cb->resource_heap);
     }
-    if (cb->has_sampler_heap && dev->vt.CmdBindSamplerHeapEXT) {
+    if (cb->reset.has_sampler_heap && dev->vt.CmdBindSamplerHeapEXT) {
         dev->vt.CmdBindSamplerHeapEXT(post, &cb->sampler_heap);
     }
 
     /* Replay VK_EXT_descriptor_buffer bindings and offsets */
-    if (cb->has_desc_buffers && cb->desc_buffer_count > 0U && dev->vt.CmdBindDescriptorBuffersEXT) {
-        dev->vt.CmdBindDescriptorBuffersEXT(post, cb->desc_buffer_count, cb->desc_buffers);
+    if (cb->reset.has_desc_buffers && cb->reset.desc_buffer_count > 0U && dev->vt.CmdBindDescriptorBuffersEXT) {
+        dev->vt.CmdBindDescriptorBuffersEXT(post, cb->reset.desc_buffer_count, cb->desc_buffers);
     }
     if (dev->vt.CmdSetDescriptorBufferOffsetsEXT) {
         for (uint32_t bp = 0; bp < 2U; ++bp) {
             VkPipelineBindPoint pbp =
                 (bp == 0U) ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE;
-            for (uint32_t i = 0; i < cb->db_offset_count[bp]; ++i) {
+            for (uint32_t i = 0; i < cb->reset.db_offset_count[bp]; ++i) {
                 const TrackedDescBufOffsets *r = &cb->db_offsets[bp][i];
                 dev->vt.CmdSetDescriptorBufferOffsetsEXT(
                     post, pbp, r->layout, r->first_set, r->set_count,
@@ -696,7 +659,7 @@ static bool layer_try_begin_split_into(
         for (uint32_t bp = 0; bp < 2U; ++bp) {
             VkPipelineBindPoint pbp =
                 (bp == 0U) ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE;
-            for (uint32_t i = 0; i < cb->emb_sampler_count[bp]; ++i) {
+            for (uint32_t i = 0; i < cb->reset.emb_sampler_count[bp]; ++i) {
                 dev->vt.CmdBindDescriptorBufferEmbeddedSamplersEXT(
                     post, pbp, cb->emb_samplers[bp][i].layout, cb->emb_samplers[bp][i].set);
             }
@@ -708,7 +671,7 @@ static bool layer_try_begin_split_into(
         for (uint32_t bp = 0; bp < 2U; ++bp) {
             VkPipelineBindPoint pbp =
                 (bp == 0U) ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE;
-            for (uint32_t i = 0; i < cb->ds_bind_count[bp]; ++i) {
+            for (uint32_t i = 0; i < cb->reset.ds_bind_count[bp]; ++i) {
                 const TrackedDescSetBind *r = &cb->ds_binds[bp][i];
                 dev->vt.CmdBindDescriptorSets(
                     post, pbp, r->layout, r->first_set, r->set_count, r->sets,
@@ -737,7 +700,15 @@ static bool layer_try_begin_split_into(
                     }
                 }
                 for (uint32_t i = 0; i < pds->write_count; ++i) {
-                    warr[i] = pds->writes[i].write;
+                    const TrackedPushDescWrite *pw = &pds->writes[i];
+                    warr[i] = pw->write;
+                    if (pw->kind == TRACKED_PUSH_DESC_IMAGE) {
+                        warr[i].pImageInfo = pw->image_infos ? pw->image_infos : pw->inline_img;
+                    } else if (pw->kind == TRACKED_PUSH_DESC_BUFFER) {
+                        warr[i].pBufferInfo = pw->buffer_infos ? pw->buffer_infos : pw->inline_buf;
+                    } else if (pw->kind == TRACKED_PUSH_DESC_TEXEL) {
+                        warr[i].pTexelBufferView = pw->texel_views ? pw->texel_views : pw->inline_texel;
+                    }
                 }
                 if (dev->vt.CmdPushDescriptorSetKHR) {
                     dev->vt.CmdPushDescriptorSetKHR(post, pbp, pds->layout, s, pds->write_count, warr);
@@ -752,8 +723,8 @@ static bool layer_try_begin_split_into(
     }
 
     /* High-2: Replay shadowed push constants across ALL shader stages */
-    if (cb->push_const_entry_count > 0U) {
-        for (uint32_t i = 0; i < cb->push_const_entry_count; ++i) {
+    if (cb->reset.push_const_entry_count > 0U) {
+        for (uint32_t i = 0; i < cb->reset.push_const_entry_count; ++i) {
             const TrackedPushConstantEntry *e = &cb->push_const_entries[i];
             if (e->size == 0U) {
                 continue;
@@ -779,8 +750,8 @@ static bool layer_try_begin_split_into(
     }
 
     /* High-2: Replay shadowed vkCmdPushDataEXT ranges */
-    if (cb->push_data_entry_count > 0U && dev->vt.CmdPushDataEXT) {
-        for (uint32_t i = 0; i < cb->push_data_entry_count; ++i) {
+    if (cb->reset.push_data_entry_count > 0U && dev->vt.CmdPushDataEXT) {
+        for (uint32_t i = 0; i < cb->reset.push_data_entry_count; ++i) {
             const TrackedPushDataEntry *e = &cb->push_data_entries[i];
             if (e->size == 0U) {
                 continue;
@@ -796,23 +767,23 @@ static bool layer_try_begin_split_into(
     }
 
     /* Replay graphics dynamic state (viewports, scissors, vertex/index/XFB buffers, scalars) */
-    if (cb->has_viewports && cb->viewport_count > 0U) {
-        if (cb->viewports_with_count && dev->vt.CmdSetViewportWithCount) {
-            dev->vt.CmdSetViewportWithCount(post, cb->viewport_count, cb->viewports);
+    if (cb->reset.has_viewports && cb->reset.viewport_count > 0U) {
+        if (cb->reset.viewports_with_count && dev->vt.CmdSetViewportWithCount) {
+            dev->vt.CmdSetViewportWithCount(post, cb->reset.viewport_count, cb->viewports);
         } else if (dev->vt.CmdSetViewport) {
-            dev->vt.CmdSetViewport(post, 0U, cb->viewport_count, cb->viewports);
+            dev->vt.CmdSetViewport(post, 0U, cb->reset.viewport_count, cb->viewports);
         }
     }
-    if (cb->has_scissors && cb->scissor_count > 0U) {
-        if (cb->scissors_with_count && dev->vt.CmdSetScissorWithCount) {
-            dev->vt.CmdSetScissorWithCount(post, cb->scissor_count, cb->scissors);
+    if (cb->reset.has_scissors && cb->reset.scissor_count > 0U) {
+        if (cb->reset.scissors_with_count && dev->vt.CmdSetScissorWithCount) {
+            dev->vt.CmdSetScissorWithCount(post, cb->reset.scissor_count, cb->scissors);
         } else if (dev->vt.CmdSetScissor) {
-            dev->vt.CmdSetScissor(post, 0U, cb->scissor_count, cb->scissors);
+            dev->vt.CmdSetScissor(post, 0U, cb->reset.scissor_count, cb->scissors);
         }
     }
-    if (cb->vb_bound_mask != 0U) {
+    if (cb->reset.vb_bound_mask != 0U) {
         for (uint32_t i = 0; i < MAX_TRACKED_VBS; ++i) {
-            if ((cb->vb_bound_mask & (1U << i)) == 0U) {
+            if ((cb->reset.vb_bound_mask & (1U << i)) == 0U) {
                 continue;
             }
             if ((cb->vb_has_sizes[i] || cb->vb_has_strides[i]) && dev->vt.CmdBindVertexBuffers2) {
@@ -825,16 +796,16 @@ static bool layer_try_begin_split_into(
             }
         }
     }
-    if (cb->has_index_buffer) {
+    if (cb->reset.has_index_buffer) {
         if (cb->ib_has_size && dev->vt.CmdBindIndexBuffer2) {
             dev->vt.CmdBindIndexBuffer2(post, cb->ib_buffer, cb->ib_offset, cb->ib_size, cb->ib_type);
         } else if (dev->vt.CmdBindIndexBuffer) {
             dev->vt.CmdBindIndexBuffer(post, cb->ib_buffer, cb->ib_offset, cb->ib_type);
         }
     }
-    if (cb->xfb_bound_mask != 0U && dev->vt.CmdBindTransformFeedbackBuffersEXT) {
+    if (cb->reset.xfb_bound_mask != 0U && dev->vt.CmdBindTransformFeedbackBuffersEXT) {
         for (uint32_t i = 0; i < MAX_TRACKED_XFB_BUFS; ++i) {
-            if ((cb->xfb_bound_mask & (1U << i)) == 0U) {
+            if ((cb->reset.xfb_bound_mask & (1U << i)) == 0U) {
                 continue;
             }
             dev->vt.CmdBindTransformFeedbackBuffersEXT(
@@ -842,147 +813,148 @@ static bool layer_try_begin_split_into(
                 cb->xfb_has_sizes[i] ? &cb->xfb_sizes[i] : NULL);
         }
     }
-    if (cb->has_blend_constants && dev->vt.CmdSetBlendConstants) {
+    if (cb->reset.has_blend_constants && dev->vt.CmdSetBlendConstants) {
         dev->vt.CmdSetBlendConstants(post, cb->blend_constants);
     }
-    if (cb->has_depth_bias && dev->vt.CmdSetDepthBias) {
+    if (cb->reset.has_depth_bias && dev->vt.CmdSetDepthBias) {
         dev->vt.CmdSetDepthBias(post, cb->depth_bias_const, cb->depth_bias_clamp, cb->depth_bias_slope);
     }
-    if (cb->has_depth_bias_enable && dev->vt.CmdSetDepthBiasEnable) {
+    if (cb->reset.has_depth_bias_enable && dev->vt.CmdSetDepthBiasEnable) {
         dev->vt.CmdSetDepthBiasEnable(post, cb->depth_bias_enable);
     }
-    if (cb->has_depth_bounds && dev->vt.CmdSetDepthBounds) {
+    if (cb->reset.has_depth_bounds && dev->vt.CmdSetDepthBounds) {
         dev->vt.CmdSetDepthBounds(post, cb->min_depth_bounds, cb->max_depth_bounds);
     }
-    if (cb->has_depth_test_enable && dev->vt.CmdSetDepthTestEnable) {
+    if (cb->reset.has_depth_test_enable && dev->vt.CmdSetDepthTestEnable) {
         dev->vt.CmdSetDepthTestEnable(post, cb->depth_test_enable);
     }
-    if (cb->has_depth_write_enable && dev->vt.CmdSetDepthWriteEnable) {
+    if (cb->reset.has_depth_write_enable && dev->vt.CmdSetDepthWriteEnable) {
         dev->vt.CmdSetDepthWriteEnable(post, cb->depth_write_enable);
     }
-    if (cb->has_depth_compare_op && dev->vt.CmdSetDepthCompareOp) {
+    if (cb->reset.has_depth_compare_op && dev->vt.CmdSetDepthCompareOp) {
         dev->vt.CmdSetDepthCompareOp(post, cb->depth_compare_op);
     }
-    if (cb->has_depth_bounds_test_enable && dev->vt.CmdSetDepthBoundsTestEnable) {
+    if (cb->reset.has_depth_bounds_test_enable && dev->vt.CmdSetDepthBoundsTestEnable) {
         dev->vt.CmdSetDepthBoundsTestEnable(post, cb->depth_bounds_test_enable);
     }
-    if (cb->has_stencil_test_enable && dev->vt.CmdSetStencilTestEnable) {
+    if (cb->reset.has_stencil_test_enable && dev->vt.CmdSetStencilTestEnable) {
         dev->vt.CmdSetStencilTestEnable(post, cb->stencil_test_enable);
     }
-    if (cb->has_stencil_op[0] && dev->vt.CmdSetStencilOp) {
+    if (cb->reset.has_stencil_op[0] && dev->vt.CmdSetStencilOp) {
         dev->vt.CmdSetStencilOp(post, VK_STENCIL_FACE_FRONT_BIT,
                                 cb->stencil_fail_op[0], cb->stencil_pass_op[0],
                                 cb->stencil_depth_fail_op[0], cb->stencil_compare_op[0]);
     }
-    if (cb->has_stencil_op[1] && dev->vt.CmdSetStencilOp) {
+    if (cb->reset.has_stencil_op[1] && dev->vt.CmdSetStencilOp) {
         dev->vt.CmdSetStencilOp(post, VK_STENCIL_FACE_BACK_BIT,
                                 cb->stencil_fail_op[1], cb->stencil_pass_op[1],
                                 cb->stencil_depth_fail_op[1], cb->stencil_compare_op[1]);
     }
-    if (cb->has_stencil_compare_mask[0] && dev->vt.CmdSetStencilCompareMask) {
+    if (cb->reset.has_stencil_compare_mask[0] && dev->vt.CmdSetStencilCompareMask) {
         dev->vt.CmdSetStencilCompareMask(post, VK_STENCIL_FACE_FRONT_BIT, cb->stencil_compare_mask[0]);
     }
-    if (cb->has_stencil_compare_mask[1] && dev->vt.CmdSetStencilCompareMask) {
+    if (cb->reset.has_stencil_compare_mask[1] && dev->vt.CmdSetStencilCompareMask) {
         dev->vt.CmdSetStencilCompareMask(post, VK_STENCIL_FACE_BACK_BIT, cb->stencil_compare_mask[1]);
     }
-    if (cb->has_stencil_ref[0] && dev->vt.CmdSetStencilReference) {
+    if (cb->reset.has_stencil_ref[0] && dev->vt.CmdSetStencilReference) {
         dev->vt.CmdSetStencilReference(post, VK_STENCIL_FACE_FRONT_BIT, cb->stencil_ref[0]);
     }
-    if (cb->has_stencil_ref[1] && dev->vt.CmdSetStencilReference) {
+    if (cb->reset.has_stencil_ref[1] && dev->vt.CmdSetStencilReference) {
         dev->vt.CmdSetStencilReference(post, VK_STENCIL_FACE_BACK_BIT, cb->stencil_ref[1]);
     }
-    if (cb->has_stencil_write_mask[0] && dev->vt.CmdSetStencilWriteMask) {
+    if (cb->reset.has_stencil_write_mask[0] && dev->vt.CmdSetStencilWriteMask) {
         dev->vt.CmdSetStencilWriteMask(post, VK_STENCIL_FACE_FRONT_BIT, cb->stencil_write_mask[0]);
     }
-    if (cb->has_stencil_write_mask[1] && dev->vt.CmdSetStencilWriteMask) {
+    if (cb->reset.has_stencil_write_mask[1] && dev->vt.CmdSetStencilWriteMask) {
         dev->vt.CmdSetStencilWriteMask(post, VK_STENCIL_FACE_BACK_BIT, cb->stencil_write_mask[1]);
     }
-    if (cb->has_cull_mode && dev->vt.CmdSetCullMode) {
+    if (cb->reset.has_cull_mode && dev->vt.CmdSetCullMode) {
         dev->vt.CmdSetCullMode(post, cb->cull_mode);
     }
-    if (cb->has_front_face && dev->vt.CmdSetFrontFace) {
+    if (cb->reset.has_front_face && dev->vt.CmdSetFrontFace) {
         dev->vt.CmdSetFrontFace(post, cb->front_face);
     }
-    if (cb->has_prim_topology && dev->vt.CmdSetPrimitiveTopology) {
+    if (cb->reset.has_prim_topology && dev->vt.CmdSetPrimitiveTopology) {
         dev->vt.CmdSetPrimitiveTopology(post, cb->prim_topology);
     }
-    if (cb->has_prim_restart_enable && dev->vt.CmdSetPrimitiveRestartEnable) {
+    if (cb->reset.has_prim_restart_enable && dev->vt.CmdSetPrimitiveRestartEnable) {
         dev->vt.CmdSetPrimitiveRestartEnable(post, cb->prim_restart_enable);
     }
-    if (cb->has_rasterizer_discard_enable && dev->vt.CmdSetRasterizerDiscardEnable) {
+    if (cb->reset.has_rasterizer_discard_enable && dev->vt.CmdSetRasterizerDiscardEnable) {
         dev->vt.CmdSetRasterizerDiscardEnable(post, cb->rasterizer_discard_enable);
     }
-    if (cb->has_patch_ctrl_pts && dev->vt.CmdSetPatchControlPointsEXT) {
+    if (cb->reset.has_patch_ctrl_pts && dev->vt.CmdSetPatchControlPointsEXT) {
         dev->vt.CmdSetPatchControlPointsEXT(post, cb->patch_ctrl_pts);
     }
-    if (cb->has_logic_op && dev->vt.CmdSetLogicOpEXT) {
+    if (cb->reset.has_logic_op && dev->vt.CmdSetLogicOpEXT) {
         dev->vt.CmdSetLogicOpEXT(post, cb->logic_op);
     }
-    if (cb->has_color_write_enable && cb->color_write_enable_count > 0U && dev->vt.CmdSetColorWriteEnableEXT) {
-        dev->vt.CmdSetColorWriteEnableEXT(post, cb->color_write_enable_count, cb->color_write_enables);
+    if (cb->reset.has_color_write_enable && cb->reset.color_write_enable_count > 0U && dev->vt.CmdSetColorWriteEnableEXT) {
+        dev->vt.CmdSetColorWriteEnableEXT(post, cb->reset.color_write_enable_count, cb->color_write_enables);
     }
-    if (cb->has_vertex_input && dev->vt.CmdSetVertexInputEXT) {
+    if (cb->reset.has_vertex_input && dev->vt.CmdSetVertexInputEXT) {
         dev->vt.CmdSetVertexInputEXT(
-            post, cb->vi_binding_count, cb->vi_binding_count ? cb->vi_bindings : NULL,
-            cb->vi_attrib_count, cb->vi_attrib_count ? cb->vi_attribs : NULL);
+            post, cb->reset.vi_binding_count, cb->reset.vi_binding_count ? cb->vi_bindings : NULL,
+            cb->reset.vi_attrib_count, cb->reset.vi_attrib_count ? cb->vi_attribs : NULL);
     }
-    if (cb->has_sample_locations && dev->vt.CmdSetSampleLocationsEXT) {
+    if (cb->reset.has_sample_locations && dev->vt.CmdSetSampleLocationsEXT) {
         VkSampleLocationsInfoEXT sli = cb->sample_locations_info;
         sli.pNext = NULL;
         sli.pSampleLocations = sli.sampleLocationsCount ? cb->sample_locations_pts : NULL;
         dev->vt.CmdSetSampleLocationsEXT(post, &sli);
     }
-    if (cb->has_rasterization_samples && dev->vt.CmdSetRasterizationSamplesEXT) {
+    if (cb->reset.has_rasterization_samples && dev->vt.CmdSetRasterizationSamplesEXT) {
         dev->vt.CmdSetRasterizationSamplesEXT(post, cb->rasterization_samples);
     }
-    if (cb->has_polygon_mode && dev->vt.CmdSetPolygonModeEXT) {
+    if (cb->reset.has_polygon_mode && dev->vt.CmdSetPolygonModeEXT) {
         dev->vt.CmdSetPolygonModeEXT(post, cb->polygon_mode);
     }
-    if (cb->has_alpha_to_coverage_enable && dev->vt.CmdSetAlphaToCoverageEnableEXT) {
+    if (cb->reset.has_alpha_to_coverage_enable && dev->vt.CmdSetAlphaToCoverageEnableEXT) {
         dev->vt.CmdSetAlphaToCoverageEnableEXT(post, cb->alpha_to_coverage_enable);
     }
-    if (cb->color_blend_enable_mask != 0U && dev->vt.CmdSetColorBlendEnableEXT) {
+    if (cb->reset.color_blend_enable_mask != 0U && dev->vt.CmdSetColorBlendEnableEXT) {
         for (uint32_t i = 0; i < MAX_TRACKED_COLOR_ATTACHMENTS; ++i) {
-            if ((cb->color_blend_enable_mask & (1U << i)) != 0U) {
+            if ((cb->reset.color_blend_enable_mask & (1U << i)) != 0U) {
                 dev->vt.CmdSetColorBlendEnableEXT(post, i, 1U, &cb->color_blend_enables[i]);
             }
         }
     }
-    if (cb->color_blend_eq_mask != 0U && dev->vt.CmdSetColorBlendEquationEXT) {
+    if (cb->reset.color_blend_eq_mask != 0U && dev->vt.CmdSetColorBlendEquationEXT) {
         for (uint32_t i = 0; i < MAX_TRACKED_COLOR_ATTACHMENTS; ++i) {
-            if ((cb->color_blend_eq_mask & (1U << i)) != 0U) {
+            if ((cb->reset.color_blend_eq_mask & (1U << i)) != 0U) {
                 dev->vt.CmdSetColorBlendEquationEXT(post, i, 1U, &cb->color_blend_eqs[i]);
             }
         }
     }
-    if (cb->color_write_mask_mask != 0U && dev->vt.CmdSetColorWriteMaskEXT) {
+    if (cb->reset.color_write_mask_mask != 0U && dev->vt.CmdSetColorWriteMaskEXT) {
         for (uint32_t i = 0; i < MAX_TRACKED_COLOR_ATTACHMENTS; ++i) {
-            if ((cb->color_write_mask_mask & (1U << i)) != 0U) {
+            if ((cb->reset.color_write_mask_mask & (1U << i)) != 0U) {
                 dev->vt.CmdSetColorWriteMaskEXT(post, i, 1U, &cb->color_write_masks[i]);
             }
         }
     }
-    if (cb->has_fragment_shading_rate && dev->vt.CmdSetFragmentShadingRateKHR) {
+    if (cb->reset.has_fragment_shading_rate && dev->vt.CmdSetFragmentShadingRateKHR) {
         dev->vt.CmdSetFragmentShadingRateKHR(post, &cb->fragment_size, cb->fragment_combiner_ops);
     }
 
     cb->active_downstream_cmd = post;
+    cb->state_dirty = true;
     if (set_split_active) {
-        cb->split_active = true;
-        cb->split_post_has_cmds = false;
+        cb->reset.split_active = true;
+        cb->reset.split_post_has_cmds = false;
     }
     return true;
 }
 
 bool layer_try_begin_cmd_post_split(DeviceData *dev, TrackedCommandBuffer *cb) {
-    if (!cb || cb->split_active) {
+    if (!cb || cb->reset.split_active) {
         return false;
     }
     return layer_try_begin_split_into(dev, cb, cb->cmd, &cb->split_cmd_post, true);
 }
 
 bool layer_try_begin_mlfi_split(DeviceData *dev, TrackedCommandBuffer *cb, uint32_t split_idx) {
-    if (!cb || split_idx >= MLFI_MAX_SPLITS || cb->split_active) {
+    if (!cb || split_idx >= MLFI_MAX_SPLITS || cb->reset.split_active) {
         return false;
     }
     return layer_try_begin_split_into(
@@ -1756,9 +1728,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
     for (uint32_t s = 0U; s < CMD_BUF_LOCK_SHARDS; ++s) {
         pthread_rwlock_init(&dev->cmd_buf_locks[s], NULL);
     }
+    for (uint32_t s = 0U; s < IMAGE_LOCK_SHARDS; ++s) {
+        pthread_rwlock_init(&dev->image_locks[s], NULL);
+    }
     pthread_rwlock_init(&dev->desc_lock, NULL);
     pthread_rwlock_init(&dev->handle_lock, NULL);
     pthread_mutex_init(&dev->ane_lock, NULL);
+    atomic_store_explicit(&dev->cached_view_count, 0U, memory_order_relaxed);
     atomic_store_explicit(&dev->postpass_pipe_count, 0U, memory_order_relaxed);
     atomic_store_explicit(&dev->prepass_pipe_count, 0U, memory_order_relaxed);
     atomic_store_explicit(&dev->fast_prepass_orig_pipe, 0U, memory_order_relaxed);
@@ -2288,19 +2264,24 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyDevice(
                 pp = nx;
             }
             dev->postpass_pipes[b] = NULL;
+        }
+        atomic_store_explicit(&dev->postpass_pipe_count, 0U, memory_order_relaxed);
+        atomic_store_explicit(&dev->prepass_pipe_count, 0U, memory_order_relaxed);
+        atomic_store_explicit(&dev->fast_prepass_orig_pipe, 0U, memory_order_relaxed);
+        pthread_rwlock_unlock(&dev->handle_lock);
 
+        for (size_t b = 0; b < IMAGE_HASH_BUCKETS; ++b) {
+            size_t shard = b & (IMAGE_LOCK_SHARDS - 1U);
+            pthread_rwlock_wrlock(&dev->image_locks[shard]);
             TrackedImage *ti = dev->images[b];
+            dev->images[b] = NULL;
+            pthread_rwlock_unlock(&dev->image_locks[shard]);
             while (ti) {
                 TrackedImage *nx = ti->next;
                 free(ti);
                 ti = nx;
             }
-            dev->images[b] = NULL;
         }
-        atomic_store_explicit(&dev->postpass_pipe_count, 0U, memory_order_relaxed);
-    atomic_store_explicit(&dev->prepass_pipe_count, 0U, memory_order_relaxed);
-    atomic_store_explicit(&dev->fast_prepass_orig_pipe, 0U, memory_order_relaxed);
-        pthread_rwlock_unlock(&dev->handle_lock);
 
         pthread_rwlock_wrlock(&dev->desc_lock);
         for (size_t b = 0; b < HASH_BUCKETS; ++b) {
@@ -2315,7 +2296,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyDevice(
         pthread_rwlock_unlock(&dev->desc_lock);
 
         pthread_mutex_lock(&dev->cmd_pool_lock);
-        for (size_t b = 0; b < HASH_BUCKETS; ++b) {
+        for (size_t b = 0; b < CMD_BUF_HASH_BUCKETS; ++b) {
             size_t shard = b & (CMD_BUF_LOCK_SHARDS - 1U);
             pthread_rwlock_wrlock(&dev->cmd_buf_locks[shard]);
             TrackedCommandBuffer *cb = dev->cmd_bufs[b];
@@ -2337,20 +2318,22 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyDevice(
                         split_pools_to_destroy[split_pool_cnt++] = cb->split_pool;
                     }
                 }
-                if (cb->has_push_desc_sets) {
+                if (cb->has_push_desc_alloc || cb->has_push_desc_sets) {
                     layer_free_cmd_buf_push_desc_sets(cb);
                 }
                 free(cb);
                 cb = nx;
             }
         }
-        TrackedCommandPool *cp = dev->cmd_pools;
-        while (cp) {
-            TrackedCommandPool *nx = cp->next;
-            free(cp);
-            cp = nx;
+        for (size_t b = 0; b < CMD_POOL_HASH_BUCKETS; ++b) {
+            TrackedCommandPool *cp = dev->cmd_pools[b];
+            while (cp) {
+                TrackedCommandPool *nx = cp->next;
+                free(cp);
+                cp = nx;
+            }
+            dev->cmd_pools[b] = NULL;
         }
-        dev->cmd_pools = NULL;
         pthread_mutex_unlock(&dev->cmd_pool_lock);
         atomic_fetch_add_explicit(&g_cmd_buf_free_gen, 1ULL, memory_order_acq_rel);
 
@@ -2374,6 +2357,9 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyDevice(
         pthread_mutex_destroy(&dev->ane_lock);
         pthread_rwlock_destroy(&dev->handle_lock);
         pthread_rwlock_destroy(&dev->desc_lock);
+        for (uint32_t s = 0U; s < IMAGE_LOCK_SHARDS; ++s) {
+            pthread_rwlock_destroy(&dev->image_locks[s]);
+        }
         for (uint32_t s = 0U; s < CMD_BUF_LOCK_SHARDS; ++s) {
             pthread_rwlock_destroy(&dev->cmd_buf_locks[s]);
         }
@@ -2462,9 +2448,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateCommandPool(
         if (cp) {
             cp->pool = *pCommandPool;
             cp->queue_family_index = pCreateInfo->queueFamilyIndex;
+            size_t pb = (size_t)(hash_u64((uint64_t)(uintptr_t)cp->pool) & (CMD_POOL_HASH_BUCKETS - 1U));
             pthread_mutex_lock(&dev->cmd_pool_lock);
-            cp->next = dev->cmd_pools;
-            dev->cmd_pools = cp;
+            cp->next = dev->cmd_pools[pb];
+            dev->cmd_pools[pb] = cp;
             pthread_mutex_unlock(&dev->cmd_pool_lock);
         }
     }
@@ -2486,8 +2473,9 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyCommandPool(
         size_t sp_cap = 0U;
         TrackedCommandBuffer *to_free = NULL;
 
+        size_t pb = (size_t)(hash_u64((uint64_t)(uintptr_t)commandPool) & (CMD_POOL_HASH_BUCKETS - 1U));
         pthread_mutex_lock(&dev->cmd_pool_lock);
-        TrackedCommandPool **cp = &dev->cmd_pools;
+        TrackedCommandPool **cp = &dev->cmd_pools[pb];
         TrackedCommandPool *rm_pool = NULL;
         while (*cp) {
             if ((*cp)->pool == commandPool) {
@@ -2502,7 +2490,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyCommandPool(
             rm_pool->pool_head = NULL;
             while (cb) {
                 TrackedCommandBuffer *pool_nx = cb->pool_next;
-                size_t b = hash_u64((uint64_t)(uintptr_t)cb->cmd);
+                size_t b = (size_t)(hash_u64((uint64_t)(uintptr_t)cb->cmd) & (CMD_BUF_HASH_BUCKETS - 1U));
                 size_t shard = b & (CMD_BUF_LOCK_SHARDS - 1U);
                 pthread_rwlock_wrlock(&dev->cmd_buf_locks[shard]);
                 TrackedCommandBuffer **pp = &dev->cmd_bufs[b];
@@ -2544,7 +2532,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyCommandPool(
                         split_pools[sp_cnt++] = rm->split_pool;
                     }
                 }
-                if (rm->has_push_desc_sets) {
+                if (rm->has_push_desc_alloc || rm->has_push_desc_sets) {
                     layer_free_cmd_buf_push_desc_sets(rm);
                 }
                 free(rm);
@@ -2574,8 +2562,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkResetCommandPool(
     }
     VkResult res = dev->vt.ResetCommandPool(device, commandPool, flags);
     if (res == VK_SUCCESS) {
+        size_t pb = (size_t)(hash_u64((uint64_t)(uintptr_t)commandPool) & (CMD_POOL_HASH_BUCKETS - 1U));
         pthread_mutex_lock(&dev->cmd_pool_lock);
-        TrackedCommandPool *cp = dev->cmd_pools;
+        TrackedCommandPool *cp = dev->cmd_pools[pb];
         while (cp && cp->pool != commandPool) {
             cp = cp->next;
         }
@@ -2600,8 +2589,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkAllocateCommandBuffers(
     }
     VkResult res = dev->vt.AllocateCommandBuffers(device, pAllocateInfo, pCommandBuffers);
     if (res == VK_SUCCESS && pAllocateInfo && pCommandBuffers) {
+        size_t pb = (size_t)(hash_u64((uint64_t)(uintptr_t)pAllocateInfo->commandPool) & (CMD_POOL_HASH_BUCKETS - 1U));
         pthread_mutex_lock(&dev->cmd_pool_lock);
-        TrackedCommandPool *cp = dev->cmd_pools;
+        TrackedCommandPool *cp = dev->cmd_pools[pb];
         while (cp && cp->pool != pAllocateInfo->commandPool) {
             cp = cp->next;
         }
@@ -2624,7 +2614,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkAllocateCommandBuffers(
                     }
                     cp->pool_head = cb;
                 }
-                size_t b = hash_u64((uint64_t)(uintptr_t)cb->cmd);
+                size_t b = (size_t)(hash_u64((uint64_t)(uintptr_t)cb->cmd) & (CMD_BUF_HASH_BUCKETS - 1U));
                 size_t shard = b & (CMD_BUF_LOCK_SHARDS - 1U);
                 pthread_rwlock_wrlock(&dev->cmd_buf_locks[shard]);
                 cb->next = dev->cmd_bufs[b];
@@ -2659,7 +2649,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkFreeCommandBuffers(
             if (cmd == VK_NULL_HANDLE) {
                 continue;
             }
-            size_t b = hash_u64((uint64_t)(uintptr_t)cmd);
+            size_t b = (size_t)(hash_u64((uint64_t)(uintptr_t)cmd) & (CMD_BUF_HASH_BUCKETS - 1U));
             size_t shard = b & (CMD_BUF_LOCK_SHARDS - 1U);
             TrackedCommandBuffer *rm = NULL;
             pthread_rwlock_wrlock(&dev->cmd_buf_locks[shard]);
@@ -2712,7 +2702,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkFreeCommandBuffers(
                         split_pools[sp_cnt++] = rm->split_pool;
                     }
                 }
-                if (rm->has_push_desc_sets) {
+                if (rm->has_push_desc_alloc || rm->has_push_desc_sets) {
                     layer_free_cmd_buf_push_desc_sets(rm);
                 }
                 free(rm);
@@ -2742,7 +2732,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkBeginCommandBuffer(
     }
     if (cb) {
         reset_cmd_buf_state(cb);
-        cb->begin_flags = pBeginInfo ? pBeginInfo->flags : 0U;
+        cb->reset.begin_flags = pBeginInfo ? pBeginInfo->flags : 0U;
+        cb->state_dirty = true;
     }
     return dev->vt.BeginCommandBuffer(commandBuffer, pBeginInfo);
 }
@@ -2756,14 +2747,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkEndCommandBuffer(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     VkResult res = dev->vt.EndCommandBuffer(commandBuffer);
-    if (cb && cb->split_active && cb->split_cmd_post != VK_NULL_HANDLE) {
+    if (cb && cb->reset.split_active && cb->split_cmd_post != VK_NULL_HANDLE) {
         VkResult res_post = dev->vt.EndCommandBuffer(cb->split_cmd_post);
         if (res == VK_SUCCESS && res_post != VK_SUCCESS) {
             res = res_post;
         }
     }
-    if (cb && cb->mlfi_split_count > 0U) {
-        for (uint32_t k = 0; k < cb->mlfi_split_count; ++k) {
+    if (cb && cb->reset.mlfi_split_count > 0U) {
+        for (uint32_t k = 0; k < cb->reset.mlfi_split_count; ++k) {
             if (cb->mlfi_seg_cmds[k] != VK_NULL_HANDLE) {
                 VkResult rs = dev->vt.EndCommandBuffer(cb->mlfi_seg_cmds[k]);
                 if (res == VK_SUCCESS && rs != VK_SUCCESS) {
@@ -2893,11 +2884,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateImage(
             ti->aspect = aspect_for_format(pCreateInfo->format);
             ti->mip_levels = pCreateInfo->mipLevels;
             ti->array_layers = pCreateInfo->arrayLayers;
-            size_t b = hash_u64((uint64_t)(uintptr_t)ti->image);
-            pthread_rwlock_wrlock(&dev->handle_lock);
+            size_t b = (size_t)(hash_u64((uint64_t)(uintptr_t)ti->image) & (IMAGE_HASH_BUCKETS - 1U));
+            size_t shard = b & (IMAGE_LOCK_SHARDS - 1U);
+            pthread_rwlock_wrlock(&dev->image_locks[shard]);
             ti->next = dev->images[b];
             dev->images[b] = ti;
-            pthread_rwlock_unlock(&dev->handle_lock);
+            pthread_rwlock_unlock(&dev->image_locks[shard]);
         }
     }
     return res;
@@ -2913,11 +2905,12 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyImage(
         return;
     }
     if (image != VK_NULL_HANDLE) {
-        size_t b = hash_u64((uint64_t)(uintptr_t)image);
-        CachedImageView *views_to_destroy = NULL;
+        uint64_t h = hash_u64((uint64_t)(uintptr_t)image);
+        size_t ib = (size_t)(h & (IMAGE_HASH_BUCKETS - 1U));
+        size_t shard = ib & (IMAGE_LOCK_SHARDS - 1U);
 
-        pthread_rwlock_wrlock(&dev->handle_lock);
-        TrackedImage **tpp = &dev->images[b];
+        pthread_rwlock_wrlock(&dev->image_locks[shard]);
+        TrackedImage **tpp = &dev->images[ib];
         while (*tpp) {
             if ((*tpp)->image == image) {
                 TrackedImage *rm = *tpp;
@@ -2927,18 +2920,31 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyImage(
             }
             tpp = &(*tpp)->next;
         }
-        CachedImageView **vpp = &dev->cached_views[b];
-        while (*vpp) {
-            if ((*vpp)->image == image) {
-                CachedImageView *rm = *vpp;
-                *vpp = rm->next;
-                rm->next = views_to_destroy;
-                views_to_destroy = rm;
-            } else {
-                vpp = &(*vpp)->next;
+        pthread_rwlock_unlock(&dev->image_locks[shard]);
+
+        CachedImageView *views_to_destroy = NULL;
+        if (__builtin_expect(
+                atomic_load_explicit(&dev->cached_view_count, memory_order_acquire) != 0U, 0)) {
+            size_t vb = (size_t)(h & (HASH_BUCKETS - 1U));
+            uint32_t removed = 0U;
+            pthread_rwlock_wrlock(&dev->handle_lock);
+            CachedImageView **vpp = &dev->cached_views[vb];
+            while (*vpp) {
+                if ((*vpp)->image == image) {
+                    CachedImageView *rm = *vpp;
+                    *vpp = rm->next;
+                    rm->next = views_to_destroy;
+                    views_to_destroy = rm;
+                    removed++;
+                } else {
+                    vpp = &(*vpp)->next;
+                }
             }
+            if (removed > 0U) {
+                atomic_fetch_sub_explicit(&dev->cached_view_count, removed, memory_order_acq_rel);
+            }
+            pthread_rwlock_unlock(&dev->handle_lock);
         }
-        pthread_rwlock_unlock(&dev->handle_lock);
 
         while (views_to_destroy) {
             CachedImageView *nx = views_to_destroy->next;
@@ -2968,7 +2974,7 @@ VkPipeline layer_find_postpass_fast_pipeline_locked(
     if (!dev || orig_pipe == VK_NULL_HANDLE) {
         return VK_NULL_HANDLE;
     }
-    size_t b = hash_u64((uint64_t)(uintptr_t)orig_pipe);
+    size_t b = (size_t)(hash_u64((uint64_t)(uintptr_t)orig_pipe) & (HASH_BUCKETS - 1U));
     TrackedPostpassPipeline *it = dev->postpass_pipes[b];
     while (it) {
         if (it->orig_pipe == orig_pipe) {
@@ -3070,7 +3076,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateShaderModule(
                 ps->words = copy;
                 ps->word_count = word_count;
                 ps->is_prepass = is_pre;
-                size_t b = hash_u64((uint64_t)(uintptr_t)*pShaderModule);
+                size_t b = (size_t)(hash_u64((uint64_t)(uintptr_t)*pShaderModule) & (HASH_BUCKETS - 1U));
                 pthread_rwlock_wrlock(&dev->handle_lock);
                 ps->next = dev->postpass_shaders[b];
                 dev->postpass_shaders[b] = ps;
@@ -3094,7 +3100,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyShaderModule(
         return;
     }
     if (shaderModule != VK_NULL_HANDLE) {
-        size_t b = hash_u64((uint64_t)(uintptr_t)shaderModule);
+        size_t b = (size_t)(hash_u64((uint64_t)(uintptr_t)shaderModule) & (HASH_BUCKETS - 1U));
         pthread_rwlock_wrlock(&dev->handle_lock);
         TrackedPostpassShader **pp = &dev->postpass_shaders[b];
         while (*pp) {
@@ -3166,7 +3172,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateComputePipelines(
         bool is_prepass = false;
 
         if (ci->stage.module != VK_NULL_HANDLE) {
-            size_t b = hash_u64((uint64_t)(uintptr_t)ci->stage.module);
+            size_t b = (size_t)(hash_u64((uint64_t)(uintptr_t)ci->stage.module) & (HASH_BUCKETS - 1U));
             pthread_rwlock_rdlock(&dev->handle_lock);
             TrackedPostpassShader *ps = dev->postpass_shaders[b];
             while (ps) {
@@ -3271,7 +3277,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateComputePipelines(
                                        ? TRACKED_COMPANION_PREPASS_FP8
                                        : (stats.is_fp8_cmat ? TRACKED_COMPANION_POSTPASS_FP8
                                                             : TRACKED_COMPANION_POSTPASS_INT8);
-                        size_t b = hash_u64((uint64_t)(uintptr_t)pPipelines[i]);
+                        size_t b = (size_t)(hash_u64((uint64_t)(uintptr_t)pPipelines[i]) & (HASH_BUCKETS - 1U));
                         pthread_rwlock_wrlock(&dev->handle_lock);
                         tp->next = dev->postpass_pipes[b];
                         dev->postpass_pipes[b] = tp;
@@ -3326,7 +3332,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyPipeline(
     }
     VkPipeline fast_to_destroy = VK_NULL_HANDLE;
     if (pipeline != VK_NULL_HANDLE) {
-        size_t b = hash_u64((uint64_t)(uintptr_t)pipeline);
+        size_t b = (size_t)(hash_u64((uint64_t)(uintptr_t)pipeline) & (HASH_BUCKETS - 1U));
         pthread_rwlock_wrlock(&dev->handle_lock);
         TrackedPostpassPipeline **pp = &dev->postpass_pipes[b];
         while (*pp) {
@@ -3371,6 +3377,9 @@ static inline DeviceData *resolve_cmd_state(VkCommandBuffer cmd, TrackedCommandB
         *out_cb = cb;
     }
     if (__builtin_expect(cb != NULL, 1)) {
+        if (__builtin_expect(!cb->state_dirty, 0)) {
+            cb->state_dirty = true;
+        }
         *out_dst = cb->active_downstream_cmd;
         return cb->dev;
     }
@@ -3382,13 +3391,13 @@ static inline DeviceData *mark_cmd_recorded(VkCommandBuffer cmd, VkCommandBuffer
     TrackedCommandBuffer *cb = NULL;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, out_dst);
     if (__builtin_expect(cb != NULL, 1)) {
-        if (__builtin_expect(cb->split_active, 0)) {
-            cb->split_post_has_cmds = true;
-        } else if (__builtin_expect(cb->has_sentinel, 0)) {
-            cb->after_sentinel = true;
+        if (__builtin_expect(cb->reset.split_active, 0)) {
+            cb->reset.split_post_has_cmds = true;
+        } else if (__builtin_expect(cb->reset.has_sentinel, 0)) {
+            cb->reset.after_sentinel = true;
         }
-        if (__builtin_expect(!cb->has_prior_cmds, 0)) {
-            cb->has_prior_cmds = true;
+        if (__builtin_expect(!cb->reset.has_prior_cmds, 0)) {
+            cb->reset.has_prior_cmds = true;
         }
     }
     return dev;
@@ -3413,9 +3422,9 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBindPipeline(
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
         uint32_t bpi = bind_point_index(pipelineBindPoint);
         if (bpi < 2U) {
-            cb->bound_pipelines[bpi] = pipeline;
+            cb->reset.bound_pipelines[bpi] = pipeline;
         } else if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
-            cb->bound_pipelines[2] = pipeline;
+            cb->reset.bound_pipelines[2] = pipeline;
         }
     }
     if (dev && dev->vt.CmdBindPipeline) {
@@ -3433,8 +3442,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdPushDescriptorSetWithTemplate(
     if (!dev) {
         return;
     }
-    if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cb->split_active) {
-        cb->has_unreplayable_state = true;
+    if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cb->reset.split_active) {
+        cb->reset.has_unreplayable_state = true;
     }
     if (dev->vt.CmdPushDescriptorSetWithTemplate) {
         dev->vt.CmdPushDescriptorSetWithTemplate(dst, descriptorUpdateTemplate, layout, set, pData);
@@ -3453,8 +3462,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdPushDescriptorSetWithTemplateKHR(
     if (!dev) {
         return;
     }
-    if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cb->split_active) {
-        cb->has_unreplayable_state = true;
+    if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cb->reset.split_active) {
+        cb->reset.has_unreplayable_state = true;
     }
     if (dev->vt.CmdPushDescriptorSetWithTemplateKHR) {
         dev->vt.CmdPushDescriptorSetWithTemplateKHR(dst, descriptorUpdateTemplate, layout, set, pData);
@@ -3471,8 +3480,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBindDescriptorBuffersEXT(
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && pBindingInfos) {
         uint32_t cnt = (bufferCount > MAX_TRACKED_DESC_BUFS) ? MAX_TRACKED_DESC_BUFS : bufferCount;
-        cb->has_desc_buffers = (cnt > 0U);
-        cb->desc_buffer_count = cnt;
+        cb->reset.has_desc_buffers = (cnt > 0U);
+        cb->reset.desc_buffer_count = cnt;
         for (uint32_t i = 0; i < cnt; ++i) {
             cb->desc_buffers[i] = pBindingInfos[i];
             cb->desc_buffers[i].pNext = NULL;
@@ -3494,8 +3503,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetDescriptorBufferOffsetsEXT(
         uint32_t bpi = bind_point_index(pipelineBindPoint);
         if (bpi < 2U && setCount > 0U) {
             uint32_t cnt = (setCount > MAX_TRACKED_SETS) ? MAX_TRACKED_SETS : setCount;
-            uint32_t slot = cb->db_offset_count[bpi];
-            for (uint32_t i = 0; i < cb->db_offset_count[bpi]; ++i) {
+            uint32_t slot = cb->reset.db_offset_count[bpi];
+            for (uint32_t i = 0; i < cb->reset.db_offset_count[bpi]; ++i) {
                 if (cb->db_offsets[bpi][i].first_set == firstSet &&
                     cb->db_offsets[bpi][i].set_count == cnt) {
                     slot = i;
@@ -3506,8 +3515,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetDescriptorBufferOffsetsEXT(
                 memmove(&cb->db_offsets[bpi][0], &cb->db_offsets[bpi][1],
                         (MAX_TRACKED_DB_OFFS - 1U) * sizeof(cb->db_offsets[bpi][0]));
                 slot = MAX_TRACKED_DB_OFFS - 1U;
-            } else if (slot == cb->db_offset_count[bpi]) {
-                cb->db_offset_count[bpi]++;
+            } else if (slot == cb->reset.db_offset_count[bpi]) {
+                cb->reset.db_offset_count[bpi]++;
             }
             TrackedDescBufOffsets *r = &cb->db_offsets[bpi][slot];
             r->layout = layout;
@@ -3517,8 +3526,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetDescriptorBufferOffsetsEXT(
                 r->buffer_indices[i] = pBufferIndices[i];
                 r->offsets[i] = pOffsets[i];
             }
-        } else if (bpi >= 2U && !cb->split_active) {
-            cb->has_unreplayable_state = true;
+        } else if (bpi >= 2U && !cb->reset.split_active) {
+            cb->reset.has_unreplayable_state = true;
         }
     }
     if (dev && dev->vt.CmdSetDescriptorBufferOffsetsEXT) {
@@ -3536,8 +3545,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBindDescriptorBufferEmbeddedSampler
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
         uint32_t bpi = bind_point_index(pipelineBindPoint);
         if (bpi < 2U) {
-            uint32_t slot = cb->emb_sampler_count[bpi];
-            for (uint32_t i = 0; i < cb->emb_sampler_count[bpi]; ++i) {
+            uint32_t slot = cb->reset.emb_sampler_count[bpi];
+            for (uint32_t i = 0; i < cb->reset.emb_sampler_count[bpi]; ++i) {
                 if (cb->emb_samplers[bpi][i].set == set) {
                     slot = i;
                     break;
@@ -3547,13 +3556,13 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBindDescriptorBufferEmbeddedSampler
                 memmove(&cb->emb_samplers[bpi][0], &cb->emb_samplers[bpi][1],
                         (MAX_TRACKED_DB_OFFS - 1U) * sizeof(cb->emb_samplers[bpi][0]));
                 slot = MAX_TRACKED_DB_OFFS - 1U;
-            } else if (slot == cb->emb_sampler_count[bpi]) {
-                cb->emb_sampler_count[bpi]++;
+            } else if (slot == cb->reset.emb_sampler_count[bpi]) {
+                cb->reset.emb_sampler_count[bpi]++;
             }
             cb->emb_samplers[bpi][slot].layout = layout;
             cb->emb_samplers[bpi][slot].set = set;
-        } else if (!cb->split_active) {
-            cb->has_unreplayable_state = true;
+        } else if (!cb->reset.split_active) {
+            cb->reset.has_unreplayable_state = true;
         }
     }
     if (dev && dev->vt.CmdBindDescriptorBufferEmbeddedSamplersEXT) {
@@ -3568,7 +3577,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBindResourceHeapEXT(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && pBindInfo) {
-        cb->has_resource_heap = true;
+        cb->reset.has_resource_heap = true;
         cb->resource_heap = *pBindInfo;
         cb->resource_heap.pNext = NULL;
     }
@@ -3584,7 +3593,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBindSamplerHeapEXT(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && pBindInfo) {
-        cb->has_sampler_heap = true;
+        cb->reset.has_sampler_heap = true;
         cb->sampler_heap = *pBindInfo;
         cb->sampler_heap.pNext = NULL;
     }
@@ -3604,7 +3613,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBindVertexBuffers(
         for (uint32_t i = 0; i < bindingCount; ++i) {
             uint32_t idx = firstBinding + i;
             if (idx < MAX_TRACKED_VBS) {
-                cb->vb_bound_mask |= (1U << idx);
+                cb->reset.vb_bound_mask |= (1U << idx);
                 cb->vb_buffers[idx] = pBuffers[i];
                 cb->vb_offsets[idx] = pOffsets[i];
                 cb->vb_has_sizes[idx] = false;
@@ -3629,7 +3638,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBindVertexBuffers2(
         for (uint32_t i = 0; i < bindingCount; ++i) {
             uint32_t idx = firstBinding + i;
             if (idx < MAX_TRACKED_VBS) {
-                cb->vb_bound_mask |= (1U << idx);
+                cb->reset.vb_bound_mask |= (1U << idx);
                 cb->vb_buffers[idx] = pBuffers[i];
                 cb->vb_offsets[idx] = pOffsets[i];
                 cb->vb_has_sizes[idx] = (pSizes != NULL);
@@ -3651,7 +3660,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBindIndexBuffer(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_index_buffer = true;
+        cb->reset.has_index_buffer = true;
         cb->ib_buffer = buffer;
         cb->ib_offset = offset;
         cb->ib_size = 0U;
@@ -3670,7 +3679,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBindIndexBuffer2(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_index_buffer = true;
+        cb->reset.has_index_buffer = true;
         cb->ib_buffer = buffer;
         cb->ib_offset = offset;
         cb->ib_size = size;
@@ -3689,14 +3698,14 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetViewport(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && pViewports) {
-        cb->has_viewports = true;
-        cb->viewports_with_count = false;
+        cb->reset.has_viewports = true;
+        cb->reset.viewports_with_count = false;
         for (uint32_t i = 0; i < viewportCount; ++i) {
             uint32_t idx = firstViewport + i;
             if (idx < MAX_TRACKED_VIEWPORTS) {
                 cb->viewports[idx] = pViewports[i];
-                if (idx + 1U > cb->viewport_count) {
-                    cb->viewport_count = idx + 1U;
+                if (idx + 1U > cb->reset.viewport_count) {
+                    cb->reset.viewport_count = idx + 1U;
                 }
             }
         }
@@ -3714,9 +3723,9 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetViewportWithCount(
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && pViewports) {
         uint32_t cnt = (viewportCount > MAX_TRACKED_VIEWPORTS) ? MAX_TRACKED_VIEWPORTS : viewportCount;
-        cb->has_viewports = (cnt > 0U);
-        cb->viewports_with_count = true;
-        cb->viewport_count = cnt;
+        cb->reset.has_viewports = (cnt > 0U);
+        cb->reset.viewports_with_count = true;
+        cb->reset.viewport_count = cnt;
         for (uint32_t i = 0; i < cnt; ++i) {
             cb->viewports[i] = pViewports[i];
         }
@@ -3733,14 +3742,14 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetScissor(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && pScissors) {
-        cb->has_scissors = true;
-        cb->scissors_with_count = false;
+        cb->reset.has_scissors = true;
+        cb->reset.scissors_with_count = false;
         for (uint32_t i = 0; i < scissorCount; ++i) {
             uint32_t idx = firstScissor + i;
             if (idx < MAX_TRACKED_VIEWPORTS) {
                 cb->scissors[idx] = pScissors[i];
-                if (idx + 1U > cb->scissor_count) {
-                    cb->scissor_count = idx + 1U;
+                if (idx + 1U > cb->reset.scissor_count) {
+                    cb->reset.scissor_count = idx + 1U;
                 }
             }
         }
@@ -3758,9 +3767,9 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetScissorWithCount(
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && pScissors) {
         uint32_t cnt = (scissorCount > MAX_TRACKED_VIEWPORTS) ? MAX_TRACKED_VIEWPORTS : scissorCount;
-        cb->has_scissors = (cnt > 0U);
-        cb->scissors_with_count = true;
-        cb->scissor_count = cnt;
+        cb->reset.has_scissors = (cnt > 0U);
+        cb->reset.scissors_with_count = true;
+        cb->reset.scissor_count = cnt;
         for (uint32_t i = 0; i < cnt; ++i) {
             cb->scissors[i] = pScissors[i];
         }
@@ -3777,7 +3786,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetBlendConstants(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && blendConstants) {
-        cb->has_blend_constants = true;
+        cb->reset.has_blend_constants = true;
         memcpy(cb->blend_constants, blendConstants, sizeof(cb->blend_constants));
     }
     if (dev && dev->vt.CmdSetBlendConstants) {
@@ -3792,7 +3801,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetDepthBias(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_depth_bias = true;
+        cb->reset.has_depth_bias = true;
         cb->depth_bias_const = depthBiasConstantFactor;
         cb->depth_bias_clamp = depthBiasClamp;
         cb->depth_bias_slope = depthBiasSlopeFactor;
@@ -3809,7 +3818,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetDepthBias2EXT(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && pDepthBiasInfo) {
-        cb->has_depth_bias = true;
+        cb->reset.has_depth_bias = true;
         cb->depth_bias_const = pDepthBiasInfo->depthBiasConstantFactor;
         cb->depth_bias_clamp = pDepthBiasInfo->depthBiasClamp;
         cb->depth_bias_slope = pDepthBiasInfo->depthBiasSlopeFactor;
@@ -3826,7 +3835,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetDepthBiasEnable(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_depth_bias_enable = true;
+        cb->reset.has_depth_bias_enable = true;
         cb->depth_bias_enable = depthBiasEnable;
     }
     if (dev && dev->vt.CmdSetDepthBiasEnable) {
@@ -3841,7 +3850,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetDepthBounds(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_depth_bounds = true;
+        cb->reset.has_depth_bounds = true;
         cb->min_depth_bounds = minDepthBounds;
         cb->max_depth_bounds = maxDepthBounds;
     }
@@ -3857,7 +3866,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetDepthTestEnable(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_depth_test_enable = true;
+        cb->reset.has_depth_test_enable = true;
         cb->depth_test_enable = depthTestEnable;
     }
     if (dev && dev->vt.CmdSetDepthTestEnable) {
@@ -3872,7 +3881,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetDepthWriteEnable(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_depth_write_enable = true;
+        cb->reset.has_depth_write_enable = true;
         cb->depth_write_enable = depthWriteEnable;
     }
     if (dev && dev->vt.CmdSetDepthWriteEnable) {
@@ -3887,7 +3896,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetDepthCompareOp(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_depth_compare_op = true;
+        cb->reset.has_depth_compare_op = true;
         cb->depth_compare_op = depthCompareOp;
     }
     if (dev && dev->vt.CmdSetDepthCompareOp) {
@@ -3902,7 +3911,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetDepthBoundsTestEnable(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_depth_bounds_test_enable = true;
+        cb->reset.has_depth_bounds_test_enable = true;
         cb->depth_bounds_test_enable = depthBoundsTestEnable;
     }
     if (dev && dev->vt.CmdSetDepthBoundsTestEnable) {
@@ -3917,7 +3926,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetStencilTestEnable(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_stencil_test_enable = true;
+        cb->reset.has_stencil_test_enable = true;
         cb->stencil_test_enable = stencilTestEnable;
     }
     if (dev && dev->vt.CmdSetStencilTestEnable) {
@@ -3934,14 +3943,14 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetStencilOp(
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
         if ((faceMask & VK_STENCIL_FACE_FRONT_BIT) != 0U) {
-            cb->has_stencil_op[0] = true;
+            cb->reset.has_stencil_op[0] = true;
             cb->stencil_fail_op[0] = failOp;
             cb->stencil_pass_op[0] = passOp;
             cb->stencil_depth_fail_op[0] = depthFailOp;
             cb->stencil_compare_op[0] = compareOp;
         }
         if ((faceMask & VK_STENCIL_FACE_BACK_BIT) != 0U) {
-            cb->has_stencil_op[1] = true;
+            cb->reset.has_stencil_op[1] = true;
             cb->stencil_fail_op[1] = failOp;
             cb->stencil_pass_op[1] = passOp;
             cb->stencil_depth_fail_op[1] = depthFailOp;
@@ -3961,11 +3970,11 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetStencilCompareMask(
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
         if ((faceMask & VK_STENCIL_FACE_FRONT_BIT) != 0U) {
-            cb->has_stencil_compare_mask[0] = true;
+            cb->reset.has_stencil_compare_mask[0] = true;
             cb->stencil_compare_mask[0] = compareMask;
         }
         if ((faceMask & VK_STENCIL_FACE_BACK_BIT) != 0U) {
-            cb->has_stencil_compare_mask[1] = true;
+            cb->reset.has_stencil_compare_mask[1] = true;
             cb->stencil_compare_mask[1] = compareMask;
         }
     }
@@ -3982,11 +3991,11 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetStencilReference(
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
         if ((faceMask & VK_STENCIL_FACE_FRONT_BIT) != 0U) {
-            cb->has_stencil_ref[0] = true;
+            cb->reset.has_stencil_ref[0] = true;
             cb->stencil_ref[0] = reference;
         }
         if ((faceMask & VK_STENCIL_FACE_BACK_BIT) != 0U) {
-            cb->has_stencil_ref[1] = true;
+            cb->reset.has_stencil_ref[1] = true;
             cb->stencil_ref[1] = reference;
         }
     }
@@ -4003,11 +4012,11 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetStencilWriteMask(
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
         if ((faceMask & VK_STENCIL_FACE_FRONT_BIT) != 0U) {
-            cb->has_stencil_write_mask[0] = true;
+            cb->reset.has_stencil_write_mask[0] = true;
             cb->stencil_write_mask[0] = writeMask;
         }
         if ((faceMask & VK_STENCIL_FACE_BACK_BIT) != 0U) {
-            cb->has_stencil_write_mask[1] = true;
+            cb->reset.has_stencil_write_mask[1] = true;
             cb->stencil_write_mask[1] = writeMask;
         }
     }
@@ -4023,7 +4032,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetCullMode(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_cull_mode = true;
+        cb->reset.has_cull_mode = true;
         cb->cull_mode = cullMode;
     }
     if (dev && dev->vt.CmdSetCullMode) {
@@ -4038,7 +4047,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetFrontFace(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_front_face = true;
+        cb->reset.has_front_face = true;
         cb->front_face = frontFace;
     }
     if (dev && dev->vt.CmdSetFrontFace) {
@@ -4053,7 +4062,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetPrimitiveTopology(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_prim_topology = true;
+        cb->reset.has_prim_topology = true;
         cb->prim_topology = primitiveTopology;
     }
     if (dev && dev->vt.CmdSetPrimitiveTopology) {
@@ -4068,7 +4077,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetPrimitiveRestartEnable(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_prim_restart_enable = true;
+        cb->reset.has_prim_restart_enable = true;
         cb->prim_restart_enable = primitiveRestartEnable;
     }
     if (dev && dev->vt.CmdSetPrimitiveRestartEnable) {
@@ -4083,7 +4092,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetRasterizerDiscardEnable(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_rasterizer_discard_enable = true;
+        cb->reset.has_rasterizer_discard_enable = true;
         cb->rasterizer_discard_enable = rasterizerDiscardEnable;
     }
     if (dev && dev->vt.CmdSetRasterizerDiscardEnable) {
@@ -4098,7 +4107,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetPatchControlPointsEXT(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_patch_ctrl_pts = true;
+        cb->reset.has_patch_ctrl_pts = true;
         cb->patch_ctrl_pts = patchControlPoints;
     }
     if (dev && dev->vt.CmdSetPatchControlPointsEXT) {
@@ -4113,7 +4122,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetLogicOpEXT(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_logic_op = true;
+        cb->reset.has_logic_op = true;
         cb->logic_op = logicOp;
     }
     if (dev && dev->vt.CmdSetLogicOpEXT) {
@@ -4131,8 +4140,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetColorWriteEnableEXT(
         uint32_t cnt = (attachmentCount > MAX_TRACKED_COLOR_ATTACHMENTS)
                            ? MAX_TRACKED_COLOR_ATTACHMENTS
                            : attachmentCount;
-        cb->has_color_write_enable = (cnt > 0U);
-        cb->color_write_enable_count = cnt;
+        cb->reset.has_color_write_enable = (cnt > 0U);
+        cb->reset.color_write_enable_count = cnt;
         for (uint32_t i = 0; i < cnt; ++i) {
             cb->color_write_enables[i] = pColorWriteEnables[i];
         }
@@ -4153,20 +4162,20 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetVertexInputEXT(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_vertex_input = true;
+        cb->reset.has_vertex_input = true;
         uint32_t bcnt = (vertexBindingDescriptionCount > MAX_TRACKED_VBS)
                             ? MAX_TRACKED_VBS
                             : vertexBindingDescriptionCount;
-        cb->vi_binding_count = pVertexBindingDescriptions ? bcnt : 0U;
-        for (uint32_t i = 0; i < cb->vi_binding_count; ++i) {
+        cb->reset.vi_binding_count = pVertexBindingDescriptions ? bcnt : 0U;
+        for (uint32_t i = 0; i < cb->reset.vi_binding_count; ++i) {
             cb->vi_bindings[i] = pVertexBindingDescriptions[i];
             cb->vi_bindings[i].pNext = NULL;
         }
         uint32_t acnt = (vertexAttributeDescriptionCount > MAX_TRACKED_VERTEX_ATTRIBS)
                             ? MAX_TRACKED_VERTEX_ATTRIBS
                             : vertexAttributeDescriptionCount;
-        cb->vi_attrib_count = pVertexAttributeDescriptions ? acnt : 0U;
-        for (uint32_t i = 0; i < cb->vi_attrib_count; ++i) {
+        cb->reset.vi_attrib_count = pVertexAttributeDescriptions ? acnt : 0U;
+        for (uint32_t i = 0; i < cb->reset.vi_attrib_count; ++i) {
             cb->vi_attribs[i] = pVertexAttributeDescriptions[i];
             cb->vi_attribs[i].pNext = NULL;
         }
@@ -4185,7 +4194,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetSampleLocationsEXT(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && pSampleLocationsInfo) {
-        cb->has_sample_locations = true;
+        cb->reset.has_sample_locations = true;
         cb->sample_locations_info = *pSampleLocationsInfo;
         cb->sample_locations_info.pNext = NULL;
         uint32_t cnt = (pSampleLocationsInfo->sampleLocationsCount > MAX_TRACKED_SAMPLE_LOCS)
@@ -4213,7 +4222,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetRasterizationSamplesEXT(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_rasterization_samples = true;
+        cb->reset.has_rasterization_samples = true;
         cb->rasterization_samples = rasterizationSamples;
     }
     if (dev && dev->vt.CmdSetRasterizationSamplesEXT) {
@@ -4228,7 +4237,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetPolygonModeEXT(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_polygon_mode = true;
+        cb->reset.has_polygon_mode = true;
         cb->polygon_mode = polygonMode;
     }
     if (dev && dev->vt.CmdSetPolygonModeEXT) {
@@ -4243,7 +4252,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetAlphaToCoverageEnableEXT(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-        cb->has_alpha_to_coverage_enable = true;
+        cb->reset.has_alpha_to_coverage_enable = true;
         cb->alpha_to_coverage_enable = alphaToCoverageEnable;
     }
     if (dev && dev->vt.CmdSetAlphaToCoverageEnableEXT) {
@@ -4262,7 +4271,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetColorBlendEnableEXT(
         for (uint32_t i = 0; i < attachmentCount; ++i) {
             uint32_t idx = firstAttachment + i;
             if (idx < MAX_TRACKED_COLOR_ATTACHMENTS) {
-                cb->color_blend_enable_mask |= (1U << idx);
+                cb->reset.color_blend_enable_mask |= (1U << idx);
                 cb->color_blend_enables[idx] = pColorBlendEnables[i];
             }
         }
@@ -4283,7 +4292,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetColorBlendEquationEXT(
         for (uint32_t i = 0; i < attachmentCount; ++i) {
             uint32_t idx = firstAttachment + i;
             if (idx < MAX_TRACKED_COLOR_ATTACHMENTS) {
-                cb->color_blend_eq_mask |= (1U << idx);
+                cb->reset.color_blend_eq_mask |= (1U << idx);
                 cb->color_blend_eqs[idx] = pColorBlendEquations[i];
             }
         }
@@ -4304,7 +4313,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetColorWriteMaskEXT(
         for (uint32_t i = 0; i < attachmentCount; ++i) {
             uint32_t idx = firstAttachment + i;
             if (idx < MAX_TRACKED_COLOR_ATTACHMENTS) {
-                cb->color_write_mask_mask |= (1U << idx);
+                cb->reset.color_write_mask_mask |= (1U << idx);
                 cb->color_write_masks[idx] = pColorWriteMasks[i];
             }
         }
@@ -4322,7 +4331,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdSetFragmentShadingRateKHR(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && pFragmentSize && combinerOps) {
-        cb->has_fragment_shading_rate = true;
+        cb->reset.has_fragment_shading_rate = true;
         cb->fragment_size = *pFragmentSize;
         cb->fragment_combiner_ops[0] = combinerOps[0];
         cb->fragment_combiner_ops[1] = combinerOps[1];
@@ -4343,7 +4352,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBindTransformFeedbackBuffersEXT(
         for (uint32_t i = 0; i < bindingCount; ++i) {
             uint32_t idx = firstBinding + i;
             if (idx < MAX_TRACKED_XFB_BUFS) {
-                cb->xfb_bound_mask |= (1U << idx);
+                cb->reset.xfb_bound_mask |= (1U << idx);
                 cb->xfb_buffers[idx] = pBuffers[i];
                 cb->xfb_offsets[idx] = pOffsets[i];
                 cb->xfb_has_sizes[idx] = (pSizes != NULL);
@@ -4365,10 +4374,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBeginTransformFeedbackEXT(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb) {
-        cb->active_xfb_depth++;
-        if (cb->split_active) cb->split_post_has_cmds = true;
-        else if (cb->has_sentinel) cb->after_sentinel = true;
-        cb->has_prior_cmds = true;
+        cb->reset.active_xfb_depth++;
+        if (cb->reset.split_active) cb->reset.split_post_has_cmds = true;
+        else if (cb->reset.has_sentinel) cb->reset.after_sentinel = true;
+        cb->reset.has_prior_cmds = true;
     }
     if (dev && dev->vt.CmdBeginTransformFeedbackEXT) {
         dev->vt.CmdBeginTransformFeedbackEXT(
@@ -4384,10 +4393,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdEndTransformFeedbackEXT(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb) {
-        if (cb->active_xfb_depth > 0U) cb->active_xfb_depth--;
-        if (cb->split_active) cb->split_post_has_cmds = true;
-        else if (cb->has_sentinel) cb->after_sentinel = true;
-        cb->has_prior_cmds = true;
+        if (cb->reset.active_xfb_depth > 0U) cb->reset.active_xfb_depth--;
+        if (cb->reset.split_active) cb->reset.split_post_has_cmds = true;
+        else if (cb->reset.has_sentinel) cb->reset.after_sentinel = true;
+        cb->reset.has_prior_cmds = true;
     }
     if (dev && dev->vt.CmdEndTransformFeedbackEXT) {
         dev->vt.CmdEndTransformFeedbackEXT(
@@ -4541,14 +4550,14 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBeginDebugUtilsLabelEXT(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && pLabelInfo) {
-        if (cb->label_depth < MAX_TRACKED_LABELS) {
-            TrackedDebugLabel *slot = &cb->label_stack[cb->label_depth];
+        if (cb->reset.label_depth < MAX_TRACKED_LABELS) {
+            TrackedDebugLabel *slot = &cb->label_stack[cb->reset.label_depth];
             memset(slot, 0, sizeof(*slot));
             if (pLabelInfo->pLabelName) {
                 snprintf(slot->name, sizeof(slot->name), "%s", pLabelInfo->pLabelName);
             }
             memcpy(slot->color, pLabelInfo->color, sizeof(slot->color));
-            cb->label_depth++;
+            cb->reset.label_depth++;
         }
     }
     if (dev && dev->vt.CmdBeginDebugUtilsLabelEXT) {
@@ -4560,8 +4569,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdEndDebugUtilsLabelEXT(VkCommandBuff
     TrackedCommandBuffer *cb = NULL;
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
-    if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && cb->label_depth > 0U) {
-        cb->label_depth--;
+    if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && cb->reset.label_depth > 0U) {
+        cb->reset.label_depth--;
     }
     if (dev && dev->vt.CmdEndDebugUtilsLabelEXT) {
         dev->vt.CmdEndDebugUtilsLabelEXT(dst);
@@ -4977,10 +4986,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBeginRenderPass(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb) {
-        cb->active_render_pass++;
-        if (cb->split_active) cb->split_post_has_cmds = true;
-        else if (cb->has_sentinel) cb->after_sentinel = true;
-        cb->has_prior_cmds = true;
+        cb->reset.active_render_pass++;
+        if (cb->reset.split_active) cb->reset.split_post_has_cmds = true;
+        else if (cb->reset.has_sentinel) cb->reset.after_sentinel = true;
+        cb->reset.has_prior_cmds = true;
     }
     if (dev && dev->vt.CmdBeginRenderPass) {
         dev->vt.CmdBeginRenderPass(dst, pInfo, contents);
@@ -4994,10 +5003,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBeginRenderPass2(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb) {
-        cb->active_render_pass++;
-        if (cb->split_active) cb->split_post_has_cmds = true;
-        else if (cb->has_sentinel) cb->after_sentinel = true;
-        cb->has_prior_cmds = true;
+        cb->reset.active_render_pass++;
+        if (cb->reset.split_active) cb->reset.split_post_has_cmds = true;
+        else if (cb->reset.has_sentinel) cb->reset.after_sentinel = true;
+        cb->reset.has_prior_cmds = true;
     }
     if (dev && dev->vt.CmdBeginRenderPass2) {
         dev->vt.CmdBeginRenderPass2(dst, pInfo, pSubpass);
@@ -5030,10 +5039,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdEndRenderPass(VkCommandBuffer cmd) 
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb) {
-        if (cb->active_render_pass > 0U) cb->active_render_pass--;
-        if (cb->split_active) cb->split_post_has_cmds = true;
-        else if (cb->has_sentinel) cb->after_sentinel = true;
-        cb->has_prior_cmds = true;
+        if (cb->reset.active_render_pass > 0U) cb->reset.active_render_pass--;
+        if (cb->reset.split_active) cb->reset.split_post_has_cmds = true;
+        else if (cb->reset.has_sentinel) cb->reset.after_sentinel = true;
+        cb->reset.has_prior_cmds = true;
     }
     if (dev && dev->vt.CmdEndRenderPass) {
         dev->vt.CmdEndRenderPass(dst);
@@ -5047,10 +5056,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdEndRenderPass2(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb) {
-        if (cb->active_render_pass > 0U) cb->active_render_pass--;
-        if (cb->split_active) cb->split_post_has_cmds = true;
-        else if (cb->has_sentinel) cb->after_sentinel = true;
-        cb->has_prior_cmds = true;
+        if (cb->reset.active_render_pass > 0U) cb->reset.active_render_pass--;
+        if (cb->reset.split_active) cb->reset.split_post_has_cmds = true;
+        else if (cb->reset.has_sentinel) cb->reset.after_sentinel = true;
+        cb->reset.has_prior_cmds = true;
     }
     if (dev && dev->vt.CmdEndRenderPass2) {
         dev->vt.CmdEndRenderPass2(dst, pSubpassEndInfo);
@@ -5064,10 +5073,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBeginRendering(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb) {
-        cb->active_render_pass++;
-        if (cb->split_active) cb->split_post_has_cmds = true;
-        else if (cb->has_sentinel) cb->after_sentinel = true;
-        cb->has_prior_cmds = true;
+        cb->reset.active_render_pass++;
+        if (cb->reset.split_active) cb->reset.split_post_has_cmds = true;
+        else if (cb->reset.has_sentinel) cb->reset.after_sentinel = true;
+        cb->reset.has_prior_cmds = true;
     }
     if (dev && dev->vt.CmdBeginRendering) {
         dev->vt.CmdBeginRendering(dst, pRenderingInfo);
@@ -5079,10 +5088,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdEndRendering(VkCommandBuffer cmd) {
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb) {
-        if (cb->active_render_pass > 0U) cb->active_render_pass--;
-        if (cb->split_active) cb->split_post_has_cmds = true;
-        else if (cb->has_sentinel) cb->after_sentinel = true;
-        cb->has_prior_cmds = true;
+        if (cb->reset.active_render_pass > 0U) cb->reset.active_render_pass--;
+        if (cb->reset.split_active) cb->reset.split_post_has_cmds = true;
+        else if (cb->reset.has_sentinel) cb->reset.after_sentinel = true;
+        cb->reset.has_prior_cmds = true;
     }
     if (dev && dev->vt.CmdEndRendering) {
         dev->vt.CmdEndRendering(dst);
@@ -5096,10 +5105,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBeginQuery(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb) {
-        cb->active_query_depth++;
-        if (cb->split_active) cb->split_post_has_cmds = true;
-        else if (cb->has_sentinel) cb->after_sentinel = true;
-        cb->has_prior_cmds = true;
+        cb->reset.active_query_depth++;
+        if (cb->reset.split_active) cb->reset.split_post_has_cmds = true;
+        else if (cb->reset.has_sentinel) cb->reset.after_sentinel = true;
+        cb->reset.has_prior_cmds = true;
     }
     if (dev && dev->vt.CmdBeginQuery) {
         dev->vt.CmdBeginQuery(dst, queryPool, query, flags);
@@ -5113,10 +5122,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdEndQuery(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb) {
-        if (cb->active_query_depth > 0U) cb->active_query_depth--;
-        if (cb->split_active) cb->split_post_has_cmds = true;
-        else if (cb->has_sentinel) cb->after_sentinel = true;
-        cb->has_prior_cmds = true;
+        if (cb->reset.active_query_depth > 0U) cb->reset.active_query_depth--;
+        if (cb->reset.split_active) cb->reset.split_post_has_cmds = true;
+        else if (cb->reset.has_sentinel) cb->reset.after_sentinel = true;
+        cb->reset.has_prior_cmds = true;
     }
     if (dev && dev->vt.CmdEndQuery) {
         dev->vt.CmdEndQuery(dst, queryPool, query);
@@ -5130,10 +5139,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBeginQueryIndexedEXT(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb) {
-        cb->active_query_depth++;
-        if (cb->split_active) cb->split_post_has_cmds = true;
-        else if (cb->has_sentinel) cb->after_sentinel = true;
-        cb->has_prior_cmds = true;
+        cb->reset.active_query_depth++;
+        if (cb->reset.split_active) cb->reset.split_post_has_cmds = true;
+        else if (cb->reset.has_sentinel) cb->reset.after_sentinel = true;
+        cb->reset.has_prior_cmds = true;
     }
     if (dev && dev->vt.CmdBeginQueryIndexedEXT) {
         dev->vt.CmdBeginQueryIndexedEXT(dst, queryPool, query, flags, index);
@@ -5147,10 +5156,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdEndQueryIndexedEXT(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb) {
-        if (cb->active_query_depth > 0U) cb->active_query_depth--;
-        if (cb->split_active) cb->split_post_has_cmds = true;
-        else if (cb->has_sentinel) cb->after_sentinel = true;
-        cb->has_prior_cmds = true;
+        if (cb->reset.active_query_depth > 0U) cb->reset.active_query_depth--;
+        if (cb->reset.split_active) cb->reset.split_post_has_cmds = true;
+        else if (cb->reset.has_sentinel) cb->reset.after_sentinel = true;
+        cb->reset.has_prior_cmds = true;
     }
     if (dev && dev->vt.CmdEndQueryIndexedEXT) {
         dev->vt.CmdEndQueryIndexedEXT(dst, queryPool, query, index);
@@ -5206,10 +5215,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdBeginConditionalRenderingEXT(
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb) {
-        cb->active_cond_render_depth++;
-        if (cb->split_active) cb->split_post_has_cmds = true;
-        else if (cb->has_sentinel) cb->after_sentinel = true;
-        cb->has_prior_cmds = true;
+        cb->reset.active_cond_render_depth++;
+        if (cb->reset.split_active) cb->reset.split_post_has_cmds = true;
+        else if (cb->reset.has_sentinel) cb->reset.after_sentinel = true;
+        cb->reset.has_prior_cmds = true;
     }
     if (dev && dev->vt.CmdBeginConditionalRenderingEXT) {
         dev->vt.CmdBeginConditionalRenderingEXT(dst, pConditionalRenderingBegin);
@@ -5221,10 +5230,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkCmdEndConditionalRenderingEXT(VkComman
     VkCommandBuffer dst = cmd;
     DeviceData *dev = resolve_cmd_state(cmd, &cb, &dst);
     if (cb) {
-        if (cb->active_cond_render_depth > 0U) cb->active_cond_render_depth--;
-        if (cb->split_active) cb->split_post_has_cmds = true;
-        else if (cb->has_sentinel) cb->after_sentinel = true;
-        cb->has_prior_cmds = true;
+        if (cb->reset.active_cond_render_depth > 0U) cb->reset.active_cond_render_depth--;
+        if (cb->reset.split_active) cb->reset.split_post_has_cmds = true;
+        else if (cb->reset.has_sentinel) cb->reset.after_sentinel = true;
+        cb->reset.has_prior_cmds = true;
     }
     if (dev && dev->vt.CmdEndConditionalRenderingEXT) {
         dev->vt.CmdEndConditionalRenderingEXT(dst);

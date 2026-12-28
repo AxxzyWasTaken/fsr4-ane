@@ -71,8 +71,13 @@ extern "C" {
 #define MAX_TRACKED_SETS            8U
 #define MAX_TRACKED_BINDINGS        16U
 #define HASH_BUCKETS                256U
+#define CMD_BUF_HASH_BUCKETS        4096U
+#define CMD_POOL_HASH_BUCKETS       256U
+#define IMAGE_HASH_BUCKETS          8192U
 #define CMD_BUF_LOCK_SHARDS         64U
+#define IMAGE_LOCK_SHARDS           64U
 #define LAYER_PUSH_SHADOW_SIZE      256U
+#define MAX_INLINE_PUSH_DESC_INFOS  2U
 
 /* Per-in-flight-frame descriptor & command buffer ring (H2) */
 #define ANE_FRAME_SLOTS             3U
@@ -455,11 +460,24 @@ typedef struct TrackedPushDataEntry {
     uint8_t         data[LAYER_PUSH_SHADOW_SIZE];
 } TrackedPushDataEntry;
 
+typedef enum TrackedPushDescKind {
+    TRACKED_PUSH_DESC_NONE   = 0,
+    TRACKED_PUSH_DESC_IMAGE  = 1,
+    TRACKED_PUSH_DESC_BUFFER = 2,
+    TRACKED_PUSH_DESC_TEXEL  = 3,
+} TrackedPushDescKind;
+
 typedef struct TrackedPushDescWrite {
     VkWriteDescriptorSet    write;
-    VkDescriptorImageInfo  *image_infos;
-    VkDescriptorBufferInfo *buffer_infos;
-    VkBufferView           *texel_views;
+    uint8_t                 kind;
+    VkDescriptorImageInfo  *image_infos;   /* heap-allocated only when descriptorCount > MAX_INLINE_PUSH_DESC_INFOS */
+    VkDescriptorBufferInfo *buffer_infos;  /* heap-allocated only when descriptorCount > MAX_INLINE_PUSH_DESC_INFOS */
+    VkBufferView           *texel_views;   /* heap-allocated only when descriptorCount > MAX_INLINE_PUSH_DESC_INFOS */
+    union {
+        VkDescriptorImageInfo  inline_img[MAX_INLINE_PUSH_DESC_INFOS];
+        VkDescriptorBufferInfo inline_buf[MAX_INLINE_PUSH_DESC_INFOS];
+        VkBufferView           inline_texel[MAX_INLINE_PUSH_DESC_INFOS];
+    };
 } TrackedPushDescWrite;
 
 typedef struct TrackedPushDescSet {
@@ -497,59 +515,130 @@ typedef struct TrackedDebugLabel {
     float color[4];
 } TrackedDebugLabel;
 
-typedef struct TrackedCommandBuffer {
-    VkCommandBuffer               cmd;
-    void                         *dispatch_key;
-    struct DeviceData            *dev;
-    VkCommandPool                 pool;
-    uint32_t                      queue_family_index;
-    VkCommandBufferLevel          level;
+/* Contiguous scalar/flag/count state cleared by reset_cmd_buf_state() in a single memset */
+typedef struct TrackedCmdResetState {
+    /* 8-byte aligned */
+    VkPipeline                    bound_pipelines[3]; /* 0=GRAPHICS, 1=COMPUTE, 2=RAY_TRACING_KHR */
 
-    /* Transparent mid-command-buffer split state (cmd_pre -> ANE -> cmd_post) */
-    VkCommandBuffer               active_downstream_cmd;
-    VkCommandPool                 split_pool;
-    VkCommandBuffer               split_cmd_post;
-    bool                          split_active;
-    bool                          split_post_has_cmds;
+    /* 4-byte aligned */
     VkCommandBufferUsageFlags     begin_flags;
+    uint32_t                      mlfi_split_count;
     uint32_t                      active_render_pass;
     uint32_t                      active_query_depth;
     uint32_t                      active_cond_render_depth;
     uint32_t                      active_xfb_depth;
-
-    /* Tracked bind & dynamic state replayed onto cmd_post upon split */
-    VkPipeline                    bound_pipelines[3]; /* 0=GRAPHICS, 1=COMPUTE, 2=RAY_TRACING_KHR */
-    TrackedDescSetBind            ds_binds[2][MAX_TRACKED_DS_BINDS];
     uint32_t                      ds_bind_count[2];
-    TrackedPushDescSet            push_desc_sets[2][MAX_TRACKED_SETS]; /* 0=GRAPHICS, 1=COMPUTE */
-    TrackedPushConstantEntry      push_const_entries[MAX_TRACKED_PUSH_ENTRIES];
     uint32_t                      push_const_entry_count;
-    TrackedPushDataEntry          push_data_entries[MAX_TRACKED_PUSH_DATA_ENTRIES];
     uint32_t                      push_data_entry_count;
-
-    bool                          has_desc_buffers;
     uint32_t                      desc_buffer_count;
-    VkDescriptorBufferBindingInfoEXT desc_buffers[MAX_TRACKED_DESC_BUFS];
-    TrackedDescBufOffsets         db_offsets[2][MAX_TRACKED_DB_OFFS];
     uint32_t                      db_offset_count[2];
-    TrackedEmbeddedSampler        emb_samplers[2][MAX_TRACKED_DB_OFFS];
     uint32_t                      emb_sampler_count[2];
+    uint32_t                      viewport_count;
+    uint32_t                      scissor_count;
+    uint32_t                      vb_bound_mask;
+    uint32_t                      color_write_enable_count;
+    uint32_t                      vi_binding_count;
+    uint32_t                      vi_attrib_count;
+    uint32_t                      color_blend_enable_mask;
+    uint32_t                      color_blend_eq_mask;
+    uint32_t                      color_write_mask_mask;
+    uint32_t                      xfb_bound_mask;
+    uint32_t                      label_depth;
+    uint32_t                      push_const_shadow_len;
+    uint32_t                      prepass_s1_w;
+    uint32_t                      prepass_s1_h;
 
+    /* 1-byte aligned */
+    uint8_t                       bound_sets_mask;
+    uint8_t                       push_bindings_set_mask;
+    bool                          split_active;
+    bool                          split_post_has_cmds;
+    bool                          has_desc_buffers;
     bool                          has_resource_heap;
-    VkBindHeapInfoEXT             resource_heap;
     bool                          has_sampler_heap;
-    VkBindHeapInfoEXT             sampler_heap;
-
     bool                          has_viewports;
     bool                          viewports_with_count;
-    uint32_t                      viewport_count;
-    VkViewport                    viewports[MAX_TRACKED_VIEWPORTS];
     bool                          has_scissors;
     bool                          scissors_with_count;
-    uint32_t                      scissor_count;
+    bool                          has_index_buffer;
+    bool                          has_blend_constants;
+    bool                          has_depth_bias;
+    bool                          has_depth_bias_enable;
+    bool                          has_depth_bounds;
+    bool                          has_depth_test_enable;
+    bool                          has_depth_write_enable;
+    bool                          has_depth_compare_op;
+    bool                          has_depth_bounds_test_enable;
+    bool                          has_stencil_test_enable;
+    bool                          has_stencil_op[2];
+    bool                          has_stencil_compare_mask[2];
+    bool                          has_stencil_ref[2];
+    bool                          has_stencil_write_mask[2];
+    bool                          has_cull_mode;
+    bool                          has_front_face;
+    bool                          has_prim_topology;
+    bool                          has_prim_restart_enable;
+    bool                          has_rasterizer_discard_enable;
+    bool                          has_patch_ctrl_pts;
+    bool                          has_logic_op;
+    bool                          has_color_write_enable;
+    bool                          has_vertex_input;
+    bool                          has_sample_locations;
+    bool                          has_rasterization_samples;
+    bool                          has_polygon_mode;
+    bool                          has_alpha_to_coverage_enable;
+    bool                          has_fragment_shading_rate;
+    bool                          has_prior_cmds;
+    bool                          after_sentinel;
+    bool                          has_unreplayable_state;
+    bool                          has_sentinel;
+    bool                          saw_prepass_pipeline;
+    bool                          prepass_intercepted;
+    bool                          postpass_intercepted;
+} TrackedCmdResetState;
+
+typedef struct TrackedCommandBuffer {
+    /* Hot 64-byte cache-line header: hash lookup, pool list, fast dispatch, dirty flag */
+    VkCommandBuffer               cmd;
+    struct TrackedCommandBuffer  *next;
+    struct DeviceData            *dev;
+    VkCommandBuffer               active_downstream_cmd;
+    TrackedCommandPool           *pool_node;
+    struct TrackedCommandBuffer  *pool_prev;
+    struct TrackedCommandBuffer  *pool_next;
+    VkCommandBufferLevel          level;
+    bool                          state_dirty;
+    bool                          has_push_desc_sets;
+    bool                          has_push_desc_alloc;
+    uint8_t                       _hdr_pad;
+
+    /* Contiguous per-reset scalar/flag/count state right after hot header */
+    TrackedCmdResetState          reset;
+
+    /* Persistent command-buffer & split-pool metadata */
+    void                         *dispatch_key;
+    VkCommandPool                 pool;
+    uint32_t                      queue_family_index;
+    VkCommandPool                 split_pool;
+    VkCommandBuffer               split_cmd_post;
+    VkCommandBuffer               mlfi_seg_cmds[MLFI_MAX_SPLITS];
+
+    /* Tracked bind & dynamic state payloads replayed onto cmd_post upon split */
+    TrackedDescSetBind            ds_binds[2][MAX_TRACKED_DS_BINDS];
+    TrackedPushDescSet            push_desc_sets[2][MAX_TRACKED_SETS]; /* 0=GRAPHICS, 1=COMPUTE */
+    TrackedPushConstantEntry      push_const_entries[MAX_TRACKED_PUSH_ENTRIES];
+    TrackedPushDataEntry          push_data_entries[MAX_TRACKED_PUSH_DATA_ENTRIES];
+
+    VkDescriptorBufferBindingInfoEXT desc_buffers[MAX_TRACKED_DESC_BUFS];
+    TrackedDescBufOffsets         db_offsets[2][MAX_TRACKED_DB_OFFS];
+    TrackedEmbeddedSampler        emb_samplers[2][MAX_TRACKED_DB_OFFS];
+
+    VkBindHeapInfoEXT             resource_heap;
+    VkBindHeapInfoEXT             sampler_heap;
+
+    VkViewport                    viewports[MAX_TRACKED_VIEWPORTS];
     VkRect2D                      scissors[MAX_TRACKED_VIEWPORTS];
 
-    uint32_t                      vb_bound_mask;
     VkBuffer                      vb_buffers[MAX_TRACKED_VBS];
     VkDeviceSize                  vb_offsets[MAX_TRACKED_VBS];
     VkDeviceSize                  vb_sizes[MAX_TRACKED_VBS];
@@ -557,116 +646,67 @@ typedef struct TrackedCommandBuffer {
     bool                          vb_has_sizes[MAX_TRACKED_VBS];
     bool                          vb_has_strides[MAX_TRACKED_VBS];
 
-    bool                          has_index_buffer;
     VkBuffer                      ib_buffer;
     VkDeviceSize                  ib_offset;
     VkDeviceSize                  ib_size;
     VkIndexType                   ib_type;
     bool                          ib_has_size;
 
-    bool                          has_blend_constants;
     float                         blend_constants[4];
-    bool                          has_depth_bias;
     float                         depth_bias_const;
     float                         depth_bias_clamp;
     float                         depth_bias_slope;
-    bool                          has_depth_bias_enable;
     VkBool32                      depth_bias_enable;
-    bool                          has_depth_bounds;
     float                         min_depth_bounds;
     float                         max_depth_bounds;
-    bool                          has_depth_test_enable;
     VkBool32                      depth_test_enable;
-    bool                          has_depth_write_enable;
     VkBool32                      depth_write_enable;
-    bool                          has_depth_compare_op;
     VkCompareOp                   depth_compare_op;
-    bool                          has_depth_bounds_test_enable;
     VkBool32                      depth_bounds_test_enable;
-    bool                          has_stencil_test_enable;
     VkBool32                      stencil_test_enable;
-    bool                          has_stencil_op[2];
     VkStencilOp                   stencil_fail_op[2];
     VkStencilOp                   stencil_pass_op[2];
     VkStencilOp                   stencil_depth_fail_op[2];
     VkCompareOp                   stencil_compare_op[2];
-    bool                          has_stencil_compare_mask[2];
     uint32_t                      stencil_compare_mask[2];
-    bool                          has_stencil_ref[2];
     uint32_t                      stencil_ref[2];
-    bool                          has_stencil_write_mask[2];
     uint32_t                      stencil_write_mask[2];
-    bool                          has_cull_mode;
     VkCullModeFlags               cull_mode;
-    bool                          has_front_face;
     VkFrontFace                   front_face;
-    bool                          has_prim_topology;
     VkPrimitiveTopology           prim_topology;
-    bool                          has_prim_restart_enable;
     VkBool32                      prim_restart_enable;
-    bool                          has_rasterizer_discard_enable;
     VkBool32                      rasterizer_discard_enable;
-    bool                          has_patch_ctrl_pts;
     uint32_t                      patch_ctrl_pts;
-    bool                          has_logic_op;
     VkLogicOp                     logic_op;
-    bool                          has_color_write_enable;
-    uint32_t                      color_write_enable_count;
     VkBool32                      color_write_enables[MAX_TRACKED_COLOR_ATTACHMENTS];
-    bool                          has_vertex_input;
-    uint32_t                      vi_binding_count;
     VkVertexInputBindingDescription2EXT   vi_bindings[MAX_TRACKED_VBS];
-    uint32_t                      vi_attrib_count;
     VkVertexInputAttributeDescription2EXT vi_attribs[MAX_TRACKED_VERTEX_ATTRIBS];
-    bool                          has_sample_locations;
     VkSampleLocationsInfoEXT      sample_locations_info;
     VkSampleLocationEXT           sample_locations_pts[MAX_TRACKED_SAMPLE_LOCS];
-    bool                          has_rasterization_samples;
     VkSampleCountFlagBits         rasterization_samples;
-    bool                          has_polygon_mode;
     VkPolygonMode                 polygon_mode;
-    bool                          has_alpha_to_coverage_enable;
     VkBool32                      alpha_to_coverage_enable;
-    uint32_t                      color_blend_enable_mask;
     VkBool32                      color_blend_enables[MAX_TRACKED_COLOR_ATTACHMENTS];
-    uint32_t                      color_blend_eq_mask;
     VkColorBlendEquationEXT       color_blend_eqs[MAX_TRACKED_COLOR_ATTACHMENTS];
-    uint32_t                      color_write_mask_mask;
     VkColorComponentFlags         color_write_masks[MAX_TRACKED_COLOR_ATTACHMENTS];
-    bool                          has_fragment_shading_rate;
     VkExtent2D                    fragment_size;
     VkFragmentShadingRateCombinerOpKHR fragment_combiner_ops[2];
 
-    uint32_t                      xfb_bound_mask;
     VkBuffer                      xfb_buffers[MAX_TRACKED_XFB_BUFS];
     VkDeviceSize                  xfb_offsets[MAX_TRACKED_XFB_BUFS];
     VkDeviceSize                  xfb_sizes[MAX_TRACKED_XFB_BUFS];
     bool                          xfb_has_sizes[MAX_TRACKED_XFB_BUFS];
 
     TrackedDebugLabel             label_stack[MAX_TRACKED_LABELS];
-    uint32_t                      label_depth;
 
-    /* Recording state (C2 / M6) */
-    bool                          has_prior_cmds;
-    bool                          after_sentinel;
-    bool                          has_unreplayable_state;
-    bool                          has_push_desc_sets;
-    uint8_t                       bound_sets_mask;
-    uint8_t                       push_bindings_set_mask;
+    /* Recording state payloads (C2 / M6) */
     uint16_t                      push_bindings_valid_mask[MAX_TRACKED_SETS];
     uint8_t                       push_const_shadow[LAYER_PUSH_SHADOW_SIZE];
-    uint32_t                      push_const_shadow_len;
 
     VkDescriptorSet               bound_sets[MAX_TRACKED_SETS];
     TrackedBinding                push_bindings[MAX_TRACKED_SETS][MAX_TRACKED_BINDINGS];
 
     /* Captured sentinel dispatch (never mutates game cmdbuf; validated at submit time) */
-    bool                          has_sentinel;
-    bool                          saw_prepass_pipeline;
-    bool                          prepass_intercepted;
-    uint32_t                      prepass_s1_w;
-    uint32_t                      prepass_s1_h;
-    bool                          postpass_intercepted;
     uint64_t                      sentinel_program_gen;
     VkHybridRoutePlan             sentinel_route;
     Fsr4AneSentinelHeader         sentinel_hdr;
@@ -674,16 +714,7 @@ typedef struct TrackedCommandBuffer {
     Fsr4AneBoundResources         sentinel_res;
 
     /* Multi-split MLFI (FSR 4.0.0 ML FG) stages on this command buffer */
-    uint32_t                      mlfi_split_count;
     MlfiCmdSplit                  mlfi_splits[MLFI_MAX_SPLITS];
-    VkCommandBuffer               mlfi_seg_cmds[MLFI_MAX_SPLITS];
-
-    /* Intrusive per-pool list guarded by dev->cmd_pool_lock */
-    TrackedCommandPool           *pool_node;
-    struct TrackedCommandBuffer  *pool_prev;
-    struct TrackedCommandBuffer  *pool_next;
-
-    struct TrackedCommandBuffer  *next;
 } TrackedCommandBuffer;
 
 typedef struct TrackedQueue {
@@ -832,22 +863,25 @@ typedef struct DeviceData {
      *   cmd_pool_lock (mutex):   guards cmd_pools and each pool's intrusive cb list.
      *   cmd_buf_locks[64] (rw):  sharded per-bucket locks for cmd_bufs (lock order:
      *                            cmd_pool_lock -> cmd_buf_locks[shard]).
+     *   image_locks[64] (rw):    sharded per-bucket locks for images (decoupled from
+     *                            handle_lock).
      *   desc_lock (rwlock):      guards desc_sets ONLY (isolated from cmdbuf recording).
-     *   handle_lock (rwlock):    guards images, cached_views, postpass_shaders,
-     *                            postpass_pipes.
+     *   handle_lock (rwlock):    guards cached_views, postpass_shaders, postpass_pipes.
      *   ane_lock (mutex):        guards ONLY dev->ane metadata transitions;
      *                            never held across QueueSubmit, WaitForFences,
      *                            WaitSemaphores, DeviceWaitIdle, or poll().
      */
     pthread_mutex_t                  cmd_pool_lock;
     pthread_rwlock_t                 cmd_buf_locks[CMD_BUF_LOCK_SHARDS];
+    pthread_rwlock_t                 image_locks[IMAGE_LOCK_SHARDS];
     pthread_rwlock_t                 desc_lock;
     pthread_rwlock_t                 handle_lock;
     TrackedDescriptorSet            *desc_sets[HASH_BUCKETS];
-    TrackedCommandPool              *cmd_pools;
-    TrackedCommandBuffer            *cmd_bufs[HASH_BUCKETS];
-    TrackedImage                    *images[HASH_BUCKETS];
+    TrackedCommandPool              *cmd_pools[CMD_POOL_HASH_BUCKETS];
+    TrackedCommandBuffer            *cmd_bufs[CMD_BUF_HASH_BUCKETS];
+    TrackedImage                    *images[IMAGE_HASH_BUCKETS];
     CachedImageView                 *cached_views[HASH_BUCKETS];
+    _Atomic uint32_t                 cached_view_count;
     TrackedPostpassShader           *postpass_shaders[HASH_BUCKETS];
     TrackedPostpassPipeline         *postpass_pipes[HASH_BUCKETS];
     _Atomic uint32_t                 postpass_pipe_count;
@@ -896,11 +930,15 @@ void layer_remove_desc_sets_for_pool_wrlocked(DeviceData *dev, VkDescriptorPool 
 uint32_t layer_find_cmd_pool_qf_locked(DeviceData *dev, VkCommandPool pool);
 
 TrackedImage *layer_find_image_locked(DeviceData *dev, VkImage image);
+bool layer_lookup_image_info(
+    DeviceData *dev, VkImage image, VkFormat *out_format, VkImageUsageFlags *out_usage);
 VkPipeline layer_find_postpass_fast_pipeline_locked(
     DeviceData *dev, VkPipeline orig_pipe, TrackedCompanionKind *out_kind);
 VkImageView layer_get_or_create_cached_image_view(
     DeviceData *dev, VkImage image, VkFormat format_hint);
 void layer_destroy_all_cached_image_views(DeviceData *dev);
+void layer_reset_push_desc_set(TrackedPushDescSet *pds);
+void layer_reset_cmd_buf_push_desc_sets(TrackedCommandBuffer *cb);
 void layer_free_push_desc_set(TrackedPushDescSet *pds);
 void layer_free_cmd_buf_push_desc_sets(TrackedCommandBuffer *cb);
 bool layer_try_begin_cmd_post_split(DeviceData *dev, TrackedCommandBuffer *cb);

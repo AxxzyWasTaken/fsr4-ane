@@ -240,21 +240,24 @@ static void record_ds_bind_state(
     if (!cb || cb->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || !pDescriptorSets || descriptorSetCount == 0U) {
         return;
     }
+    if (__builtin_expect(!cb->state_dirty, 0)) {
+        cb->state_dirty = true;
+    }
     if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
         for (uint32_t i = 0; i < descriptorSetCount; ++i) {
             uint32_t idx = firstSet + i;
             if (idx < MAX_TRACKED_SETS) {
                 cb->bound_sets[idx] = pDescriptorSets[i];
-                cb->bound_sets_mask |= (uint8_t)(1U << idx);
-                cb->push_bindings_set_mask &= (uint8_t)~(1U << idx);
+                cb->reset.bound_sets_mask |= (uint8_t)(1U << idx);
+                cb->reset.push_bindings_set_mask &= (uint8_t)~(1U << idx);
             }
         }
     }
 
     uint32_t bpi = ds_bind_point_index(pipelineBindPoint);
     if (bpi >= 2U) {
-        if (!cb->split_active) {
-            cb->has_unreplayable_state = true;
+        if (!cb->reset.split_active) {
+            cb->reset.has_unreplayable_state = true;
         }
         return;
     }
@@ -262,15 +265,15 @@ static void record_ds_bind_state(
         for (uint32_t i = 0; i < descriptorSetCount; ++i) {
             uint32_t idx = firstSet + i;
             if (idx < MAX_TRACKED_SETS) {
-                layer_free_push_desc_set(&cb->push_desc_sets[bpi][idx]);
+                layer_reset_push_desc_set(&cb->push_desc_sets[bpi][idx]);
             }
         }
     }
     uint32_t cnt = (descriptorSetCount > MAX_TRACKED_SETS) ? MAX_TRACKED_SETS : descriptorSetCount;
     uint32_t dcnt = (dynamicOffsetCount > MAX_TRACKED_DYN_OFFS) ? MAX_TRACKED_DYN_OFFS : dynamicOffsetCount;
 
-    uint32_t slot = cb->ds_bind_count[bpi];
-    for (uint32_t i = 0; i < cb->ds_bind_count[bpi]; ++i) {
+    uint32_t slot = cb->reset.ds_bind_count[bpi];
+    for (uint32_t i = 0; i < cb->reset.ds_bind_count[bpi]; ++i) {
         if (cb->ds_binds[bpi][i].first_set == firstSet &&
             cb->ds_binds[bpi][i].set_count == cnt) {
             slot = i;
@@ -281,8 +284,8 @@ static void record_ds_bind_state(
         memmove(&cb->ds_binds[bpi][0], &cb->ds_binds[bpi][1],
                 (MAX_TRACKED_DS_BINDS - 1U) * sizeof(cb->ds_binds[bpi][0]));
         slot = MAX_TRACKED_DS_BINDS - 1U;
-    } else if (slot == cb->ds_bind_count[bpi]) {
-        cb->ds_bind_count[bpi]++;
+    } else if (slot == cb->reset.ds_bind_count[bpi]) {
+        cb->reset.ds_bind_count[bpi]++;
     }
 
     TrackedDescSetBind *r = &cb->ds_binds[bpi][slot];
@@ -348,8 +351,11 @@ static void handle_bind_descriptor_sets2(
                                  pInfo->dynamicOffsetCount, pInfo->pDynamicOffsets);
         }
         if ((pInfo->stageFlags & ~(VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_ALL_GRAPHICS)) != 0U &&
-            cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cb->split_active) {
-            cb->has_unreplayable_state = true;
+            cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cb->reset.split_active) {
+            cb->reset.has_unreplayable_state = true;
+            if (__builtin_expect(!cb->state_dirty, 0)) {
+                cb->state_dirty = true;
+            }
         }
     }
 
@@ -391,17 +397,20 @@ static void shadow_push_descriptor_set(
         set >= MAX_TRACKED_SETS || !pDescriptorWrites || descriptorWriteCount == 0U) {
         return;
     }
+    if (__builtin_expect(!cb->state_dirty, 0)) {
+        cb->state_dirty = true;
+    }
     uint32_t bpi = ds_bind_point_index(pipelineBindPoint);
     if (bpi >= 2U) {
-        if (!cb->split_active) {
-            cb->has_unreplayable_state = true;
+        if (!cb->reset.split_active) {
+            cb->reset.has_unreplayable_state = true;
         }
         return;
     }
 
     TrackedPushDescSet *pds = &cb->push_desc_sets[bpi][set];
     if (pds->valid && pds->layout != layout) {
-        layer_free_push_desc_set(pds);
+        layer_reset_push_desc_set(pds);
     }
     pds->layout = layout;
     pds->valid = true;
@@ -413,7 +422,7 @@ static void shadow_push_descriptor_set(
             continue;
         }
 
-        enum { PD_NONE = 0, PD_IMAGE, PD_BUFFER, PD_TEXEL } kind = PD_NONE;
+        TrackedPushDescKind kind = TRACKED_PUSH_DESC_NONE;
         switch (w->descriptorType) {
         case VK_DESCRIPTOR_TYPE_SAMPLER:
         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
@@ -421,7 +430,7 @@ static void shadow_push_descriptor_set(
         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
         case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
             if (w->pImageInfo) {
-                kind = PD_IMAGE;
+                kind = TRACKED_PUSH_DESC_IMAGE;
             }
             break;
         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
@@ -429,21 +438,21 @@ static void shadow_push_descriptor_set(
         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
             if (w->pBufferInfo) {
-                kind = PD_BUFFER;
+                kind = TRACKED_PUSH_DESC_BUFFER;
             }
             break;
         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
             if (w->pTexelBufferView) {
-                kind = PD_TEXEL;
+                kind = TRACKED_PUSH_DESC_TEXEL;
             }
             break;
         default:
             break;
         }
-        if (kind == PD_NONE) {
-            if (!cb->split_active) {
-                cb->has_unreplayable_state = true;
+        if (kind == TRACKED_PUSH_DESC_NONE) {
+            if (!cb->reset.split_active) {
+                cb->reset.has_unreplayable_state = true;
             }
             continue;
         }
@@ -456,34 +465,47 @@ static void shadow_push_descriptor_set(
         copy.write.pImageInfo = NULL;
         copy.write.pBufferInfo = NULL;
         copy.write.pTexelBufferView = NULL;
+        copy.kind = (uint8_t)kind;
 
-        if (kind == PD_IMAGE) {
-            copy.image_infos = (VkDescriptorImageInfo *)malloc(
-                (size_t)w->descriptorCount * sizeof(VkDescriptorImageInfo));
-            if (!copy.image_infos) {
-                continue;
+        if (kind == TRACKED_PUSH_DESC_IMAGE) {
+            if (w->descriptorCount <= MAX_INLINE_PUSH_DESC_INFOS) {
+                memcpy(copy.inline_img, w->pImageInfo,
+                       (size_t)w->descriptorCount * sizeof(VkDescriptorImageInfo));
+            } else {
+                copy.image_infos = (VkDescriptorImageInfo *)malloc(
+                    (size_t)w->descriptorCount * sizeof(VkDescriptorImageInfo));
+                if (!copy.image_infos) {
+                    continue;
+                }
+                memcpy(copy.image_infos, w->pImageInfo,
+                       (size_t)w->descriptorCount * sizeof(VkDescriptorImageInfo));
             }
-            memcpy(copy.image_infos, w->pImageInfo,
-                   (size_t)w->descriptorCount * sizeof(VkDescriptorImageInfo));
-            copy.write.pImageInfo = copy.image_infos;
-        } else if (kind == PD_BUFFER) {
-            copy.buffer_infos = (VkDescriptorBufferInfo *)malloc(
-                (size_t)w->descriptorCount * sizeof(VkDescriptorBufferInfo));
-            if (!copy.buffer_infos) {
-                continue;
+        } else if (kind == TRACKED_PUSH_DESC_BUFFER) {
+            if (w->descriptorCount <= MAX_INLINE_PUSH_DESC_INFOS) {
+                memcpy(copy.inline_buf, w->pBufferInfo,
+                       (size_t)w->descriptorCount * sizeof(VkDescriptorBufferInfo));
+            } else {
+                copy.buffer_infos = (VkDescriptorBufferInfo *)malloc(
+                    (size_t)w->descriptorCount * sizeof(VkDescriptorBufferInfo));
+                if (!copy.buffer_infos) {
+                    continue;
+                }
+                memcpy(copy.buffer_infos, w->pBufferInfo,
+                       (size_t)w->descriptorCount * sizeof(VkDescriptorBufferInfo));
             }
-            memcpy(copy.buffer_infos, w->pBufferInfo,
-                   (size_t)w->descriptorCount * sizeof(VkDescriptorBufferInfo));
-            copy.write.pBufferInfo = copy.buffer_infos;
-        } else if (kind == PD_TEXEL) {
-            copy.texel_views = (VkBufferView *)malloc(
-                (size_t)w->descriptorCount * sizeof(VkBufferView));
-            if (!copy.texel_views) {
-                continue;
+        } else if (kind == TRACKED_PUSH_DESC_TEXEL) {
+            if (w->descriptorCount <= MAX_INLINE_PUSH_DESC_INFOS) {
+                memcpy(copy.inline_texel, w->pTexelBufferView,
+                       (size_t)w->descriptorCount * sizeof(VkBufferView));
+            } else {
+                copy.texel_views = (VkBufferView *)malloc(
+                    (size_t)w->descriptorCount * sizeof(VkBufferView));
+                if (!copy.texel_views) {
+                    continue;
+                }
+                memcpy(copy.texel_views, w->pTexelBufferView,
+                       (size_t)w->descriptorCount * sizeof(VkBufferView));
             }
-            memcpy(copy.texel_views, w->pTexelBufferView,
-                   (size_t)w->descriptorCount * sizeof(VkBufferView));
-            copy.write.pTexelBufferView = copy.texel_views;
         }
 
         /* Update matching (dstBinding, dstArrayElement, descriptorCount) in place if present */
@@ -498,9 +520,15 @@ static void shadow_push_descriptor_set(
             }
         }
         if (match_idx != UINT32_MAX) {
-            free(pds->writes[match_idx].image_infos);
-            free(pds->writes[match_idx].buffer_infos);
-            free(pds->writes[match_idx].texel_views);
+            if (pds->writes[match_idx].image_infos) {
+                free(pds->writes[match_idx].image_infos);
+            }
+            if (pds->writes[match_idx].buffer_infos) {
+                free(pds->writes[match_idx].buffer_infos);
+            }
+            if (pds->writes[match_idx].texel_views) {
+                free(pds->writes[match_idx].texel_views);
+            }
             pds->writes[match_idx] = copy;
             continue;
         }
@@ -517,6 +545,7 @@ static void shadow_push_descriptor_set(
             }
             pds->writes = nw;
             pds->write_cap = ncap;
+            cb->has_push_desc_alloc = true;
         }
         pds->writes[pds->write_count++] = copy;
     }
@@ -539,10 +568,13 @@ static void handle_push_descriptor_set(
 
     if (cb && cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
         set < MAX_TRACKED_SETS && pDescriptorWrites) {
+        if (__builtin_expect(!cb->state_dirty, 0)) {
+            cb->state_dirty = true;
+        }
         if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
-            if ((cb->push_bindings_set_mask & (uint8_t)(1U << set)) == 0U) {
+            if ((cb->reset.push_bindings_set_mask & (uint8_t)(1U << set)) == 0U) {
                 cb->push_bindings_valid_mask[set] = 0U;
-                cb->push_bindings_set_mask |= (uint8_t)(1U << set);
+                cb->reset.push_bindings_set_mask |= (uint8_t)(1U << set);
             }
             for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
                 const VkWriteDescriptorSet *w = &pDescriptorWrites[i];
@@ -606,14 +638,17 @@ static void shadow_push_bytes(
         pValues == NULL || size == 0U || offset >= sizeof(cb->push_const_shadow)) {
         return;
     }
+    if (__builtin_expect(!cb->state_dirty, 0)) {
+        cb->state_dirty = true;
+    }
     size_t copy_len = size;
     if ((size_t)offset + copy_len > sizeof(cb->push_const_shadow)) {
         copy_len = sizeof(cb->push_const_shadow) - (size_t)offset;
     }
     memcpy(cb->push_const_shadow + offset, pValues, copy_len);
     uint32_t end = offset + (uint32_t)copy_len;
-    if (end > cb->push_const_shadow_len) {
-        cb->push_const_shadow_len = end;
+    if (end > cb->reset.push_const_shadow_len) {
+        cb->reset.push_const_shadow_len = end;
     }
 }
 
@@ -629,11 +664,14 @@ static void shadow_push_constant_entry(
         pValues == NULL || size == 0U || stageFlags == 0U) {
         return;
     }
+    if (__builtin_expect(!cb->state_dirty, 0)) {
+        cb->state_dirty = true;
+    }
     uint32_t copy_len = (size > LAYER_PUSH_SHADOW_SIZE) ? LAYER_PUSH_SHADOW_SIZE : size;
 
     /* Fast path: common vkd3d pattern updates the most recent push constant range in place */
-    if (cb->push_const_entry_count > 0U) {
-        TrackedPushConstantEntry *last = &cb->push_const_entries[cb->push_const_entry_count - 1U];
+    if (cb->reset.push_const_entry_count > 0U) {
+        TrackedPushConstantEntry *last = &cb->push_const_entries[cb->reset.push_const_entry_count - 1U];
         if (__builtin_expect(
                 last->stage_flags == stageFlags && last->offset == offset && last->size == copy_len,
                 1)) {
@@ -644,25 +682,25 @@ static void shadow_push_constant_entry(
     }
 
     /* Remove matching (stage_flags, offset, size) so the updated entry lands at tail in order */
-    for (uint32_t i = 0; i < cb->push_const_entry_count; ++i) {
+    for (uint32_t i = 0; i < cb->reset.push_const_entry_count; ++i) {
         const TrackedPushConstantEntry *e = &cb->push_const_entries[i];
         if (e->stage_flags == stageFlags && e->offset == offset && e->size == copy_len) {
-            if (i + 1U < cb->push_const_entry_count) {
+            if (i + 1U < cb->reset.push_const_entry_count) {
                 memmove(&cb->push_const_entries[i], &cb->push_const_entries[i + 1U],
-                        (size_t)(cb->push_const_entry_count - i - 1U) * sizeof(cb->push_const_entries[0]));
+                        (size_t)(cb->reset.push_const_entry_count - i - 1U) * sizeof(cb->push_const_entries[0]));
             }
-            cb->push_const_entry_count--;
+            cb->reset.push_const_entry_count--;
             break;
         }
     }
 
-    if (cb->push_const_entry_count >= MAX_TRACKED_PUSH_ENTRIES) {
+    if (cb->reset.push_const_entry_count >= MAX_TRACKED_PUSH_ENTRIES) {
         memmove(&cb->push_const_entries[0], &cb->push_const_entries[1],
                 (size_t)(MAX_TRACKED_PUSH_ENTRIES - 1U) * sizeof(cb->push_const_entries[0]));
-        cb->push_const_entry_count = MAX_TRACKED_PUSH_ENTRIES - 1U;
+        cb->reset.push_const_entry_count = MAX_TRACKED_PUSH_ENTRIES - 1U;
     }
 
-    TrackedPushConstantEntry *dst = &cb->push_const_entries[cb->push_const_entry_count++];
+    TrackedPushConstantEntry *dst = &cb->push_const_entries[cb->reset.push_const_entry_count++];
     dst->layout = layout;
     dst->stage_flags = stageFlags;
     dst->offset = offset;
@@ -678,30 +716,33 @@ static void shadow_push_data_entry(
         !pPushDataInfo || !pPushDataInfo->data.address || pPushDataInfo->data.size == 0U) {
         return;
     }
+    if (__builtin_expect(!cb->state_dirty, 0)) {
+        cb->state_dirty = true;
+    }
     uint32_t copy_len = (pPushDataInfo->data.size > (size_t)LAYER_PUSH_SHADOW_SIZE)
                             ? LAYER_PUSH_SHADOW_SIZE
                             : (uint32_t)pPushDataInfo->data.size;
     uint32_t offset = pPushDataInfo->offset;
 
-    for (uint32_t i = 0; i < cb->push_data_entry_count; ++i) {
+    for (uint32_t i = 0; i < cb->reset.push_data_entry_count; ++i) {
         if (cb->push_data_entries[i].offset == offset &&
             cb->push_data_entries[i].size == copy_len) {
-            if (i + 1U < cb->push_data_entry_count) {
+            if (i + 1U < cb->reset.push_data_entry_count) {
                 memmove(&cb->push_data_entries[i], &cb->push_data_entries[i + 1U],
-                        (size_t)(cb->push_data_entry_count - i - 1U) * sizeof(cb->push_data_entries[0]));
+                        (size_t)(cb->reset.push_data_entry_count - i - 1U) * sizeof(cb->push_data_entries[0]));
             }
-            cb->push_data_entry_count--;
+            cb->reset.push_data_entry_count--;
             break;
         }
     }
 
-    if (cb->push_data_entry_count >= MAX_TRACKED_PUSH_DATA_ENTRIES) {
+    if (cb->reset.push_data_entry_count >= MAX_TRACKED_PUSH_DATA_ENTRIES) {
         memmove(&cb->push_data_entries[0], &cb->push_data_entries[1],
                 (size_t)(MAX_TRACKED_PUSH_DATA_ENTRIES - 1U) * sizeof(cb->push_data_entries[0]));
-        cb->push_data_entry_count = MAX_TRACKED_PUSH_DATA_ENTRIES - 1U;
+        cb->reset.push_data_entry_count = MAX_TRACKED_PUSH_DATA_ENTRIES - 1U;
     }
 
-    TrackedPushDataEntry *dst = &cb->push_data_entries[cb->push_data_entry_count++];
+    TrackedPushDataEntry *dst = &cb->push_data_entries[cb->reset.push_data_entry_count++];
     dst->sType = pPushDataInfo->sType;
     dst->offset = offset;
     dst->size = copy_len;
@@ -833,11 +874,11 @@ static bool scan_push_shadow(
     uint32_t *out_hdr_off)
 {
     *out_has_ext = false;
-    if (!cb || cb->push_const_shadow_len < sizeof(Fsr4AneSentinelHeader)) {
+    if (!cb || cb->reset.push_const_shadow_len < sizeof(Fsr4AneSentinelHeader)) {
         return false;
     }
 
-    uint32_t len = cb->push_const_shadow_len;
+    uint32_t len = cb->reset.push_const_shadow_len;
     if (len > sizeof(cb->push_const_shadow)) {
         len = (uint32_t)sizeof(cb->push_const_shadow);
     }
@@ -896,12 +937,12 @@ static const TrackedBinding *lookup_binding_rdlocked(
     if (set_idx >= MAX_TRACKED_SETS || bind_idx >= MAX_TRACKED_BINDINGS) {
         return NULL;
     }
-    if ((cb->push_bindings_set_mask & (uint8_t)(1U << set_idx)) != 0U &&
+    if ((cb->reset.push_bindings_set_mask & (uint8_t)(1U << set_idx)) != 0U &&
         (cb->push_bindings_valid_mask[set_idx] & (uint16_t)(1U << bind_idx)) != 0U &&
         cb->push_bindings[set_idx][bind_idx].valid) {
         return &cb->push_bindings[set_idx][bind_idx];
     }
-    if ((cb->bound_sets_mask & (uint8_t)(1U << set_idx)) == 0U) {
+    if ((cb->reset.bound_sets_mask & (uint8_t)(1U << set_idx)) == 0U) {
         return NULL;
     }
     VkDescriptorSet set = cb->bound_sets[set_idx];
@@ -1106,12 +1147,7 @@ static VkFormat resolve_direct_image_format(
     }
     /* Slot 1 without per-slot packing: prefer TrackedImage's own format if distinct */
     VkFormat tracked_fmt = VK_FORMAT_UNDEFINED;
-    pthread_rwlock_rdlock(&dev->handle_lock);
-    TrackedImage *ti = layer_find_image_locked(dev, img);
-    if (ti) {
-        tracked_fmt = ti->format;
-    }
-    pthread_rwlock_unlock(&dev->handle_lock);
+    (void)layer_lookup_image_info(dev, img, &tracked_fmt, NULL);
     return (tracked_fmt != VK_FORMAT_UNDEFINED) ? tracked_fmt : (VkFormat)packed_fmt;
 }
 
@@ -1122,14 +1158,9 @@ static VkImageLayout resolve_direct_input_layout(
     uint16_t ext_flags)
 {
     if ((ext_flags & FSR4_ANE_EXT_FLAG_IN_LAYOUT_SHADER_READ) != 0U) {
-        bool has_storage = false;
-        pthread_rwlock_rdlock(&dev->handle_lock);
-        TrackedImage *ti = layer_find_image_locked(dev, img);
-        if (ti && (ti->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0U) {
-            has_storage = true;
-        }
-        pthread_rwlock_unlock(&dev->handle_lock);
-        if (!has_storage) {
+        VkImageUsageFlags usage = 0U;
+        if (!layer_lookup_image_info(dev, img, NULL, &usage) ||
+            (usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0U) {
             return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         }
     }
@@ -1241,17 +1272,20 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
         dev->vt.CmdDispatch(commandBuffer, groupCountX, groupCountY, groupCountZ);
         return;
     }
+    if (__builtin_expect(!cb->state_dirty, 0)) {
+        cb->state_dirty = true;
+    }
 
     VkCommandBuffer dst = (cb->active_downstream_cmd != VK_NULL_HANDLE)
                               ? cb->active_downstream_cmd
                               : commandBuffer;
 
     if (groupCountX != 1U || groupCountY != 1U || groupCountZ != 1U) {
-        if (!cb->split_active && !cb->has_sentinel && !cb->prepass_intercepted &&
+        if (!cb->reset.split_active && !cb->reset.has_sentinel && !cb->reset.prepass_intercepted &&
             dev->cmat_prepass_enabled &&
-            cb->bound_pipelines[1] != VK_NULL_HANDLE &&
+            cb->reset.bound_pipelines[1] != VK_NULL_HANDLE &&
             groupCountZ == 1U && dev->vt.CmdBindPipeline) {
-            VkPipeline orig_pipe = cb->bound_pipelines[1];
+            VkPipeline orig_pipe = cb->reset.bound_pipelines[1];
             TrackedCompanionKind ckind = TRACKED_COMPANION_NONE;
             VkPipeline fast_pipe = VK_NULL_HANDLE;
             uint32_t pre_cnt = atomic_load_explicit(&dev->prepass_pipe_count, memory_order_acquire);
@@ -1266,17 +1300,17 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
                 }
             }
             if (fast_pipe != VK_NULL_HANDLE && ckind == TRACKED_COMPANION_PREPASS_FP8) {
-                cb->saw_prepass_pipeline = true;
+                cb->reset.saw_prepass_pipeline = true;
                 uint32_t pre_w = 0U, pre_h = 0U;
                 if (vk_hybrid_try_prepare_prepass_cmd(
                         dev, dst, groupCountX, groupCountY, &pre_w, &pre_h)) {
                     dev->vt.CmdBindPipeline(dst, VK_PIPELINE_BIND_POINT_COMPUTE, fast_pipe);
                     dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
                     dev->vt.CmdBindPipeline(dst, VK_PIPELINE_BIND_POINT_COMPUTE, orig_pipe);
-                    cb->prepass_intercepted = true;
-                    cb->prepass_s1_w = pre_w;
-                    cb->prepass_s1_h = pre_h;
-                    cb->has_prior_cmds = true;
+                    cb->reset.prepass_intercepted = true;
+                    cb->reset.prepass_s1_w = pre_w;
+                    cb->reset.prepass_s1_h = pre_h;
+                    cb->reset.has_prior_cmds = true;
                     static _Atomic uint32_t logged_pre_intercept = 0U;
                     if (atomic_exchange(&logged_pre_intercept, 1U) == 0U) {
                         layer_log_info("Intercepted FSR4 3-scale FP8 WMMA prepass dispatch (%ux%u, s1=%ux%u)",
@@ -1286,14 +1320,14 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
                 }
             }
         }
-        if (cb->split_active) {
-            cb->split_post_has_cmds = true;
-            if (cb->has_sentinel && !cb->postpass_intercepted &&
+        if (cb->reset.split_active) {
+            cb->reset.split_post_has_cmds = true;
+            if (cb->reset.has_sentinel && !cb->reset.postpass_intercepted &&
                 (cb->sentinel_hdr.flags & FSR4_ANE_FLAG_SCRATCH_POST_STEM) != 0U &&
                 dev->cmat_postpass_enabled &&
-                cb->bound_pipelines[1] != VK_NULL_HANDLE &&
+                cb->reset.bound_pipelines[1] != VK_NULL_HANDLE &&
                 groupCountZ == 1U && dev->vt.CmdBindPipeline) {
-                VkPipeline orig_pipe = cb->bound_pipelines[1];
+                VkPipeline orig_pipe = cb->reset.bound_pipelines[1];
                 TrackedCompanionKind ckind = TRACKED_COMPANION_NONE;
                 VkPipeline fast_pipe = VK_NULL_HANDLE;
                 if (atomic_load_explicit(&dev->postpass_pipe_count, memory_order_acquire) > 0U) {
@@ -1330,8 +1364,8 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
                         dev->vt.CmdBindPipeline(dst, VK_PIPELINE_BIND_POINT_COMPUTE, fast_pipe);
                         dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
                         dev->vt.CmdBindPipeline(dst, VK_PIPELINE_BIND_POINT_COMPUTE, orig_pipe);
-                        cb->postpass_intercepted = true;
-                        cb->has_prior_cmds = true;
+                        cb->reset.postpass_intercepted = true;
+                        cb->reset.has_prior_cmds = true;
                         static _Atomic uint32_t logged_intercept = 0U;
                         if (atomic_exchange(&logged_intercept, 1U) == 0U) {
                             layer_log_info("Intercepted FSR4 3-scale %s postpass dispatch (%ux%u, s1=%ux%u)",
@@ -1342,10 +1376,10 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
                     }
                 }
             }
-        } else if (cb->has_sentinel) {
-            cb->after_sentinel = true;
+        } else if (cb->reset.has_sentinel) {
+            cb->reset.after_sentinel = true;
         }
-        cb->has_prior_cmds = true;
+        cb->reset.has_prior_cmds = true;
         dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
         return;
     }
@@ -1356,12 +1390,12 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
     bool has_ext = false;
     uint32_t hdr_off = 0U;
     if (!scan_push_shadow(cb, &hdr, &geom, &has_ext, &ext, &hdr_off)) {
-        if (cb->split_active) {
-            cb->split_post_has_cmds = true;
-        } else if (cb->has_sentinel) {
-            cb->after_sentinel = true;
+        if (cb->reset.split_active) {
+            cb->reset.split_post_has_cmds = true;
+        } else if (cb->reset.has_sentinel) {
+            cb->reset.after_sentinel = true;
         }
-        cb->has_prior_cmds = true;
+        cb->reset.has_prior_cmds = true;
         dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
         return;
     }
@@ -1388,8 +1422,8 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
         VkDeviceSize status_off = 0;
         VkDeviceSize status_range = 0;
         resolve_status_buffer(dev, cb, &hdr, has_ext, &ext, &status_buf, &status_off, &status_range);
-        if (cb->split_active) {
-            cb->split_post_has_cmds = true;
+        if (cb->reset.split_active) {
+            cb->reset.split_post_has_cmds = true;
         }
         if ((hdr.flags & FSR4_ANE_FLAG_MLFI_STAGE) != 0U) {
             bool mlfi_q = atomic_load_explicit(&dev->mlfi.quarantined, memory_order_acquire);
@@ -1434,8 +1468,8 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
     /* MLFI (AMD FSR 4.0.0 ML Frame Generation) multi-split ANE stage path */
     if ((hdr.flags & FSR4_ANE_FLAG_MLFI_STAGE) != 0U) {
         if ((hdr.flags & FSR4_ANE_FLAG_PASSTHROUGH_HINT) != 0U ||
-            cb->has_sentinel || cb->mlfi_split_count >= MLFI_MAX_SPLITS) {
-            cb->has_prior_cmds = true;
+            cb->reset.has_sentinel || cb->reset.mlfi_split_count >= MLFI_MAX_SPLITS) {
+            cb->reset.has_prior_cmds = true;
             dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
             return;
         }
@@ -1443,11 +1477,11 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
         bool mhave = has_ext && resolve_handles_ext_resources(dev, cb, &hdr, &ext, &mres);
         if (!mhave || mres.in_buffer == VK_NULL_HANDLE || mres.out_buffer == VK_NULL_HANDLE ||
             !vk_mlfi_prepare_stage(dev, &hdr, &geom)) {
-            cb->has_prior_cmds = true;
+            cb->reset.has_prior_cmds = true;
             dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
             return;
         }
-        uint32_t sidx = cb->mlfi_split_count;
+        uint32_t sidx = cb->reset.mlfi_split_count;
         MlfiCmdSplit *sp = &cb->mlfi_splits[sidx];
         memset(sp, 0, sizeof(*sp));
         sp->hdr = hdr;
@@ -1465,25 +1499,25 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
 
         dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
         if (layer_try_begin_mlfi_split(dev, cb, sidx)) {
-            cb->mlfi_split_count = sidx + 1U;
+            cb->reset.mlfi_split_count = sidx + 1U;
         }
         return;
     }
 
     /* Only one sentinel split per primary command buffer */
-    if (cb->has_sentinel) {
-        if (cb->split_active) {
-            cb->split_post_has_cmds = true;
+    if (cb->reset.has_sentinel) {
+        if (cb->reset.split_active) {
+            cb->reset.split_post_has_cmds = true;
         } else {
-            cb->after_sentinel = true;
+            cb->reset.after_sentinel = true;
         }
-        cb->has_prior_cmds = true;
+        cb->reset.has_prior_cmds = true;
         dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
         return;
     }
 
     if ((hdr.flags & FSR4_ANE_FLAG_PASSTHROUGH_HINT) != 0U) {
-        cb->has_prior_cmds = true;
+        cb->reset.has_prior_cmds = true;
         dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
         return;
     }
@@ -1500,13 +1534,13 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
                 hdr.frame_index, hdr.checksum);
             return;
         }
-        cb->has_prior_cmds = true;
+        cb->reset.has_prior_cmds = true;
         dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
         return;
     }
 
     if (!dev->interop_ready && !can_gpu_only) {
-        cb->has_prior_cmds = true;
+        cb->reset.has_prior_cmds = true;
         dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
         return;
     }
@@ -1523,7 +1557,7 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
     }
     if (!have_res) {
         layer_log_warn("Sentinel missing required input/output bindings/handles; passthrough");
-        cb->has_prior_cmds = true;
+        cb->reset.has_prior_cmds = true;
         dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
         return;
     }
@@ -1537,7 +1571,7 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
                 hdr.frame_index, hdr.checksum);
             return;
         }
-        cb->has_prior_cmds = true;
+        cb->reset.has_prior_cmds = true;
         dev->vt.CmdDispatch(dst, groupCountX, groupCountY, groupCountZ);
         return;
     }
@@ -1548,9 +1582,9 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
      * on successful execution, or left as 0xDEAD0001 on submit-time fallback),
      * then transparently split subsequent recording onto cmd_post!
      */
-    cb->has_sentinel = true;
-    cb->postpass_intercepted = false;
-    cb->after_sentinel = false;
+    cb->reset.has_sentinel = true;
+    cb->reset.postpass_intercepted = false;
+    cb->reset.after_sentinel = false;
     cb->sentinel_program_gen = route_plan.ane_program_gen;
     cb->sentinel_route = route_plan;
     cb->sentinel_hdr = hdr;
@@ -1561,7 +1595,7 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
 
     if (layer_try_begin_cmd_post_split(dev, cb) &&
         (hdr.flags & FSR4_ANE_FLAG_SCRATCH_POST_STEM) != 0U &&
-        cb->saw_prepass_pipeline && dev->cmat_prepass_enabled) {
+        cb->reset.saw_prepass_pipeline && dev->cmat_prepass_enabled) {
         uint32_t s1_w = (hdr.width + 1U) / 2U;
         uint32_t s1_h = (hdr.height + 1U) / 2U;
         (void)vk_hybrid_arm_prepass_s1(dev, s1_w, s1_h);
@@ -1569,13 +1603,13 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
 }
 
 static bool should_intercept_cb(const TrackedCommandBuffer *cb) {
-    if (!cb || !cb->has_sentinel) {
+    if (!cb || !cb->reset.has_sentinel) {
         return false;
     }
     if (cb->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
         return false;
     }
-    if (cb->after_sentinel) {
+    if (cb->reset.after_sentinel) {
         layer_log_warn("Commands recorded after FSR4-ANE sentinel; passing submit through safely");
         return false;
     }
@@ -1818,13 +1852,13 @@ static bool prepare_gpu_fp16_submit(
 
     uint32_t s1_w = (sentinel_cb->sentinel_hdr.width + 1U) / 2U;
     uint32_t s1_h = (sentinel_cb->sentinel_hdr.height + 1U) / 2U;
-    bool prepass_bda = sentinel_cb->prepass_intercepted &&
-                       sentinel_cb->prepass_s1_w == s1_w &&
-                       sentinel_cb->prepass_s1_h == s1_h;
+    bool prepass_bda = sentinel_cb->reset.prepass_intercepted &&
+                       sentinel_cb->reset.prepass_s1_w == s1_w &&
+                       sentinel_cb->reset.prepass_s1_h == s1_h;
     VkCommandBuffer cmd_gpu = VK_NULL_HANDLE;
     if (!vk_hybrid_record_gpu_unet_cmd(
             dev, hslot, qf, 0U, sentinel_cb->sentinel_hdr.height, 0U, true, false,
-            prepass_bda, sentinel_cb->postpass_intercepted,
+            prepass_bda, sentinel_cb->reset.postpass_intercepted,
             &sentinel_cb->sentinel_hdr, &sentinel_cb->sentinel_res, &cmd_gpu)) {
         return false;
     }
@@ -1967,10 +2001,10 @@ static bool prepare_sentinel_submit(
     /* 4. Record hybrid / scratch-post-stem GPU command buffers OUTSIDE ane_lock (strict lock hierarchy) */
     uint32_t s1_w_cb = (sentinel_cb->sentinel_hdr.width + 1U) / 2U;
     uint32_t s1_h_cb = (sentinel_cb->sentinel_hdr.height + 1U) / 2U;
-    bool prepass_bda = sentinel_cb->prepass_intercepted &&
-                       sentinel_cb->prepass_s1_w == s1_w_cb &&
-                       sentinel_cb->prepass_s1_h == s1_h_cb;
-    bool postpass_bda = sentinel_cb->postpass_intercepted;
+    bool prepass_bda = sentinel_cb->reset.prepass_intercepted &&
+                       sentinel_cb->reset.prepass_s1_w == s1_w_cb &&
+                       sentinel_cb->reset.prepass_s1_h == s1_h_cb;
+    bool postpass_bda = sentinel_cb->reset.postpass_intercepted;
     if (rec_ok && route == VK_HYBRID_ROUTE_PURE_ANE && is_scratch_post_stem) {
         rec_ok = vk_hybrid_record_scratch_pure_pack_cmd(
             dev, slot_idx, &bank_copy, bank_copy.in_foreign, qf, prepass_bda,
@@ -2106,7 +2140,7 @@ static bool cb_can_run_sentinel(const DeviceData *dev, const TrackedCommandBuffe
 }
 
 static bool cb_has_active_post(const TrackedCommandBuffer *cb) {
-    return cb && cb->split_active && cb->split_post_has_cmds && cb->split_cmd_post != VK_NULL_HANDLE;
+    return cb && cb->reset.split_active && cb->reset.split_post_has_cmds && cb->split_cmd_post != VK_NULL_HANDLE;
 }
 
 #define SENTINEL_STACK_CMD_CAP 32U
@@ -2669,7 +2703,7 @@ VKAPI_ATTR VkResult VKAPI_CALL layer_vkQueueSubmit(
             for (uint32_t c = 0; c < pSubmits[s].commandBufferCount; ++c) {
                 TrackedCommandBuffer *cb = layer_find_cmd_buf(pSubmits[s].pCommandBuffers[c]);
                 if (cb_can_run_sentinel(dev, cb) || cb_has_active_post(cb) ||
-                    (cb && cb->mlfi_split_count > 0U)) {
+                    (cb && cb->reset.mlfi_split_count > 0U)) {
                     need_intercept = true;
                     break;
                 }
@@ -2694,7 +2728,7 @@ VKAPI_ATTR VkResult VKAPI_CALL layer_vkQueueSubmit(
             for (uint32_t c = start; c < si->commandBufferCount; ++c) {
                 TrackedCommandBuffer *cb = layer_find_cmd_buf(si->pCommandBuffers[c]);
                 bool is_up = cb_can_run_sentinel(dev, cb);
-                bool is_mlfi = (!is_up && cb && cb->mlfi_split_count > 0U);
+                bool is_mlfi = (!is_up && cb && cb->reset.mlfi_split_count > 0U);
                 if (is_up || is_mlfi) {
                     if (!spec_cb) {
                         spec_idx = c;
@@ -3132,7 +3166,7 @@ VKAPI_ATTR VkResult VKAPI_CALL layer_vkQueueSubmit2(
                 TrackedCommandBuffer *cb =
                     layer_find_cmd_buf(pSubmits[s].pCommandBufferInfos[c].commandBuffer);
                 if (cb_can_run_sentinel(dev, cb) || cb_has_active_post(cb) ||
-                    (cb && cb->mlfi_split_count > 0U)) {
+                    (cb && cb->reset.mlfi_split_count > 0U)) {
                     need_intercept = true;
                     break;
                 }
@@ -3158,7 +3192,7 @@ VKAPI_ATTR VkResult VKAPI_CALL layer_vkQueueSubmit2(
                 TrackedCommandBuffer *cb =
                     layer_find_cmd_buf(si->pCommandBufferInfos[c].commandBuffer);
                 bool is_up = cb_can_run_sentinel(dev, cb);
-                bool is_mlfi = (!is_up && cb && cb->mlfi_split_count > 0U);
+                bool is_mlfi = (!is_up && cb && cb->reset.mlfi_split_count > 0U);
                 if (is_up || is_mlfi) {
                     if (!spec_cb) {
                         spec_idx = c;
