@@ -90,6 +90,7 @@ typedef struct AneRuntimeHooks {
     int  (*exec_timeline)(void *user, uint32_t bank_idx,
                           uint32_t wait_syncobj, uint64_t wait_point,
                           uint32_t signal_syncobj, uint64_t signal_point);
+    int  (*timeline_wait_available)(void *user, uint32_t syncobj, uint64_t point, int timeout_ms);
     int  (*timeline_wait_and_check)(void *user, uint32_t syncobj, uint64_t point, int timeout_ms);
     bool (*check_wedged)(void *user);
     void *user;

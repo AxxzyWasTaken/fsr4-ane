@@ -189,6 +189,7 @@ struct drm_ane_h16_exec_timeline {
 #define AURORA_DRM_SYNCOBJ_HANDLE_TO_FD_TIMELINE        (1U << 1)
 #define AURORA_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL          (1U << 0)
 #define AURORA_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT   (1U << 1)
+#define AURORA_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE    (1U << 2)
 
 struct aurora_drm_syncobj_create {
     __u32 handle;

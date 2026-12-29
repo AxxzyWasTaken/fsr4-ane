@@ -1617,6 +1617,43 @@ void ane_h16_destroy_syncobj(const AneH16Program *prog, uint32_t handle) {
     (void)ioctl_retry(prog->fd, AURORA_DRM_IOCTL_SYNCOBJ_DESTROY, &req);
 }
 
+static int ane_h16_wait_syncobj_available(
+    const AneH16Program *prog,
+    uint32_t syncobj,
+    uint64_t point,
+    int timeout_ms)
+{
+    if (!prog || syncobj == 0U) {
+        return -EINVAL;
+    }
+    if (prog->hooks && prog->hooks->timeline_wait_available) {
+        return prog->hooks->timeline_wait_available(prog->hooks->user, syncobj, point, timeout_ms);
+    }
+    if (prog->fd < 0) {
+        return -EINVAL;
+    }
+
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now_ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+    int64_t abs_timeout = now_ns + (int64_t)timeout_ms * 1000000LL;
+
+    uint32_t handle_val = syncobj;
+    uint64_t point_val = point;
+    struct aurora_drm_syncobj_timeline_wait w;
+    memset(&w, 0, sizeof(w));
+    w.handles = (uint64_t)(uintptr_t)&handle_val;
+    w.points = (uint64_t)(uintptr_t)&point_val;
+    w.timeout_nsec = abs_timeout;
+    w.count_handles = 1U;
+    w.flags = AURORA_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
+              AURORA_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
+
+    int err = ioctl_retry(prog->fd, AURORA_DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &w);
+    return (err == -ETIME) ? -ETIMEDOUT : err;
+}
+
 int ane_h16_exec_timeline(
     AneH16Program *prog,
     uint32_t bank_idx,
@@ -1649,6 +1686,19 @@ int ane_h16_exec_timeline(
         int herr = prog->hooks->exec_timeline(
             prog->hooks->user, bank_idx,
             wait_syncobj, wait_point, signal_syncobj, signal_point);
+        for (unsigned attempt = 0U;
+             attempt < 2U && herr == -EAGAIN && wait_syncobj != 0U &&
+             prog->hooks->timeline_wait_available != NULL;
+             ++attempt) {
+            int werr = ane_h16_wait_syncobj_available(prog, wait_syncobj, wait_point, 1000);
+            if (werr != 0) {
+                herr = werr;
+                break;
+            }
+            herr = prog->hooks->exec_timeline(
+                prog->hooks->user, bank_idx,
+                wait_syncobj, wait_point, signal_syncobj, signal_point);
+        }
         if (herr != 0) {
             ane_tracker_force_quarantine(&prog->tracker);
         }
@@ -1670,6 +1720,22 @@ int ane_h16_exec_timeline(
     exec.bank_idx = (uint8_t)bank_idx;
 
     int err = ioctl_retry(prog->fd, DRM_IOCTL_ANE_H16_EXEC_TIMELINE, &exec);
+    /*
+     * When the Vulkan queue is in VK_QUEUE_SUBMIT_MODE_THREADED (e.g. after an
+     * offloaded sparse bind or wait-before-signal), vkQueueSubmit returns before
+     * its worker thread installs the dma_fence onto the shared OPAQUE_FD timeline
+     * syncobj. DRM_IOCTL_ANE_H16_EXEC_TIMELINE returns -EAGAIN in that window.
+     * Wait only for the timeline point to become available (not GPU completion),
+     * then retry submission to the ANE.
+     */
+    for (unsigned attempt = 0U; attempt < 2U && err == -EAGAIN && wait_syncobj != 0U; ++attempt) {
+        int werr = ane_h16_wait_syncobj_available(prog, wait_syncobj, wait_point, 1000);
+        if (werr != 0) {
+            err = werr;
+            break;
+        }
+        err = ioctl_retry(prog->fd, DRM_IOCTL_ANE_H16_EXEC_TIMELINE, &exec);
+    }
     if (err != 0) {
         if (err == -EIO || err == -ENODEV || err == -ECANCELED || prog_check_wedged(prog)) {
             ane_tracker_force_quarantine(&prog->tracker);

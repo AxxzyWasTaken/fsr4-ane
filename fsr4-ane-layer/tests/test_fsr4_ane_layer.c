@@ -8347,6 +8347,91 @@ static void test_push_desc_inline_retention_and_heap_fallback(void) {
     pfn_di(inst, NULL);
 }
 
+typedef struct EagainMockCtx {
+    uint32_t exec_calls;
+    uint32_t wait_avail_calls;
+    uint32_t eagain_count;
+    int      wait_avail_rc;
+    uint32_t last_wait_syncobj;
+    uint64_t last_wait_point;
+    int      last_timeout_ms;
+} EagainMockCtx;
+
+static int eagain_mock_exec_timeline(
+    void *user, uint32_t bank_idx,
+    uint32_t wait_syncobj, uint64_t wait_point,
+    uint32_t signal_syncobj, uint64_t signal_point)
+{
+    (void)bank_idx;
+    (void)wait_syncobj;
+    (void)wait_point;
+    (void)signal_syncobj;
+    (void)signal_point;
+    EagainMockCtx *c = (EagainMockCtx *)user;
+    uint32_t call = c->exec_calls++;
+    return (call < c->eagain_count) ? -EAGAIN : 0;
+}
+
+static int eagain_mock_wait_available(void *user, uint32_t syncobj, uint64_t point, int timeout_ms) {
+    EagainMockCtx *c = (EagainMockCtx *)user;
+    c->wait_avail_calls++;
+    c->last_wait_syncobj = syncobj;
+    c->last_wait_point = point;
+    c->last_timeout_ms = timeout_ms;
+    return c->wait_avail_rc;
+}
+
+static void test_exec_timeline_eagain_wait_available_retry(void) {
+    /* 1. Transient -EAGAIN from threaded Vulkan submit waits WAIT_AVAILABLE and succeeds. */
+    EagainMockCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.eagain_count = 1U;
+    ctx.wait_avail_rc = 0;
+
+    AneRuntimeHooks hooks;
+    memset(&hooks, 0, sizeof(hooks));
+    hooks.exec_timeline = eagain_mock_exec_timeline;
+    hooks.timeline_wait_available = eagain_mock_wait_available;
+    hooks.user = &ctx;
+
+    AneH16Program prog;
+    memset(&prog, 0, sizeof(prog));
+    prog.fd = -1;
+    prog.bank_count = 3U;
+    prog.hooks = &hooks;
+    ane_tracker_init(&prog.tracker, 3U, 1000, NULL);
+
+    CHECK(ane_h16_exec_timeline(&prog, 0U, 42U, 7ULL, 43U, 7ULL) == 0);
+    CHECK(ctx.exec_calls == 2U);
+    CHECK(ctx.wait_avail_calls == 1U);
+    CHECK(ctx.last_wait_syncobj == 42U);
+    CHECK(ctx.last_wait_point == 7ULL);
+    CHECK(ctx.last_timeout_ms == 1000);
+    CHECK(!ane_tracker_is_quarantined(&prog.tracker));
+
+    /* 2. Timeout while waiting for timeline point to materialize fails without infinite loop. */
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.eagain_count = 5U;
+    ctx.wait_avail_rc = -ETIMEDOUT;
+    CHECK(ane_h16_exec_timeline(&prog, 1U, 42U, 8ULL, 43U, 8ULL) == -ETIMEDOUT);
+    CHECK(ctx.exec_calls == 1U);
+    CHECK(ctx.wait_avail_calls == 1U);
+    CHECK(ane_tracker_is_quarantined(&prog.tracker));
+
+    /* 3. -EAGAIN with wait_syncobj == 0 does not call wait_available. */
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.eagain_count = 1U;
+    ctx.wait_avail_rc = 0;
+    memset(&prog, 0, sizeof(prog));
+    prog.fd = -1;
+    prog.bank_count = 3U;
+    prog.hooks = &hooks;
+    ane_tracker_init(&prog.tracker, 3U, 1000, NULL);
+    CHECK(ane_h16_exec_timeline(&prog, 0U, 0U, 0ULL, 43U, 9ULL) == -EAGAIN);
+    CHECK(ctx.exec_calls == 1U);
+    CHECK(ctx.wait_avail_calls == 0U);
+}
+
 int main(void) {
     RUN_TEST(test_sentinel_pure_ane_1080p_1440p);
     RUN_TEST(test_sentinel_hybrid_modes_and_rejections);
@@ -8392,6 +8477,7 @@ int main(void) {
     RUN_TEST(test_sharded_images_concurrent_and_cached_view_fastpath);
     RUN_TEST(test_direct_mapped_tls_cmd_buf_cache_64);
     RUN_TEST(test_push_desc_inline_retention_and_heap_fallback);
+    RUN_TEST(test_exec_timeline_eagain_wait_available_retry);
 
     printf("\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

@@ -1283,6 +1283,7 @@ VKAPI_ATTR void VKAPI_CALL layer_vkCmdDispatch(
     if (groupCountX != 1U || groupCountY != 1U || groupCountZ != 1U) {
         if (!cb->reset.split_active && !cb->reset.has_sentinel && !cb->reset.prepass_intercepted &&
             dev->cmat_prepass_enabled &&
+            !atomic_load_explicit(&dev->ane.session_quarantined, memory_order_acquire) &&
             cb->reset.bound_pipelines[1] != VK_NULL_HANDLE &&
             groupCountZ == 1U && dev->vt.CmdBindPipeline) {
             VkPipeline orig_pipe = cb->reset.bound_pipelines[1];
