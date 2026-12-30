@@ -52,6 +52,11 @@ layout(push_constant) uniform ScratchUnpackPC {
     uint _pad2;
 } pc;
 
+layout(constant_id = 0) const uint SPEC_ELEM_FMT = 0xFFFFFFFFu;
+layout(constant_id = 1) const uint SPEC_OUT_MODE = 0xFFFFFFFFu;
+#define RESOLVE_ELEM_FMT() ((SPEC_ELEM_FMT != 0xFFFFFFFFu) ? SPEC_ELEM_FMT : pc.elem_fmt)
+#define RESOLVE_OUT_MODE() ((SPEC_OUT_MODE != 0xFFFFFFFFu) ? SPEC_OUT_MODE : pc.out_mode)
+
 // Exact 256/256 bit-identical OCP FP8 E4M3FN -> IEEE FP16 bit pattern (NaN -> +0.0).
 uint fp8_to_f16_bits(uint b) {
     uint mag  = b & 0x7Fu;
@@ -63,7 +68,9 @@ uint fp8_to_f16_bits(uint b) {
     return (mag == 0x7Fu) ? 0u : (sign | body);
 }
 
-shared float16_t sh_tile[16][8][16];
+// Pad inner stride to 18 halfs (36 bytes) to eliminate 16-way TG bank conflicts
+// across adjacent rows while preserving 4-byte alignment for paired reads.
+shared float16_t sh_tile[16][8][18];
 
 f16vec4 decode_fp8x4_alu(uint word) {
     uint h0 = fp8_to_f16_bits(word & 0xFFu);
@@ -90,10 +97,13 @@ void main() {
     uint ly  = gl_LocalInvocationID.y; // 0..7
     uint tid = ly * 16u + lx;          // 0..127
 
+    uint elem_fmt = RESOLVE_ELEM_FMT();
+    uint out_mode = RESOLVE_OUT_MODE();
+
     uint gx = gl_GlobalInvocationID.x;
     uint gy = gl_GlobalInvocationID.y;
     bool in_dst = (gx < pc.dst_w) && (gy < pc.dst_h);
-    if (pc.out_mode == 0u && !in_dst) {
+    if (out_mode == 0u && !in_dst) {
         return;
     }
 
@@ -106,13 +116,13 @@ void main() {
 
     if (in_dst && sx < pc.s1_w && sy < pc.s1_h) {
         uint row_base_v4 = (pc.src_base_u32 >> 2u) + (sy + pc.pad_y) * (pc.src_row_stride_u32 >> 2u);
-        if (pc.elem_fmt == 0u) {
+        if (elem_fmt == 0u) {
             uvec4 raw = src_buf.data[row_base_v4 + (sx + pc.pad_x)];
             v0 = decode_fp8x4_alu(raw.x);
             v1 = decode_fp8x4_alu(raw.y);
             v2 = decode_fp8x4_alu(raw.z);
             v3 = decode_fp8x4_alu(raw.w);
-        } else if (pc.elem_fmt == 1u) {
+        } else if (elem_fmt == 1u) {
             uint base_v4 = row_base_v4 + (sx + pc.pad_x) * 2u;
             uvec4 lo = src_buf.data[base_v4 + 0u];
             uvec4 hi = src_buf.data[base_v4 + 1u];
@@ -127,7 +137,7 @@ void main() {
         }
     }
 
-    if (pc.out_mode == 0u) {
+    if (out_mode == 0u) {
         uint d = gpu_packed_uvec4_idx(gy, gx, 0u, pc.dst_w, 2u);
         dst_packed.data[d + 0u] = pack_2f16vec4_uvec4(v0, v1);
         dst_packed.data[d + 1u] = pack_2f16vec4_uvec4(v2, v3);

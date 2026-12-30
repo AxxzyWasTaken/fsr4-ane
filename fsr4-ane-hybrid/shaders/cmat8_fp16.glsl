@@ -581,16 +581,16 @@ do { \
         CMAT8_ADD_ACC((y10_1), _m2); CMAT8_SUB_ACC((y11_1), _m2); \
     } else { \
         CMAT8_ACC _s0, _s1; \
-        CMAT8_LOAD_B(_w, (w_arr), (wp0) +  0u, 1u); _s0 = CMAT8_MAD((va0), _w, CMAT8_ZERO_ACC()); \
-        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 48u, 1u); _s1 = CMAT8_MAD((va3), _w, CMAT8_ZERO_ACC()); \
         CMAT8_LOAD_B(_w, (w_arr), (wp0) + 16u, 1u); _m1 = CMAT8_MAD((va1), _w, CMAT8_ZERO_ACC()); \
         CMAT8_LOAD_B(_w, (w_arr), (wp0) + 32u, 1u); _m2 = CMAT8_MAD((va2), _w, CMAT8_ZERO_ACC()); \
-        CMAT8_LOAD_B(_w, (w_arr), (wp1) +  0u, 1u); _s0 = CMAT8_MAD((vb0), _w, _s0); \
-        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 48u, 1u); _s1 = CMAT8_MAD((vb3), _w, _s1); \
         CMAT8_LOAD_B(_w, (w_arr), (wp1) + 16u, 1u); _m1 = CMAT8_MAD((vb1), _w, _m1); \
         CMAT8_LOAD_B(_w, (w_arr), (wp1) + 32u, 1u); _m2 = CMAT8_MAD((vb2), _w, _m2); \
-        CMAT8_ADD_ACC(_s0, _m1); CMAT8_ADD_ACC(_s1, _m1); \
-        CMAT8_ADD_ACC(_s0, _m2); CMAT8_SUB_ACC(_s1, _m2); \
+        _s0 = _m1; CMAT8_ADD_ACC(_s0, _m2); \
+        _s1 = _m1; CMAT8_SUB_ACC(_s1, _m2); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) +  0u, 1u); _s0 = CMAT8_MAD((va0), _w, _s0); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 48u, 1u); _s1 = CMAT8_MAD((va3), _w, _s1); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) +  0u, 1u); _s0 = CMAT8_MAD((vb0), _w, _s0); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 48u, 1u); _s1 = CMAT8_MAD((vb3), _w, _s1); \
         if ((MODE) == 1u) { \
             CMAT8_ADD_ACC((y00_0), _s0); CMAT8_ADD_ACC((y01_0), _s1); \
             CMAT8_ADD_ACC((y10_0), _s0); CMAT8_ADD_ACC((y11_0), _s1); \
@@ -598,16 +598,16 @@ do { \
             CMAT8_ADD_ACC((y00_0), _s0); CMAT8_ADD_ACC((y01_0), _s1); \
             CMAT8_SUB_ACC((y10_0), _s0); CMAT8_SUB_ACC((y11_0), _s1); \
         } \
-        CMAT8_LOAD_B(_w, (w_arr), (wp0) +  8u, 1u); _s0 = CMAT8_MAD((va0), _w, CMAT8_ZERO_ACC()); \
-        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 56u, 1u); _s1 = CMAT8_MAD((va3), _w, CMAT8_ZERO_ACC()); \
         CMAT8_LOAD_B(_w, (w_arr), (wp0) + 24u, 1u); _m1 = CMAT8_MAD((va1), _w, CMAT8_ZERO_ACC()); \
         CMAT8_LOAD_B(_w, (w_arr), (wp0) + 40u, 1u); _m2 = CMAT8_MAD((va2), _w, CMAT8_ZERO_ACC()); \
-        CMAT8_LOAD_B(_w, (w_arr), (wp1) +  8u, 1u); _s0 = CMAT8_MAD((vb0), _w, _s0); \
-        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 56u, 1u); _s1 = CMAT8_MAD((vb3), _w, _s1); \
         CMAT8_LOAD_B(_w, (w_arr), (wp1) + 24u, 1u); _m1 = CMAT8_MAD((vb1), _w, _m1); \
         CMAT8_LOAD_B(_w, (w_arr), (wp1) + 40u, 1u); _m2 = CMAT8_MAD((vb2), _w, _m2); \
-        CMAT8_ADD_ACC(_s0, _m1); CMAT8_ADD_ACC(_s1, _m1); \
-        CMAT8_ADD_ACC(_s0, _m2); CMAT8_SUB_ACC(_s1, _m2); \
+        _s0 = _m1; CMAT8_ADD_ACC(_s0, _m2); \
+        _s1 = _m1; CMAT8_SUB_ACC(_s1, _m2); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) +  8u, 1u); _s0 = CMAT8_MAD((va0), _w, _s0); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp0) + 56u, 1u); _s1 = CMAT8_MAD((va3), _w, _s1); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) +  8u, 1u); _s0 = CMAT8_MAD((vb0), _w, _s0); \
+        CMAT8_LOAD_B(_w, (w_arr), (wp1) + 56u, 1u); _s1 = CMAT8_MAD((vb3), _w, _s1); \
         if ((MODE) == 1u) { \
             CMAT8_ADD_ACC((y00_1), _s0); CMAT8_ADD_ACC((y01_1), _s1); \
             CMAT8_ADD_ACC((y10_1), _s0); CMAT8_ADD_ACC((y11_1), _s1); \
@@ -619,7 +619,9 @@ do { \
 } while (false)
 
 // Wave-4 joint ic8=0+1 Winograd over split-plane sh_arr[0..323] (ic8=0) and sh_arr[324..647] (ic8=1).
-#define CMAT8_WINOGRAD3X3_WAVE4_2IC8(sh_arr, w_arr, w_base, wy_off, in_w, plane_stride, mid, out_c, add_res) \
+// Leaves residual accumulation to the caller via CMAT8_ADD_RES_2IC8() right after Winograd (before
+// barrier()) so out_c[4][2..4] stays completely out of Winograd's register-pressure peak.
+#define CMAT8_WINOGRAD3X3_WAVE4_2IC8(sh_arr, w_arr, w_base, wy_off, in_w, plane_stride, mid) \
 do { \
     uint _wb0 = (w_base); \
     uint _wb1 = (w_base) + 256u; \
@@ -668,17 +670,6 @@ do { \
     CMAT8_LOAD_A(_r1b_1, (sh_arr), _ps + ((wy_off) + 1u) * (in_w) + 1u, 2u); \
     CMAT8_LOAD_A(_r1b_2, (sh_arr), _ps + ((wy_off) + 1u) * (in_w) + 2u, 2u); \
     CMAT8_LOAD_A(_r1b_3, (sh_arr), _ps + ((wy_off) + 1u) * (in_w) + 3u, 2u); \
-    if (add_res) { \
-        CMAT8_ACC _rr0, _rr1, _rr2, _rr3; \
-        CMAT8_A_TO_ACC(_rr0, _r1a_1); CMAT8_ADD_ACC((out_c)[0][0], _rr0); \
-        CMAT8_A_TO_ACC(_rr1, _r1a_2); CMAT8_ADD_ACC((out_c)[1][0], _rr1); \
-        CMAT8_A_TO_ACC(_rr2, _r2a_1); CMAT8_ADD_ACC((out_c)[2][0], _rr2); \
-        CMAT8_A_TO_ACC(_rr3, _r2a_2); CMAT8_ADD_ACC((out_c)[3][0], _rr3); \
-        CMAT8_A_TO_ACC(_rr0, _r1b_1); CMAT8_ADD_ACC((out_c)[0][1], _rr0); \
-        CMAT8_A_TO_ACC(_rr1, _r1b_2); CMAT8_ADD_ACC((out_c)[1][1], _rr1); \
-        CMAT8_A_TO_ACC(_rr2, _r2b_1); CMAT8_ADD_ACC((out_c)[2][1], _rr2); \
-        CMAT8_A_TO_ACC(_rr3, _r2b_2); CMAT8_ADD_ACC((out_c)[3][1], _rr3); \
-    } \
     { \
         CMAT8_A _t0, _t1, _t2, _t3; \
         CMAT8_A _va0, _va1, _va2, _va3, _vb0, _vb1, _vb2, _vb3; \
@@ -735,6 +726,22 @@ do { \
             (mid)[0][0], (mid)[0][1], (mid)[1][0], (mid)[1][1], \
             (mid)[2][0], (mid)[2][1], (mid)[3][0], (mid)[3][1], 3u); \
     } \
+} while (false)
+
+#define CMAT8_ADD_RES_2IC8(sh_arr, wy_off, in_w, plane_stride, out_c) \
+do { \
+    CMAT8_A _ra; CMAT8_ACC _rr; \
+    uint _r1 = ((wy_off) + 1u) * (in_w); \
+    uint _r2 = ((wy_off) + 2u) * (in_w); \
+    uint _ps = (plane_stride); \
+    CMAT8_LOAD_A(_ra, (sh_arr), _r1 + 1u, 2u); CMAT8_A_TO_ACC(_rr, _ra); CMAT8_ADD_ACC((out_c)[0][0], _rr); \
+    CMAT8_LOAD_A(_ra, (sh_arr), _r1 + 2u, 2u); CMAT8_A_TO_ACC(_rr, _ra); CMAT8_ADD_ACC((out_c)[1][0], _rr); \
+    CMAT8_LOAD_A(_ra, (sh_arr), _r2 + 1u, 2u); CMAT8_A_TO_ACC(_rr, _ra); CMAT8_ADD_ACC((out_c)[2][0], _rr); \
+    CMAT8_LOAD_A(_ra, (sh_arr), _r2 + 2u, 2u); CMAT8_A_TO_ACC(_rr, _ra); CMAT8_ADD_ACC((out_c)[3][0], _rr); \
+    CMAT8_LOAD_A(_ra, (sh_arr), _ps + _r1 + 1u, 2u); CMAT8_A_TO_ACC(_rr, _ra); CMAT8_ADD_ACC((out_c)[0][1], _rr); \
+    CMAT8_LOAD_A(_ra, (sh_arr), _ps + _r1 + 2u, 2u); CMAT8_A_TO_ACC(_rr, _ra); CMAT8_ADD_ACC((out_c)[1][1], _rr); \
+    CMAT8_LOAD_A(_ra, (sh_arr), _ps + _r2 + 1u, 2u); CMAT8_A_TO_ACC(_rr, _ra); CMAT8_ADD_ACC((out_c)[2][1], _rr); \
+    CMAT8_LOAD_A(_ra, (sh_arr), _ps + _r2 + 2u, 2u); CMAT8_A_TO_ACC(_rr, _ra); CMAT8_ADD_ACC((out_c)[3][1], _rr); \
 } while (false)
 
 #endif // FSR4_CMAT8_FP16_GLSL

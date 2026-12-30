@@ -123,21 +123,27 @@ void main() {
     }
     barrier();
 
-    CMAT8_ACC out_c[4][4];
     CMAT8_ACC mid[4][2];
     {
         CMAT8_ACC b0, b1;
         CMAT8_LOAD_ACC(b0, W_ARR, 0u, 1u);
         CMAT8_LOAD_ACC(b1, W_ARR, 8u, 1u);
         for (uint m = 0u; m < 4u; ++m) { mid[m][0] = b0; mid[m][1] = b1; }
+    }
+    uint wy = gl_LocalInvocationID.y * 2u;
+    CMAT8_WINOGRAD3X3_WAVE4_2IC8(sh_in, W_ARR, 112u, wy, IN_W, IN_PX, mid);
+
+    CMAT8_ACC out_c[4][4];
+    {
         for (uint oc8 = 0u; oc8 < 4u; ++oc8) {
             CMAT8_ACC bc;
             CMAT8_LOAD_ACC(bc, W_ARR, 80u + oc8 * 8u, 1u);
             for (uint m = 0u; m < 4u; ++m) out_c[m][oc8] = bc;
         }
+        if (add_res) {
+            CMAT8_ADD_RES_2IC8(sh_in, wy, IN_W, IN_PX, out_c);
+        }
     }
-    uint wy = gl_LocalInvocationID.y * 2u;
-    CMAT8_WINOGRAD3X3_WAVE4_2IC8(sh_in, W_ARR, 112u, wy, IN_W, IN_PX, mid, out_c, add_res);
     barrier();
 
     CMAT8_A x[4][4];
@@ -230,12 +236,6 @@ void main() {
     uint wid  = gl_LocalInvocationID.y;
     uint sh_w = wid * 64u;
 
-    CMAT8_ACC d0, d1, d2, d3, d4, d5, d6, d7;
-    CMAT8_LOAD_ACC(d0, W_DOWN_ARR,  0u, 1u); CMAT8_LOAD_ACC(d1, W_DOWN_ARR,  8u, 1u);
-    CMAT8_LOAD_ACC(d2, W_DOWN_ARR, 16u, 1u); CMAT8_LOAD_ACC(d3, W_DOWN_ARR, 24u, 1u);
-    CMAT8_LOAD_ACC(d4, W_DOWN_ARR, 32u, 1u); CMAT8_LOAD_ACC(d5, W_DOWN_ARR, 40u, 1u);
-    CMAT8_LOAD_ACC(d6, W_DOWN_ARR, 48u, 1u); CMAT8_LOAD_ACC(d7, W_DOWN_ARR, 56u, 1u);
-
     // Write dst_skip linearly via sh_in, then run down23 directly from register-resident out_c!
     for (uint ch_half = 0u; ch_half < 2u; ++ch_half) {
         CMAT8_SUBGROUP_SHARED_BARRIER();
@@ -258,6 +258,12 @@ void main() {
             }
         }
     }
+
+    CMAT8_ACC d0, d1, d2, d3, d4, d5, d6, d7;
+    CMAT8_LOAD_ACC(d0, W_DOWN_ARR,  0u, 1u); CMAT8_LOAD_ACC(d1, W_DOWN_ARR,  8u, 1u);
+    CMAT8_LOAD_ACC(d2, W_DOWN_ARR, 16u, 1u); CMAT8_LOAD_ACC(d3, W_DOWN_ARR, 24u, 1u);
+    CMAT8_LOAD_ACC(d4, W_DOWN_ARR, 32u, 1u); CMAT8_LOAD_ACC(d5, W_DOWN_ARR, 40u, 1u);
+    CMAT8_LOAD_ACC(d6, W_DOWN_ARR, 48u, 1u); CMAT8_LOAD_ACC(d7, W_DOWN_ARR, 56u, 1u);
     #define DO_DOWN23_STEP(DY, DX, IC) do { \
         CMAT8_A _a; CMAT8_ACC_TO_A(_a, out_c[(DY) * 2u + (DX)][(IC)]); \
         uint _dw0 = 64u + ((DY) * 8u + (IC) * 2u + (DX)) * 32u; \

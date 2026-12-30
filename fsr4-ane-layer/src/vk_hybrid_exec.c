@@ -1238,6 +1238,21 @@ static bool ensure_hybrid_pipelines_locked(DeviceData *dev) {
         hybrid_pipe_create_words(dev, fsr4_scratch_pack_spv_words,
                                  fsr4_scratch_pack_spv_size / sizeof(uint32_t),
                                  t_3ssbo, 3U, sizeof(Fsr4ScratchPackPC), &hs->p_scratch_pack);
+    if (ok_pipes) {
+        static const uint32_t unpack_f16_planar_vals[2] = { 1U, 1U };
+        static const VkSpecializationMapEntry unpack_f16_planar_map[2] = {
+            { 0U, 0U, sizeof(uint32_t) },
+            { 1U, sizeof(uint32_t), sizeof(uint32_t) },
+        };
+        const VkSpecializationInfo unpack_f16_planar_spec = {
+            2U, unpack_f16_planar_map, sizeof(unpack_f16_planar_vals), unpack_f16_planar_vals
+        };
+        ok_pipes = hybrid_pipe_create_words_spec(
+            dev, fsr4_scratch_unpack_spv_words,
+            fsr4_scratch_unpack_spv_size / sizeof(uint32_t),
+            t_3ssbo, 3U, sizeof(Fsr4ScratchUnpackPC), &unpack_f16_planar_spec,
+            &hs->p_scratch_unpack_f16_planar);
+    }
 
     if (ok_pipes && hs->use_cmat) {
         const uint32_t *sin_words = hs->use_cmat_bda
@@ -2049,6 +2064,7 @@ void vk_hybrid_exec_destroy(DeviceData *dev) {
     hybrid_pipe_destroy(dev, &hs->p_up_ane);
     hybrid_pipe_destroy(dev, &hs->p_stitch);
     hybrid_pipe_destroy(dev, &hs->p_scratch_unpack);
+    hybrid_pipe_destroy(dev, &hs->p_scratch_unpack_f16_planar);
     hybrid_pipe_destroy(dev, &hs->p_scratch_pack);
     for (uint32_t ef = 0U; ef < 3U; ++ef) {
         hybrid_pipe_destroy(dev, &hs->p_s1_scratch_in_fmt[ef]);
@@ -3939,12 +3955,16 @@ static bool rec_scratch_unpack_x(
     pc.dst_plane_stride_f16 = dst_plane_stride_f16;
     pc.strip_x0 = strip_x0;
 
+    const VkHybridPipe *upipe =
+        (pc.elem_fmt == 1U && pc.out_mode == 1U && hs->p_scratch_unpack_f16_planar.pipe != VK_NULL_HANDLE)
+            ? &hs->p_scratch_unpack_f16_planar
+            : &hs->p_scratch_unpack;
     uint32_t gx = (dst_w + 15U) / 16U;
     uint32_t gy = (dst_h + 7U) / 8U;
-    dev->vt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_scratch_unpack.pipe);
-    dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_scratch_unpack.pl,
+    dev->vt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, upipe->pipe);
+    dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, upipe->pl,
                                   0U, 1U, &ds, 0U, NULL);
-    dev->vt.CmdPushConstants(cmd, hs->p_scratch_unpack.pl, VK_SHADER_STAGE_COMPUTE_BIT,
+    dev->vt.CmdPushConstants(cmd, upipe->pl, VK_SHADER_STAGE_COMPUTE_BIT,
                              0U, sizeof(pc), &pc);
     dev->vt.CmdDispatch(cmd, gx, gy, 1U);
     return true;
@@ -4399,7 +4419,7 @@ static bool rec_ane_head_pack(
     dev->vt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->pipe);
     dev->vt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->pl, 0U, 1U, &ds, 0U, NULL);
     dev->vt.CmdPushConstants(cmd, pipe->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc);
-    dev->vt.CmdDispatch(cmd, (write_w + 255U) / 256U, write_h, 1U);
+    dev->vt.CmdDispatch(cmd, (write_w + 63U) / 64U, (write_h + 7U) / 8U, 1U);
     return true;
 }
 

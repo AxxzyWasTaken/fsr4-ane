@@ -234,6 +234,7 @@ typedef struct VkHybridExecState {
     VkHybridPipe    p_up_ane;
     VkHybridPipe    p_stitch;
     VkHybridPipe    p_scratch_unpack;
+    VkHybridPipe    p_scratch_unpack_f16_planar;
     VkHybridPipe    p_scratch_pack;
     VkHybridPipe    p_s1_scratch_in_fmt[3];
     VkHybridPipe    p_s1_scratch_out_fmt[3];

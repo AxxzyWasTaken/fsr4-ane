@@ -223,17 +223,19 @@ void main() {
     }
     barrier();
     {
-        CMAT8_ACC b0, b1, bc0, bc1;
-        CMAT8_LOAD_ACC(b0,  W_ARR,  0u, 1u); CMAT8_LOAD_ACC(b1,  W_ARR,  8u, 1u);
-        CMAT8_LOAD_ACC(bc0, W_ARR, 48u, 1u); CMAT8_LOAD_ACC(bc1, W_ARR, 56u, 1u);
-        for (uint m = 0u; m < 4u; ++m) {
-            mid[m][0] = b0; mid[m][1] = b1;
-            out_c[m][0] = bc0; out_c[m][1] = bc1;
-        }
+        CMAT8_ACC b0, b1;
+        CMAT8_LOAD_ACC(b0, W_ARR, 0u, 1u); CMAT8_LOAD_ACC(b1, W_ARR, 8u, 1u);
+        for (uint m = 0u; m < 4u; ++m) { mid[m][0] = b0; mid[m][1] = b1; }
     }
     {
         uint wy = gl_LocalInvocationID.y * 2u;
-        CMAT8_WINOGRAD3X3_WAVE4_2IC8(sh_in, W_ARR, 64u, wy, IN_W, IN_PX, mid, out_c, add_res);
+        CMAT8_WINOGRAD3X3_WAVE4_2IC8(sh_in, W_ARR, 64u, wy, IN_W, IN_PX, mid);
+        CMAT8_ACC bc0, bc1;
+        CMAT8_LOAD_ACC(bc0, W_ARR, 48u, 1u); CMAT8_LOAD_ACC(bc1, W_ARR, 56u, 1u);
+        for (uint m = 0u; m < 4u; ++m) { out_c[m][0] = bc0; out_c[m][1] = bc1; }
+        if (add_res) {
+            CMAT8_ADD_RES_2IC8(sh_in, wy, IN_W, IN_PX, out_c);
+        }
     }
     barrier();
 #endif
