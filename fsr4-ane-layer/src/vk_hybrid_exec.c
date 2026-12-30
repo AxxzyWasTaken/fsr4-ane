@@ -2897,8 +2897,8 @@ static bool try_setup_scratch_hybrid_tile_with_fallback(
         return true;
     }
     if (!has_override && dev->gpu_cores >= 16U && dev->gpu_cores < 24U) {
-        static const float kProFallbacks[2] = { 0.75f, 0.72f };
-        for (uint32_t i = 0U; i < 2U; ++i) {
+        static const float kProFallbacks[3] = { 0.75f, 0.72f, 0.80f };
+        for (uint32_t i = 0U; i < 3U; ++i) {
             if (try_setup_scratch_hybrid_tile(dev, hdr, kProFallbacks[i], halo_px, out_plan)) {
                 return true;
             }

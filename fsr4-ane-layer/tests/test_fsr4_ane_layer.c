@@ -3436,6 +3436,8 @@ static void test_hybrid_weights_discovery_and_policy_helpers(void) {
     CHECK(vk_hybrid_estimate_gpu_cores("Apple M4 Max (G17C)") == 40U);
     CHECK(vk_hybrid_estimate_gpu_cores("Apple G17P") == 40U);
     CHECK(vk_hybrid_estimate_gpu_cores("Apple M4 Pro") == 20U);
+    CHECK(vk_hybrid_estimate_gpu_cores("Apple M5 Pro (G17S)") == 20U);
+    CHECK(vk_hybrid_estimate_gpu_cores("Apple G17S") == 20U);
     CHECK(vk_hybrid_estimate_gpu_cores("Apple M4 Ultra") == 60U);
     CHECK(vk_hybrid_estimate_gpu_cores("Apple M4") == 10U);
     setenv("AURORA_FSR4_ANE_GPU_CORES", "32", 1);
