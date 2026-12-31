@@ -2236,6 +2236,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyDevice(
                     }
                     if (fast_pipe_cnt < fast_pipe_cap) {
                         fast_pipes_to_destroy[fast_pipe_cnt++] = pp->fast_pipe;
+                    } else if (dev->vt.DestroyPipeline) {
+                        dev->vt.DestroyPipeline(dev->device, pp->fast_pipe, NULL);
                     }
                 }
                 free(pp);
@@ -2294,6 +2296,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyDevice(
                     }
                     if (split_pool_cnt < split_pool_cap) {
                         split_pools_to_destroy[split_pool_cnt++] = cb->split_pool;
+                    } else if (dev->vt.DestroyCommandPool) {
+                        dev->vt.DestroyCommandPool(dev->device, cb->split_pool, NULL);
                     }
                 }
                 if (cb->has_push_desc_alloc || cb->has_push_desc_sets) {
@@ -2502,6 +2506,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyCommandPool(
                     }
                     if (sp_cnt < sp_cap) {
                         split_pools[sp_cnt++] = rm->split_pool;
+                    } else if (dev->vt.DestroyCommandPool) {
+                        dev->vt.DestroyCommandPool(dev->device, rm->split_pool, NULL);
                     }
                 }
                 if (rm->has_push_desc_alloc || rm->has_push_desc_sets) {
@@ -2672,6 +2678,8 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkFreeCommandBuffers(
                     }
                     if (sp_cnt < sp_cap) {
                         split_pools[sp_cnt++] = rm->split_pool;
+                    } else if (dev->vt.DestroyCommandPool) {
+                        dev->vt.DestroyCommandPool(dev->device, rm->split_pool, NULL);
                     }
                 }
                 if (rm->has_push_desc_alloc || rm->has_push_desc_sets) {

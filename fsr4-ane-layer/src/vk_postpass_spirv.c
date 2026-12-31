@@ -331,13 +331,31 @@ static bool spv_is_dce_root(uint16_t op)
     }
 }
 
-/* Marks operand IDs consumed by a function-body instruction for backward DCE and use-def analysis. */
-static void spv_collect_used_ids(const SpvInst *inst, uint32_t bound, uint32_t *out_ids, uint32_t *out_n)
+/* Marks operand IDs consumed by a function-body instruction for backward DCE and use-def analysis.
+ * Returns false if out_cap is insufficient (never writes out of bounds). */
+static bool spv_collect_used_ids(
+    const SpvInst *inst,
+    uint32_t bound,
+    uint32_t *out_ids,
+    uint32_t out_cap,
+    uint32_t *out_n)
 {
     uint32_t n = 0U;
     uint32_t start = 1U;
     uint32_t end = inst->len;
     uint32_t rid_op = spv_result_id_operand(inst->op, inst->len);
+
+#define PUSH_USED_ID(id_val)                                    \
+    do {                                                        \
+        uint32_t _uid = (id_val);                               \
+        if (_uid < bound) {                                     \
+            if (n >= out_cap) {                                 \
+                *out_n = n;                                     \
+                return false;                                   \
+            }                                                   \
+            out_ids[n++] = _uid;                                \
+        }                                                       \
+    } while (0)
 
     if (inst->op == SPV_OP_LABEL || inst->op == SPV_OP_FUNCTION_END ||
         inst->op == SPV_OP_FUNCTION || inst->op == SPV_OP_FUNCTION_PARAMETER ||
@@ -347,139 +365,137 @@ static void spv_collect_used_ids(const SpvInst *inst, uint32_t bound, uint32_t *
         inst->op == SPV_OP_UNREACHABLE || inst->op == SPV_OP_TERMINATE_INVOCATION ||
         inst->op == SPV_OP_LINE || inst->op == 9U) {
         *out_n = 0U;
-        return;
+        return true;
     }
 
     if (inst->op == SPV_OP_BRANCH_CONDITIONAL) {
-        if (inst->len >= 2U && inst->words[1] < bound) {
-            out_ids[n++] = inst->words[1];
+        if (inst->len >= 2U) {
+            PUSH_USED_ID(inst->words[1]);
         }
         *out_n = n;
-        return;
+        return true;
     }
 
     if (inst->op == SPV_OP_SWITCH) {
-        if (inst->len >= 2U && inst->words[1] < bound) {
-            out_ids[n++] = inst->words[1];
+        if (inst->len >= 2U) {
+            PUSH_USED_ID(inst->words[1]);
         }
         *out_n = n;
-        return;
+        return true;
     }
 
     if (inst->op == SPV_OP_PHI) {
         for (uint32_t k = 3U; k + 1U < inst->len; k += 2U) {
-            if (inst->words[k] < bound) {
-                out_ids[n++] = inst->words[k];
-            }
+            PUSH_USED_ID(inst->words[k]);
         }
         *out_n = n;
-        return;
+        return true;
     }
 
     if (inst->op == SPV_OP_EXT_INST) {
         start = 5U;
     } else if (inst->op == SPV_OP_COMPOSITE_EXTRACT) {
-        if (inst->len >= 4U && inst->words[3] < bound) {
-            out_ids[n++] = inst->words[3];
+        if (inst->len >= 4U) {
+            PUSH_USED_ID(inst->words[3]);
         }
         *out_n = n;
-        return;
+        return true;
     } else if (inst->op == 82U /* OpCompositeInsert */) {
         if (inst->len >= 5U) {
-            if (inst->words[3] < bound) out_ids[n++] = inst->words[3];
-            if (inst->words[4] < bound) out_ids[n++] = inst->words[4];
+            PUSH_USED_ID(inst->words[3]);
+            PUSH_USED_ID(inst->words[4]);
         }
         *out_n = n;
-        return;
+        return true;
     } else if (inst->op == 79U /* OpVectorShuffle */) {
         if (inst->len >= 5U) {
-            if (inst->words[3] < bound) out_ids[n++] = inst->words[3];
-            if (inst->words[4] < bound) out_ids[n++] = inst->words[4];
+            PUSH_USED_ID(inst->words[3]);
+            PUSH_USED_ID(inst->words[4]);
         }
         *out_n = n;
-        return;
+        return true;
     } else if (inst->op == SPV_OP_LOAD) {
-        if (inst->len >= 4U && inst->words[3] < bound) {
-            out_ids[n++] = inst->words[3];
+        if (inst->len >= 4U) {
+            PUSH_USED_ID(inst->words[3]);
         }
         *out_n = n;
-        return;
+        return true;
     } else if (inst->op == SPV_OP_STORE) {
         if (inst->len >= 3U) {
-            if (inst->words[1] < bound) out_ids[n++] = inst->words[1];
-            if (inst->words[2] < bound) out_ids[n++] = inst->words[2];
+            PUSH_USED_ID(inst->words[1]);
+            PUSH_USED_ID(inst->words[2]);
         }
         *out_n = n;
-        return;
+        return true;
     } else if (inst->op == SPV_OP_IMAGE_WRITE) {
         if (inst->len >= 4U) {
-            if (inst->words[1] < bound) out_ids[n++] = inst->words[1];
-            if (inst->words[2] < bound) out_ids[n++] = inst->words[2];
-            if (inst->words[3] < bound) out_ids[n++] = inst->words[3];
+            PUSH_USED_ID(inst->words[1]);
+            PUSH_USED_ID(inst->words[2]);
+            PUSH_USED_ID(inst->words[3]);
         }
         if (inst->len >= 6U) {
             for (uint32_t k = 5U; k < inst->len; ++k) {
-                if (inst->words[k] < bound) out_ids[n++] = inst->words[k];
+                PUSH_USED_ID(inst->words[k]);
             }
         }
         *out_n = n;
-        return;
+        return true;
     } else if (inst->op == 87U /* OpImageSampleImplicitLod */ ||
                inst->op == 88U /* OpImageSampleExplicitLod */ ||
                inst->op == 95U /* OpImageFetch */ ||
                inst->op == 96U /* OpImageGather */ ||
                inst->op == 98U /* OpImageRead */) {
         if (inst->len >= 5U) {
-            if (inst->words[3] < bound) out_ids[n++] = inst->words[3];
-            if (inst->words[4] < bound) out_ids[n++] = inst->words[4];
+            PUSH_USED_ID(inst->words[3]);
+            PUSH_USED_ID(inst->words[4]);
         }
         for (uint32_t k = 6U; k < inst->len; ++k) {
-            if (inst->words[k] < bound) out_ids[n++] = inst->words[k];
+            PUSH_USED_ID(inst->words[k]);
         }
         *out_n = n;
-        return;
+        return true;
     } else if (inst->op == SPV_OP_SDOT) {
         if (inst->len >= 5U) {
-            if (inst->words[3] < bound) out_ids[n++] = inst->words[3];
-            if (inst->words[4] < bound) out_ids[n++] = inst->words[4];
+            PUSH_USED_ID(inst->words[3]);
+            PUSH_USED_ID(inst->words[4]);
         }
         *out_n = n;
-        return;
+        return true;
     } else if (inst->op == SPV_OP_COOP_MAT_LOAD_KHR) {
         if (inst->len >= 5U) {
-            if (inst->words[3] < bound) out_ids[n++] = inst->words[3];
-            if (inst->words[4] < bound) out_ids[n++] = inst->words[4];
+            PUSH_USED_ID(inst->words[3]);
+            PUSH_USED_ID(inst->words[4]);
         }
-        if (inst->len >= 6U && inst->words[5] < bound) {
-            out_ids[n++] = inst->words[5];
+        if (inst->len >= 6U) {
+            PUSH_USED_ID(inst->words[5]);
         }
         *out_n = n;
-        return;
+        return true;
     } else if (inst->op == SPV_OP_COOP_MAT_STORE_KHR) {
         if (inst->len >= 4U) {
-            if (inst->words[1] < bound) out_ids[n++] = inst->words[1];
-            if (inst->words[2] < bound) out_ids[n++] = inst->words[2];
-            if (inst->words[3] < bound) out_ids[n++] = inst->words[3];
+            PUSH_USED_ID(inst->words[1]);
+            PUSH_USED_ID(inst->words[2]);
+            PUSH_USED_ID(inst->words[3]);
         }
-        if (inst->len >= 5U && inst->words[4] < bound) {
-            out_ids[n++] = inst->words[4];
+        if (inst->len >= 5U) {
+            PUSH_USED_ID(inst->words[4]);
         }
         *out_n = n;
-        return;
+        return true;
     } else if (inst->op == SPV_OP_COOP_MAT_MUL_ADD_KHR) {
         if (inst->len >= 6U) {
-            if (inst->words[3] < bound) out_ids[n++] = inst->words[3];
-            if (inst->words[4] < bound) out_ids[n++] = inst->words[4];
-            if (inst->words[5] < bound) out_ids[n++] = inst->words[5];
+            PUSH_USED_ID(inst->words[3]);
+            PUSH_USED_ID(inst->words[4]);
+            PUSH_USED_ID(inst->words[5]);
         }
         *out_n = n;
-        return;
+        return true;
     } else if (inst->op == SPV_OP_COOP_MAT_LENGTH_KHR) {
-        if (inst->len >= 4U && inst->words[3] < bound) {
-            out_ids[n++] = inst->words[3];
+        if (inst->len >= 4U) {
+            PUSH_USED_ID(inst->words[3]);
         }
         *out_n = n;
-        return;
+        return true;
     } else if (rid_op == 2U) {
         start = 3U;
     } else if (rid_op == 1U) {
@@ -487,11 +503,30 @@ static void spv_collect_used_ids(const SpvInst *inst, uint32_t bound, uint32_t *
     }
 
     for (uint32_t k = start; k < end; ++k) {
-        if (inst->words[k] < bound) {
-            out_ids[n++] = inst->words[k];
-        }
+        PUSH_USED_ID(inst->words[k]);
     }
+#undef PUSH_USED_ID
     *out_n = n;
+    return true;
+}
+
+static bool spv_is_annotation_op(uint16_t op)
+{
+    return op == SPV_OP_DECORATE || op == SPV_OP_MEMBER_DECORATE ||
+           op == SPV_OP_DECORATION_GROUP || op == SPV_OP_GROUP_DECORATE ||
+           op == SPV_OP_GROUP_MEMBER_DECORATE || op == SPV_OP_DECORATE_ID ||
+           op == SPV_OP_DECORATE_STRING || op == SPV_OP_MEMBER_DECORATE_STRING;
+}
+
+static bool spv_is_pre_annotation_op(uint16_t op)
+{
+    return op == SPV_OP_CAPABILITY || op == SPV_OP_EXTENSION ||
+           op == SPV_OP_EXT_INST_IMPORT || op == SPV_OP_MEMORY_MODEL ||
+           op == SPV_OP_ENTRY_POINT || op == SPV_OP_EXECUTION_MODE ||
+           op == SPV_OP_EXECUTION_MODE_ID || op == SPV_OP_STRING ||
+           op == SPV_OP_SOURCE_EXTENSION || op == SPV_OP_SOURCE ||
+           op == SPV_OP_SOURCE_CONTINUED || op == SPV_OP_NAME ||
+           op == SPV_OP_MEMBER_NAME || op == SPV_OP_MODULE_PROCESSED;
 }
 
 static Fsr4PostpassKind detect_postpass_kind(const uint32_t *words, size_t word_count)
@@ -798,7 +833,8 @@ static bool mark_list_consts(
     uint32_t bound,
     const uint8_t *is_const_id,
     uint8_t *const_live,
-    uint32_t *op_scratch)
+    uint32_t *op_scratch,
+    uint32_t op_scratch_cap)
 {
     for (size_t i = 0U; i < list->count; ++i) {
         const SpvInst *in = &list->items[i];
@@ -806,7 +842,9 @@ static bool mark_list_consts(
             continue;
         }
         uint32_t n_used = 0U;
-        spv_collect_used_ids(in, bound, op_scratch, &n_used);
+        if (!spv_collect_used_ids(in, bound, op_scratch, op_scratch_cap, &n_used)) {
+            return false;
+        }
         for (uint32_t k = 0U; k < n_used; ++k) {
             uint32_t uid = op_scratch[k];
             if (uid < bound && is_const_id[uid]) {
@@ -867,6 +905,7 @@ static bool patch_postpass_int8(
     uint32_t *result_buf = NULL;
 
     /* 1. Parse all instructions */
+    uint32_t op_scratch_cap = 1024U;
     size_t pos = 5U;
     while (pos < in_word_count) {
         uint32_t hdr = in_words[pos];
@@ -876,6 +915,9 @@ static bool patch_postpass_int8(
         }
         if (!inst_list_push(&orig, &in_words[pos], len)) {
             goto cleanup;
+        }
+        if (len > op_scratch_cap) {
+            op_scratch_cap = len;
         }
         pos += len;
     }
@@ -898,7 +940,7 @@ static bool patch_postpass_int8(
     inst_blk = (int32_t *)malloc(orig.count * sizeof(int32_t));
     lbl_to_blk = (int32_t *)malloc((size_t)bound * sizeof(int32_t));
     worklist = (size_t *)malloc(orig.count * sizeof(size_t));
-    op_scratch = (uint32_t *)malloc(1024U * sizeof(uint32_t));
+    op_scratch = (uint32_t *)malloc((size_t)op_scratch_cap * sizeof(uint32_t));
 
     if (!def_idx || !u32_const_val || !is_u32_const || !f32_const_val || !is_f32_const ||
         !is_const_id || !const_live || !used_by_pos || !used_by_neg ||
@@ -1049,7 +1091,9 @@ static bool patch_postpass_int8(
     for (size_t i = first_func_idx; i < orig.count; ++i) {
         const SpvInst *in = &orig.items[i];
         uint32_t n_used = 0U;
-        spv_collect_used_ids(in, bound, op_scratch, &n_used);
+        if (!spv_collect_used_ids(in, bound, op_scratch, op_scratch_cap, &n_used)) {
+            goto cleanup;
+        }
         for (uint32_t k = 0U; k < n_used; ++k) {
             uint32_t uid = op_scratch[k];
             if (uid < bound) {
@@ -1682,7 +1726,10 @@ static bool patch_postpass_int8(
             size_t idx = worklist[wl_head++];
             const SpvInst *in = &orig.items[idx];
             uint32_t n_used = 0U;
-            spv_collect_used_ids(in, bound, op_scratch, &n_used);
+            if (!spv_collect_used_ids(in, bound, op_scratch, op_scratch_cap, &n_used)) {
+                free(keep);
+                goto cleanup;
+            }
             for (uint32_t k = 0U; k < n_used; ++k) {
                 uint32_t uid = op_scratch[k];
                 if (uid < bound && !is_head_fdiv[uid] && def_idx[uid] >= (int32_t)first_func_idx) {
@@ -1726,7 +1773,7 @@ static bool patch_postpass_int8(
         }
 
         for (size_t i = first_func_idx; i < orig.count; ++i) {
-            if (!orig.items[i].alive || orig.items[i].op != SPV_OP_LABEL) {
+            if (!orig.items[i].alive || orig.items[i].op != SPV_OP_LABEL || orig.items[i].len < 2U) {
                 continue;
             }
             uint32_t lbl = orig.items[i].words[1];
@@ -1822,7 +1869,9 @@ static bool patch_postpass_int8(
         const SpvInst *in = &orig.items[i];
         if (!in->alive) continue;
         uint32_t n_used = 0U;
-        spv_collect_used_ids(in, bound, op_scratch, &n_used);
+        if (!spv_collect_used_ids(in, bound, op_scratch, op_scratch_cap, &n_used)) {
+            goto cleanup;
+        }
         for (uint32_t k = 0U; k < n_used; ++k) {
             uint32_t uid = op_scratch[k];
             if (uid < bound && is_const_id[uid]) {
@@ -1830,10 +1879,14 @@ static bool patch_postpass_int8(
             }
         }
     }
-    mark_list_consts(&injected_load, bound, is_const_id, const_live, op_scratch);
+    if (!mark_list_consts(&injected_load, bound, is_const_id, const_live, op_scratch, op_scratch_cap)) {
+        goto cleanup;
+    }
     for (uint32_t sp = 0U; sp < 4U; ++sp) {
-        mark_list_consts(&injected_rec[sp], bound, is_const_id, const_live, op_scratch);
-        mark_list_consts(&injected_recon[sp], bound, is_const_id, const_live, op_scratch);
+        if (!mark_list_consts(&injected_rec[sp], bound, is_const_id, const_live, op_scratch, op_scratch_cap) ||
+            !mark_list_consts(&injected_recon[sp], bound, is_const_id, const_live, op_scratch, op_scratch_cap)) {
+            goto cleanup;
+        }
     }
 
     /* Transitively keep constituents of live OpConstantComposite */
@@ -1889,7 +1942,7 @@ static bool patch_postpass_int8(
 
     /* 10. Assemble final instruction stream with strict SPIR-V section ordering */
     size_t last_cap_idx = 0U;
-    size_t last_dec_idx = 0U;
+    size_t dec_insert_after_idx = 0U;
     bool have_cap = false;
     bool have_dec = false;
     for (size_t i = 0U; i < first_func_idx; ++i) {
@@ -1897,12 +1950,12 @@ static bool patch_postpass_int8(
         if (op == SPV_OP_CAPABILITY) {
             last_cap_idx = i;
             have_cap = true;
-        } else if (op == SPV_OP_DECORATE || op == SPV_OP_MEMBER_DECORATE ||
-                   op == SPV_OP_DECORATION_GROUP || op == SPV_OP_GROUP_DECORATE ||
-                   op == SPV_OP_GROUP_MEMBER_DECORATE || op == SPV_OP_DECORATE_ID ||
-                   op == SPV_OP_DECORATE_STRING || op == SPV_OP_MEMBER_DECORATE_STRING) {
-            last_dec_idx = i;
+        }
+        if (spv_is_annotation_op(op)) {
+            dec_insert_after_idx = i;
             have_dec = true;
+        } else if (!have_dec && spv_is_pre_annotation_op(op)) {
+            dec_insert_after_idx = i;
         }
     }
     if (!have_cap) {
@@ -1915,14 +1968,6 @@ static bool patch_postpass_int8(
         const SpvInst *in = &orig.items[i];
 
         if (i == first_func_idx) {
-            if (!emitted_decs) {
-                for (size_t k = 0U; k < new_decs.count; ++k) {
-                    if (!inst_list_push(&out_insts, new_decs.items[k].words, new_decs.items[k].len)) {
-                        goto cleanup;
-                    }
-                }
-                emitted_decs = true;
-            }
             for (size_t k = 0U; k < new_types.count; ++k) {
                 if (!inst_list_push(&out_insts, new_types.items[k].words, new_types.items[k].len)) {
                     goto cleanup;
@@ -1940,7 +1985,11 @@ static bool patch_postpass_int8(
                     drop = true;
                 } else if (in->op == SPV_OP_MEMORY_MODEL && in->len >= 3U &&
                            in->words[1] == SPV_ADDR_LOGICAL) {
-                    uint32_t mm[3] = { in->words[0], SPV_ADDR_PHYSICAL_STORAGE_BUFFER64, in->words[2] };
+                    uint32_t mm[3] = {
+                        (3U << 16U) | SPV_OP_MEMORY_MODEL,
+                        SPV_ADDR_PHYSICAL_STORAGE_BUFFER64,
+                        in->words[2]
+                    };
                     if (!inst_list_push(&out_insts, mm, 3U)) goto cleanup;
                     drop = true;
                 } else if (in->op == SPV_OP_DECORATE || in->op == SPV_OP_DECORATE_ID ||
@@ -1971,7 +2020,7 @@ static bool patch_postpass_int8(
                 }
             }
         }
-        if (have_dec && i == last_dec_idx) {
+        if (i == dec_insert_after_idx && !emitted_decs) {
             for (size_t k = 0U; k < new_decs.count; ++k) {
                 if (!inst_list_push(&out_insts, new_decs.items[k].words, new_decs.items[k].len)) {
                     goto cleanup;
@@ -2012,7 +2061,7 @@ static bool patch_postpass_int8(
             }
         }
     }
-    if (!emitted_load) {
+    if (!emitted_decs || !emitted_load) {
         goto cleanup;
     }
 
@@ -2271,6 +2320,7 @@ static bool patch_postpass_fp8_cmat(
     uint32_t *result_buf = NULL;
 
     /* 1. Parse all instructions */
+    uint32_t op_scratch_cap = 512U;
     size_t pos = 5U;
     while (pos < in_word_count) {
         uint32_t hdr = in_words[pos];
@@ -2280,6 +2330,9 @@ static bool patch_postpass_fp8_cmat(
         }
         if (!inst_list_push(&orig, &in_words[pos], len)) {
             goto cleanup;
+        }
+        if (len > op_scratch_cap) {
+            op_scratch_cap = len;
         }
         pos += len;
     }
@@ -2297,7 +2350,7 @@ static bool patch_postpass_fp8_cmat(
     inst_blk = (int32_t *)malloc(orig.count * sizeof(int32_t));
     lbl_to_blk = (int32_t *)malloc((size_t)bound * sizeof(int32_t));
     worklist = (size_t *)malloc(orig.count * sizeof(size_t));
-    op_scratch = (uint32_t *)malloc(512U * sizeof(uint32_t));
+    op_scratch = (uint32_t *)malloc((size_t)op_scratch_cap * sizeof(uint32_t));
     if (!def_idx || !u32_const_val || !is_u32_const || !f32_const_val || !is_f32_const ||
         !is_const_id || !const_live || !is_head_fdiv || !id_alive || !tainted ||
         !inst_blk || !lbl_to_blk || !worklist || !op_scratch) {
@@ -2418,6 +2471,9 @@ static bool patch_postpass_fp8_cmat(
     uint32_t n_blks = 0U;
     for (size_t i = main_func_idx; i <= main_end_idx; ++i) {
         if (orig.items[i].op == SPV_OP_LABEL) {
+            if (orig.items[i].len < 2U) {
+                goto cleanup;
+            }
             n_blks++;
         }
     }
@@ -2466,7 +2522,8 @@ static bool patch_postpass_fp8_cmat(
             cmat_store_idx = i;
         }
     }
-    if (cmat_store_idx >= orig.count || inst_blk[cmat_store_idx] < 0) {
+    if (cmat_store_idx >= orig.count || inst_blk[cmat_store_idx] < 0 ||
+        orig.items[cmat_store_idx].len < 2U) {
         goto cleanup;
     }
     uint32_t head_blk = (uint32_t)inst_blk[cmat_store_idx];
@@ -2541,7 +2598,7 @@ static bool patch_postpass_fp8_cmat(
                 break;
             }
         }
-        if (raw_f == 0U || raw_f >= bound) {
+        if (raw_f == 0U || raw_f >= bound || def_idx[raw_f] < 0) {
             free(reach);
             goto cleanup;
         }
@@ -2730,7 +2787,7 @@ static bool patch_postpass_fp8_cmat(
         uint32_t ops[1] = { SPV_CAP_PHYS_STORAGE_BUF_ADDR };
         if (!emit_w(&new_caps, SPV_OP_CAPABILITY, ops, 1U)) goto cleanup;
     }
-    if (!has_ext_psb) {
+    if (!has_ext_psb && in_words[1] < 0x00010500U) {
         const char *ext_str = "SPV_KHR_physical_storage_buffer";
         uint32_t ext_words[10];
         size_t slen = strlen(ext_str) + 1U;
@@ -2831,6 +2888,9 @@ static bool patch_postpass_fp8_cmat(
     }
 
     /* 7. Build hoisted entry_ml_blk sequence: optional oy_base + 1x metadata BDA load */
+    if (inst_blk[def_idx[oy_base_id]] < 0) {
+        goto cleanup;
+    }
     bool hoisted_oy_base = ((uint32_t)inst_blk[def_idx[oy_base_id]] != entry_ml_blk);
     if (hoisted_oy_base) {
         const SpvInst *oyb = &orig.items[(size_t)def_idx[oy_base_id]];
@@ -3011,6 +3071,18 @@ static bool patch_postpass_fp8_cmat(
 
     /* 10. Reachability BFS over main's blocks (follow branches + SelectionMerge/LoopMerge targets) */
     {
+#define BFS_PUSH_LBL(lbl_id)                                \
+        do {                                                \
+            uint32_t _lid = (lbl_id);                       \
+            if (_lid < bound && lbl_to_blk[_lid] >= 0) {    \
+                uint32_t _nb = (uint32_t)lbl_to_blk[_lid];  \
+                if (!blk_reach[_nb]) {                      \
+                    blk_reach[_nb] = 1U;                    \
+                    bfs_q[qt++] = _nb;                      \
+                }                                           \
+            }                                               \
+        } while (0)
+
         uint32_t qh = 0U;
         uint32_t qt = 0U;
         blk_reach[0] = 1U;
@@ -3020,35 +3092,25 @@ static bool patch_postpass_fp8_cmat(
             for (size_t i = blk_start[b]; i <= blk_end[b]; ++i) {
                 const SpvInst *in = &orig.items[i];
                 if (!in->alive) continue;
-                uint32_t tgts[8];
-                uint32_t nt = 0U;
                 if (in->op == SPV_OP_BRANCH && in->len == 2U) {
-                    tgts[nt++] = in->words[1];
+                    BFS_PUSH_LBL(in->words[1]);
                 } else if (in->op == SPV_OP_BRANCH_CONDITIONAL && in->len >= 4U) {
-                    tgts[nt++] = in->words[2];
-                    tgts[nt++] = in->words[3];
+                    BFS_PUSH_LBL(in->words[2]);
+                    BFS_PUSH_LBL(in->words[3]);
                 } else if (in->op == SPV_OP_SELECTION_MERGE && in->len >= 2U) {
-                    tgts[nt++] = in->words[1];
+                    BFS_PUSH_LBL(in->words[1]);
                 } else if (in->op == SPV_OP_LOOP_MERGE && in->len >= 3U) {
-                    tgts[nt++] = in->words[1];
-                    tgts[nt++] = in->words[2];
+                    BFS_PUSH_LBL(in->words[1]);
+                    BFS_PUSH_LBL(in->words[2]);
                 } else if (in->op == SPV_OP_SWITCH && in->len >= 3U) {
-                    tgts[nt++] = in->words[2];
-                    for (uint32_t k = 4U; k < in->len && nt < 8U; k += 2U) {
-                        tgts[nt++] = in->words[k];
-                    }
-                }
-                for (uint32_t k = 0U; k < nt; ++k) {
-                    if (tgts[k] < bound && lbl_to_blk[tgts[k]] >= 0) {
-                        uint32_t nb = (uint32_t)lbl_to_blk[tgts[k]];
-                        if (!blk_reach[nb]) {
-                            blk_reach[nb] = 1U;
-                            bfs_q[qt++] = nb;
-                        }
+                    BFS_PUSH_LBL(in->words[2]);
+                    for (uint32_t k = 4U; k < in->len; k += 2U) {
+                        BFS_PUSH_LBL(in->words[k]);
                     }
                 }
             }
         }
+#undef BFS_PUSH_LBL
         for (uint32_t b = 0U; b < n_blks; ++b) {
             if (!blk_reach[b]) {
                 for (size_t i = blk_start[b]; i <= blk_end[b]; ++i) {
@@ -3136,7 +3198,10 @@ static bool patch_postpass_fp8_cmat(
             size_t idx = worklist[wl_head++];
             const SpvInst *in = &orig.items[idx];
             uint32_t n_used = 0U;
-            spv_collect_used_ids(in, bound, op_scratch, &n_used);
+            if (!spv_collect_used_ids(in, bound, op_scratch, op_scratch_cap, &n_used)) {
+                free(keep);
+                goto cleanup;
+            }
             for (uint32_t k = 0U; k < n_used; ++k) {
                 uint32_t uid = op_scratch[k];
                 if (uid < bound && !is_head_fdiv[uid] &&
@@ -3165,7 +3230,9 @@ static bool patch_postpass_fp8_cmat(
         const SpvInst *in = &orig.items[i];
         if (!in->alive) continue;
         uint32_t n_used = 0U;
-        spv_collect_used_ids(in, bound, op_scratch, &n_used);
+        if (!spv_collect_used_ids(in, bound, op_scratch, op_scratch_cap, &n_used)) {
+            goto cleanup;
+        }
         for (uint32_t k = 0U; k < n_used; ++k) {
             if (op_scratch[k] == sh_var) {
                 drop_sh_var = false;
@@ -3259,7 +3326,9 @@ static bool patch_postpass_fp8_cmat(
         const SpvInst *in = &orig.items[i];
         if (!in->alive) continue;
         uint32_t n_used = 0U;
-        spv_collect_used_ids(in, bound, op_scratch, &n_used);
+        if (!spv_collect_used_ids(in, bound, op_scratch, op_scratch_cap, &n_used)) {
+            goto cleanup;
+        }
         for (uint32_t k = 0U; k < n_used; ++k) {
             uint32_t uid = op_scratch[k];
             if (uid < bound && is_const_id[uid]) {
@@ -3267,8 +3336,10 @@ static bool patch_postpass_fp8_cmat(
             }
         }
     }
-    mark_list_consts(&injected_entry, bound, is_const_id, const_live, op_scratch);
-    mark_list_consts(&injected_head, bound, is_const_id, const_live, op_scratch);
+    if (!mark_list_consts(&injected_entry, bound, is_const_id, const_live, op_scratch, op_scratch_cap) ||
+        !mark_list_consts(&injected_head, bound, is_const_id, const_live, op_scratch, op_scratch_cap)) {
+        goto cleanup;
+    }
     for (int iter = 0; iter < 8; ++iter) {
         bool c_changed = false;
         for (size_t i = 0U; i < first_func_idx; ++i) {
@@ -3312,7 +3383,9 @@ static bool patch_postpass_fp8_cmat(
                 goto cleanup;
             }
             uint32_t n_used = 0U;
-            spv_collect_used_ids(in, bound, op_scratch, &n_used);
+            if (!spv_collect_used_ids(in, bound, op_scratch, op_scratch_cap, &n_used)) {
+                goto cleanup;
+            }
             for (uint32_t k = 0U; k < n_used; ++k) {
                 if (op_scratch[k] < bound && tainted[op_scratch[k]]) {
                     goto cleanup;
@@ -3336,7 +3409,7 @@ static bool patch_postpass_fp8_cmat(
 
     /* 17. Assemble final SPIR-V stream in strict section order */
     size_t last_cap_idx = 0U;
-    size_t last_dec_idx = 0U;
+    size_t dec_insert_after_idx = 0U;
     bool have_cap = false;
     bool have_dec = false;
     for (size_t i = 0U; i < first_func_idx; ++i) {
@@ -3344,12 +3417,12 @@ static bool patch_postpass_fp8_cmat(
         if (op == SPV_OP_CAPABILITY) {
             last_cap_idx = i;
             have_cap = true;
-        } else if (op == SPV_OP_DECORATE || op == SPV_OP_MEMBER_DECORATE ||
-                   op == SPV_OP_DECORATION_GROUP || op == SPV_OP_GROUP_DECORATE ||
-                   op == SPV_OP_GROUP_MEMBER_DECORATE || op == SPV_OP_DECORATE_ID ||
-                   op == SPV_OP_DECORATE_STRING || op == SPV_OP_MEMBER_DECORATE_STRING) {
-            last_dec_idx = i;
+        }
+        if (spv_is_annotation_op(op)) {
+            dec_insert_after_idx = i;
             have_dec = true;
+        } else if (!have_dec && spv_is_pre_annotation_op(op)) {
+            dec_insert_after_idx = i;
         }
     }
     if (!have_cap) {
@@ -3363,14 +3436,6 @@ static bool patch_postpass_fp8_cmat(
         const SpvInst *in = &orig.items[i];
 
         if (i == first_func_idx) {
-            if (!emitted_decs) {
-                for (size_t k = 0U; k < new_decs.count; ++k) {
-                    if (!inst_list_push(&out_insts, new_decs.items[k].words, new_decs.items[k].len)) {
-                        goto cleanup;
-                    }
-                }
-                emitted_decs = true;
-            }
             for (size_t k = 0U; k < new_types.count; ++k) {
                 if (!inst_list_push(&out_insts, new_types.items[k].words, new_types.items[k].len)) {
                     goto cleanup;
@@ -3389,33 +3454,48 @@ static bool patch_postpass_fp8_cmat(
                     drop = true;
                 } else if (in->op == SPV_OP_MEMORY_MODEL && in->len >= 3U &&
                            in->words[1] == SPV_ADDR_LOGICAL) {
-                    uint32_t mm[3] = { in->words[0], SPV_ADDR_PHYSICAL_STORAGE_BUFFER64, in->words[2] };
+                    uint32_t mm[3] = {
+                        (3U << 16U) | SPV_OP_MEMORY_MODEL,
+                        SPV_ADDR_PHYSICAL_STORAGE_BUFFER64,
+                        in->words[2]
+                    };
                     if (!inst_list_push(&out_insts, mm, 3U)) goto cleanup;
                     drop = true;
                 } else if (in->op == SPV_OP_ENTRY_POINT && drop_sh_var && in->len >= 4U) {
-                    uint32_t ep_buf[64];
-                    if (in->len <= 64U) {
-                        uint32_t iface_start = 3U;
-                        while (iface_start < in->len) {
-                            uint32_t w = in->words[iface_start++];
-                            if (((w & 0xFFU) == 0U) || (((w >> 8U) & 0xFFU) == 0U) ||
-                                (((w >> 16U) & 0xFFU) == 0U) || (((w >> 24U) & 0xFFU) == 0U)) {
-                                break;
-                            }
+                    uint32_t ep_stack[64];
+                    uint32_t *ep_buf = ep_stack;
+                    if (in->len > 64U) {
+                        ep_buf = (uint32_t *)malloc((size_t)in->len * sizeof(uint32_t));
+                        if (!ep_buf) {
+                            goto cleanup;
                         }
-                        uint32_t out_n = 0U;
-                        for (uint32_t k = 0U; k < iface_start && k < in->len; ++k) {
+                    }
+                    uint32_t iface_start = 3U;
+                    while (iface_start < in->len) {
+                        uint32_t w = in->words[iface_start++];
+                        if (((w & 0xFFU) == 0U) || (((w >> 8U) & 0xFFU) == 0U) ||
+                            (((w >> 16U) & 0xFFU) == 0U) || (((w >> 24U) & 0xFFU) == 0U)) {
+                            break;
+                        }
+                    }
+                    uint32_t out_n = 0U;
+                    for (uint32_t k = 0U; k < iface_start && k < in->len; ++k) {
+                        ep_buf[out_n++] = in->words[k];
+                    }
+                    for (uint32_t k = iface_start; k < in->len; ++k) {
+                        if (in->words[k] != sh_var) {
                             ep_buf[out_n++] = in->words[k];
                         }
-                        for (uint32_t k = iface_start; k < in->len; ++k) {
-                            if (in->words[k] != sh_var) {
-                                ep_buf[out_n++] = in->words[k];
-                            }
-                        }
-                        ep_buf[0] = (out_n << 16U) | SPV_OP_ENTRY_POINT;
-                        if (!inst_list_push(&out_insts, ep_buf, out_n)) goto cleanup;
-                        drop = true;
                     }
+                    ep_buf[0] = (out_n << 16U) | SPV_OP_ENTRY_POINT;
+                    bool pushed = inst_list_push(&out_insts, ep_buf, out_n);
+                    if (ep_buf != ep_stack) {
+                        free(ep_buf);
+                    }
+                    if (!pushed) {
+                        goto cleanup;
+                    }
+                    drop = true;
                 } else if (in->op == SPV_OP_DECORATE || in->op == SPV_OP_MEMBER_DECORATE ||
                            in->op == SPV_OP_DECORATE_ID || in->op == SPV_OP_DECORATE_STRING ||
                            in->op == SPV_OP_MEMBER_DECORATE_STRING ||
@@ -3445,7 +3525,7 @@ static bool patch_postpass_fp8_cmat(
                 }
             }
         }
-        if (have_dec && i == last_dec_idx) {
+        if (i == dec_insert_after_idx && !emitted_decs) {
             for (size_t k = 0U; k < new_decs.count; ++k) {
                 if (!inst_list_push(&out_insts, new_decs.items[k].words, new_decs.items[k].len)) {
                     goto cleanup;
@@ -3470,7 +3550,7 @@ static bool patch_postpass_fp8_cmat(
             emitted_head = true;
         }
     }
-    if (!emitted_entry || !emitted_head) {
+    if (!emitted_decs || !emitted_entry || !emitted_head) {
         goto cleanup;
     }
 
@@ -3718,9 +3798,12 @@ bool fsr4_prepass_spirv_patch(
     uint8_t *const_live = NULL;
     uint8_t *id_alive = NULL;
     uint8_t *tainted = NULL;
+    uint8_t *fn_live = NULL;
+    size_t *fn_q = NULL;
     uint32_t *op_scratch = NULL;
     uint32_t *result_buf = NULL;
 
+    uint32_t op_scratch_cap = 256U;
     {
         size_t pos = 5U;
         while (pos < in_word_count) {
@@ -3731,6 +3814,9 @@ bool fsr4_prepass_spirv_patch(
             }
             if (!inst_list_push(&orig, &in_words[pos], len)) {
                 goto cleanup;
+            }
+            if (len > op_scratch_cap) {
+                op_scratch_cap = len;
             }
             pos += len;
         }
@@ -3743,7 +3829,7 @@ bool fsr4_prepass_spirv_patch(
     const_live = (uint8_t *)calloc((size_t)bound, sizeof(uint8_t));
     id_alive = (uint8_t *)calloc((size_t)bound, sizeof(uint8_t));
     tainted = (uint8_t *)calloc((size_t)bound, sizeof(uint8_t));
-    op_scratch = (uint32_t *)malloc(256U * sizeof(uint32_t));
+    op_scratch = (uint32_t *)malloc((size_t)op_scratch_cap * sizeof(uint32_t));
     if (!def_idx || !u32_const_val || !is_u32_const || !is_const_id ||
         !const_live || !id_alive || !tainted || !op_scratch) {
         goto cleanup;
@@ -3826,8 +3912,8 @@ bool fsr4_prepass_spirv_patch(
         }
     }
 
-    if (first_func_idx >= orig.count || entry_func_id == 0U || wg_id_var == 0U ||
-        t_u32 == 0U || t_f16 == 0U || t_f32 == 0U) {
+    if (first_func_idx >= orig.count || entry_func_id == 0U || entry_func_id >= bound ||
+        wg_id_var == 0U || t_u32 == 0U || t_f16 == 0U || t_f32 == 0U) {
         goto cleanup;
     }
 
@@ -4036,10 +4122,81 @@ bool fsr4_prepass_spirv_patch(
         orig.items[i].alive = false;
     }
 
-    /* Drop helper functions (e.g. CoopMatSaturationFixup) not referenced by surviving main */
-    for (size_t i = first_func_idx; i < orig.count; ++i) {
-        if (i < main_func_idx || i > main_end_idx) {
-            orig.items[i].alive = false;
+    /* Keep reachable helper functions called by surviving main (and transitively by them);
+     * drop unreachable helpers (e.g. CoopMatSaturationFixup only called from the killed stem). */
+    {
+        size_t n_funcs = 0U;
+        for (size_t i = first_func_idx; i < orig.count; ++i) {
+            if (orig.items[i].op == SPV_OP_FUNCTION) {
+                n_funcs++;
+            }
+        }
+        fn_live = (uint8_t *)calloc((size_t)bound, sizeof(uint8_t));
+        fn_q = (size_t *)malloc((n_funcs + 1U) * sizeof(size_t));
+        if (!fn_live || !fn_q) {
+            goto cleanup;
+        }
+        size_t fqh = 0U;
+        size_t fqt = 0U;
+        fn_live[entry_func_id] = 1U;
+        fn_q[fqt++] = main_func_idx;
+        while (fqh < fqt) {
+            size_t f_start = fn_q[fqh++];
+            size_t f_end = orig.count;
+            for (size_t j = f_start + 1U; j < orig.count; ++j) {
+                if (orig.items[j].op == SPV_OP_FUNCTION_END) {
+                    f_end = j;
+                    break;
+                }
+            }
+            if (f_end >= orig.count) {
+                goto cleanup;
+            }
+            for (size_t i = f_start; i <= f_end; ++i) {
+                const SpvInst *in = &orig.items[i];
+                if (!in->alive || in->op != SPV_OP_FUNCTION_CALL) {
+                    continue;
+                }
+                if (in->len < 4U) {
+                    goto cleanup;
+                }
+                uint32_t callee = in->words[3];
+                if (callee >= bound || def_idx[callee] < (int32_t)first_func_idx) {
+                    goto cleanup;
+                }
+                size_t c_start = (size_t)def_idx[callee];
+                if (orig.items[c_start].op != SPV_OP_FUNCTION) {
+                    goto cleanup;
+                }
+                if (!fn_live[callee]) {
+                    fn_live[callee] = 1U;
+                    fn_q[fqt++] = c_start;
+                }
+            }
+        }
+        for (size_t i = first_func_idx; i < orig.count; ) {
+            if (orig.items[i].op == SPV_OP_FUNCTION) {
+                size_t f_end = orig.count;
+                for (size_t j = i + 1U; j < orig.count; ++j) {
+                    if (orig.items[j].op == SPV_OP_FUNCTION_END) {
+                        f_end = j;
+                        break;
+                    }
+                }
+                if (f_end >= orig.count) {
+                    goto cleanup;
+                }
+                uint32_t fid = (orig.items[i].len >= 3U) ? orig.items[i].words[2] : 0U;
+                if (fid == 0U || fid >= bound || !fn_live[fid]) {
+                    for (size_t j = i; j <= f_end; ++j) {
+                        orig.items[j].alive = false;
+                    }
+                }
+                i = f_end + 1U;
+            } else {
+                orig.items[i].alive = false;
+                ++i;
+            }
         }
     }
 
@@ -4088,6 +4245,9 @@ bool fsr4_prepass_spirv_patch(
         if (in->alive && in->op == SPV_OP_VARIABLE && in->len >= 4U &&
             in->words[1] < bound && tainted[in->words[1]]) {
             in->alive = false;
+            if (in->words[2] < bound) {
+                tainted[in->words[2]] = 1U;
+            }
         }
     }
     /* Drop tainted global types/pointers/functions */
@@ -4382,17 +4542,23 @@ bool fsr4_prepass_spirv_patch(
     }
 #undef U32C
 
-    /* 8. Mark surviving IDs and verify zero tainted references survive in main */
+    /* 8. Mark surviving IDs and verify zero tainted references survive in any alive function */
     for (size_t i = 0U; i < orig.count; ++i) {
         const SpvInst *in = &orig.items[i];
         if (!in->alive) continue;
-        if (i >= main_func_idx && i <= main_end_idx) {
+        if (i >= first_func_idx) {
             uint32_t rid_op = spv_result_id_operand(in->op, in->len);
             if (rid_op == 2U && in->words[1] < bound && tainted[in->words[1]]) {
                 goto cleanup;
             }
+            if (in->op == SPV_OP_FUNCTION && in->len >= 5U &&
+                in->words[4] < bound && tainted[in->words[4]]) {
+                goto cleanup;
+            }
             uint32_t n_used = 0U;
-            spv_collect_used_ids(in, bound, op_scratch, &n_used);
+            if (!spv_collect_used_ids(in, bound, op_scratch, op_scratch_cap, &n_used)) {
+                goto cleanup;
+            }
             for (uint32_t k = 0U; k < n_used; ++k) {
                 if (op_scratch[k] < bound && tainted[op_scratch[k]]) {
                     goto cleanup;
@@ -4407,7 +4573,7 @@ bool fsr4_prepass_spirv_patch(
 
     /* 9. Assemble final SPIR-V stream in strict section order */
     size_t last_cap_idx = 0U;
-    size_t last_dec_idx = 0U;
+    size_t dec_insert_after_idx = 0U;
     bool have_cap = false;
     bool have_dec = false;
     for (size_t i = 0U; i < first_func_idx; ++i) {
@@ -4415,12 +4581,12 @@ bool fsr4_prepass_spirv_patch(
         if (op == SPV_OP_CAPABILITY) {
             last_cap_idx = i;
             have_cap = true;
-        } else if (op == SPV_OP_DECORATE || op == SPV_OP_MEMBER_DECORATE ||
-                   op == SPV_OP_DECORATION_GROUP || op == SPV_OP_GROUP_DECORATE ||
-                   op == SPV_OP_GROUP_MEMBER_DECORATE || op == SPV_OP_DECORATE_ID ||
-                   op == SPV_OP_DECORATE_STRING || op == SPV_OP_MEMBER_DECORATE_STRING) {
-            last_dec_idx = i;
+        }
+        if (spv_is_annotation_op(op)) {
+            dec_insert_after_idx = i;
             have_dec = true;
+        } else if (!have_dec && spv_is_pre_annotation_op(op)) {
+            dec_insert_after_idx = i;
         }
     }
     if (!have_cap) {
@@ -4433,14 +4599,6 @@ bool fsr4_prepass_spirv_patch(
         const SpvInst *in = &orig.items[i];
 
         if (i == first_func_idx) {
-            if (!emitted_decs) {
-                for (size_t k = 0U; k < new_decs.count; ++k) {
-                    if (!inst_list_push(&out_insts, new_decs.items[k].words, new_decs.items[k].len)) {
-                        goto cleanup;
-                    }
-                }
-                emitted_decs = true;
-            }
             for (size_t k = 0U; k < new_types.count; ++k) {
                 if (!inst_list_push(&out_insts, new_types.items[k].words, new_types.items[k].len)) {
                     goto cleanup;
@@ -4469,7 +4627,11 @@ bool fsr4_prepass_spirv_patch(
                     drop = true;
                 } else if (in->op == SPV_OP_MEMORY_MODEL && in->len >= 3U &&
                            in->words[1] == SPV_ADDR_LOGICAL) {
-                    uint32_t mm[3] = { in->words[0], SPV_ADDR_PHYSICAL_STORAGE_BUFFER64, in->words[2] };
+                    uint32_t mm[3] = {
+                        (3U << 16U) | SPV_OP_MEMORY_MODEL,
+                        SPV_ADDR_PHYSICAL_STORAGE_BUFFER64,
+                        in->words[2]
+                    };
                     if (!inst_list_push(&out_insts, mm, 3U)) goto cleanup;
                     drop = true;
                 } else if (in->op == SPV_OP_DECORATE || in->op == SPV_OP_MEMBER_DECORATE ||
@@ -4501,7 +4663,7 @@ bool fsr4_prepass_spirv_patch(
                 }
             }
         }
-        if (have_dec && i == last_dec_idx) {
+        if (i == dec_insert_after_idx && !emitted_decs) {
             for (size_t k = 0U; k < new_decs.count; ++k) {
                 if (!inst_list_push(&out_insts, new_decs.items[k].words, new_decs.items[k].len)) {
                     goto cleanup;
@@ -4510,7 +4672,7 @@ bool fsr4_prepass_spirv_patch(
             emitted_decs = true;
         }
     }
-    if (!emitted_stem) {
+    if (!emitted_decs || !emitted_stem) {
         goto cleanup;
     }
 
@@ -4550,6 +4712,8 @@ bool fsr4_prepass_spirv_patch(
 cleanup:
     free(result_buf);
     free(op_scratch);
+    free(fn_q);
+    free(fn_live);
     free(tainted);
     free(id_alive);
     free(const_live);

@@ -891,6 +891,14 @@ typedef struct DeviceData {
     pthread_mutex_t                  ane_lock;
     VkAneInteropState                ane;
     VkHybridExecState                hybrid;
+    /* Cross-route slot sync, BDA realloc quiesce, and head_meta submit commit (guarded by hybrid.lock) */
+    pthread_cond_t                   hybrid_submit_cv;
+    uint32_t                         hybrid_active_submits;
+    uint32_t                         hybrid_realloc_waiters;
+    bool                             hybrid_slot_ane_pending[HYBRID_FRAME_SLOTS];
+    uint64_t                         hybrid_slot_head_meta_bda[HYBRID_FRAME_SLOTS];
+    uint32_t                         hybrid_slot_head_meta_w[HYBRID_FRAME_SLOTS];
+    uint32_t                         hybrid_slot_head_meta_h[HYBRID_FRAME_SLOTS];
     VkMlfiState                      mlfi;
 
     /* Optional opt-in live profiler (FSR4_ANE_PROFILE=1, zero overhead when off) */
@@ -999,6 +1007,12 @@ bool vk_ane_record_drain_commands_pair(
     VkBuffer in_buf0,
     VkBuffer in_buf1,
     uint32_t queue_family_index);
+
+/* Hybrid submit-time synchronization & head_meta commit helpers (vk_hybrid_exec.c) */
+void vk_hybrid_submit_begin(DeviceData *dev);
+void vk_hybrid_submit_end(DeviceData *dev);
+void vk_hybrid_mark_slot_ane_pending(DeviceData *dev, uint32_t slot_idx);
+void vk_hybrid_commit_head_meta_cache(DeviceData *dev, uint32_t slot_idx);
 
 /* Sentinel & queue submit interception (vk_sentinel_submit.c) */
 VKAPI_ATTR void VKAPI_CALL layer_vkUpdateDescriptorSets(

@@ -197,6 +197,9 @@ static bool mlfi_create_pipe(
     VkPipelineLayout *out_pl,
     VkPipeline *out_pipe)
 {
+    *out_pl = VK_NULL_HANDLE;
+    *out_pipe = VK_NULL_HANDLE;
+
     VkPushConstantRange pcr;
     memset(&pcr, 0, sizeof(pcr));
     pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -247,6 +250,8 @@ static bool mlfi_create_pipe(
 }
 
 static bool mlfi_create_timeline_sem(DeviceData *dev, bool export_opaque, VkSemaphore *out_sem) {
+    *out_sem = VK_NULL_HANDLE;
+
     VkExportSemaphoreCreateInfo esci;
     memset(&esci, 0, sizeof(esci));
     esci.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
@@ -263,7 +268,11 @@ static bool mlfi_create_timeline_sem(DeviceData *dev, bool export_opaque, VkSema
     memset(&sci, 0, sizeof(sci));
     sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
     sci.pNext = &tci;
-    return dev->vt.CreateSemaphore(dev->device, &sci, NULL, out_sem) == VK_SUCCESS;
+    if (dev->vt.CreateSemaphore(dev->device, &sci, NULL, out_sem) != VK_SUCCESS) {
+        *out_sem = VK_NULL_HANDLE;
+        return false;
+    }
+    return true;
 }
 
 static void mlfi_unload_slot_locked(DeviceData *dev, VkMlfiProgramSlot *ps) {
@@ -280,7 +289,6 @@ static void mlfi_unload_slot_locked(DeviceData *dev, VkMlfiProgramSlot *ps) {
     }
     for (uint32_t b = 0; b < MLFI_MAX_BANKS; ++b) {
         VkMlfiBank *bk = &ps->banks[b];
-        if (!bk->valid) continue;
         if (bk->in_buf != VK_NULL_HANDLE && dev->vt.DestroyBuffer)
             dev->vt.DestroyBuffer(dev->device, bk->in_buf, NULL);
         if (bk->in_mem != VK_NULL_HANDLE && dev->vt.FreeMemory)
@@ -295,8 +303,104 @@ static void mlfi_unload_slot_locked(DeviceData *dev, VkMlfiProgramSlot *ps) {
     memset(ps, 0, sizeof(*ps));
 }
 
+static void mlfi_destroy_cmd_pool_locked(DeviceData *dev) {
+    VkMlfiState *st = &dev->mlfi;
+    if (st->cmd_pool != VK_NULL_HANDLE && dev->vt.DestroyCommandPool) {
+        dev->vt.DestroyCommandPool(dev->device, st->cmd_pool, NULL);
+    }
+    st->cmd_pool = VK_NULL_HANDLE;
+    st->cmd_pool_qf = UINT32_MAX;
+    for (uint32_t f = 0; f < MLFI_FRAME_SLOTS; ++f) {
+        memset(st->frame_slots[f].cmd_pack, 0, sizeof(st->frame_slots[f].cmd_pack));
+        memset(st->frame_slots[f].cmd_unpack, 0, sizeof(st->frame_slots[f].cmd_unpack));
+    }
+}
+
+static void mlfi_destroy_pipelines_locked(DeviceData *dev) {
+    VkMlfiState *st = &dev->mlfi;
+    if (st->tl_gpu_to_ane != VK_NULL_HANDLE && dev->vt.DestroySemaphore)
+        dev->vt.DestroySemaphore(dev->device, st->tl_gpu_to_ane, NULL);
+    st->tl_gpu_to_ane = VK_NULL_HANDLE;
+    if (st->tl_ane_to_gpu != VK_NULL_HANDLE && dev->vt.DestroySemaphore)
+        dev->vt.DestroySemaphore(dev->device, st->tl_ane_to_gpu, NULL);
+    st->tl_ane_to_gpu = VK_NULL_HANDLE;
+    if (st->tl_slot_done != VK_NULL_HANDLE && dev->vt.DestroySemaphore)
+        dev->vt.DestroySemaphore(dev->device, st->tl_slot_done, NULL);
+    st->tl_slot_done = VK_NULL_HANDLE;
+    if (st->pipe_stageB_pack != VK_NULL_HANDLE && dev->vt.DestroyPipeline)
+        dev->vt.DestroyPipeline(dev->device, st->pipe_stageB_pack, NULL);
+    st->pipe_stageB_pack = VK_NULL_HANDLE;
+    if (st->pl_stageB_pack != VK_NULL_HANDLE && dev->vt.DestroyPipelineLayout)
+        dev->vt.DestroyPipelineLayout(dev->device, st->pl_stageB_pack, NULL);
+    st->pl_stageB_pack = VK_NULL_HANDLE;
+    if (st->pipe_stageB_unpack != VK_NULL_HANDLE && dev->vt.DestroyPipeline)
+        dev->vt.DestroyPipeline(dev->device, st->pipe_stageB_unpack, NULL);
+    st->pipe_stageB_unpack = VK_NULL_HANDLE;
+    if (st->pl_stageB_unpack != VK_NULL_HANDLE && dev->vt.DestroyPipelineLayout)
+        dev->vt.DestroyPipelineLayout(dev->device, st->pl_stageB_unpack, NULL);
+    st->pl_stageB_unpack = VK_NULL_HANDLE;
+    if (st->pipe_tiled16 != VK_NULL_HANDLE && dev->vt.DestroyPipeline)
+        dev->vt.DestroyPipeline(dev->device, st->pipe_tiled16, NULL);
+    st->pipe_tiled16 = VK_NULL_HANDLE;
+    if (st->pl_tiled16 != VK_NULL_HANDLE && dev->vt.DestroyPipelineLayout)
+        dev->vt.DestroyPipelineLayout(dev->device, st->pl_tiled16, NULL);
+    st->pl_tiled16 = VK_NULL_HANDLE;
+    if (st->desc_pool != VK_NULL_HANDLE && dev->vt.DestroyDescriptorPool)
+        dev->vt.DestroyDescriptorPool(dev->device, st->desc_pool, NULL);
+    st->desc_pool = VK_NULL_HANDLE;
+    for (uint32_t f = 0; f < MLFI_FRAME_SLOTS; ++f) {
+        memset(st->frame_slots[f].ds_pack, 0, sizeof(st->frame_slots[f].ds_pack));
+        memset(st->frame_slots[f].ds_unpack, 0, sizeof(st->frame_slots[f].ds_unpack));
+        st->frame_slots[f].slot_done_point = 0ULL;
+    }
+    if (st->dsl_ssbo2 != VK_NULL_HANDLE && dev->vt.DestroyDescriptorSetLayout)
+        dev->vt.DestroyDescriptorSetLayout(dev->device, st->dsl_ssbo2, NULL);
+    st->dsl_ssbo2 = VK_NULL_HANDLE;
+    st->use_timeline = false;
+    st->pipelines_ready = false;
+}
+
+static bool mlfi_wait_timelines_unlocked(
+    DeviceData *dev,
+    VkSemaphore tl_done,
+    uint64_t done_pt,
+    VkSemaphore tl_a2g,
+    uint64_t ane_pt)
+{
+    VkSemaphore sems[2];
+    uint64_t vals[2];
+    uint32_t cnt = 0U;
+    if (tl_done != VK_NULL_HANDLE && done_pt > 0ULL) {
+        sems[cnt] = tl_done;
+        vals[cnt] = done_pt;
+        cnt++;
+    }
+    if (tl_a2g != VK_NULL_HANDLE && ane_pt > 0ULL) {
+        sems[cnt] = tl_a2g;
+        vals[cnt] = ane_pt;
+        cnt++;
+    }
+    if (cnt == 0U) {
+        return true;
+    }
+    if (!dev->vt.WaitSemaphores) {
+        return false;
+    }
+    VkSemaphoreWaitInfo wi;
+    memset(&wi, 0, sizeof(wi));
+    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    wi.semaphoreCount = cnt;
+    wi.pSemaphores = sems;
+    wi.pValues = vals;
+    uint64_t timeout_ms = (dev->timeout_ms > 0) ? (uint64_t)dev->timeout_ms
+                                                : (uint64_t)ANE_DEFAULT_TIMEOUT_MS;
+    uint64_t timeout_ns = timeout_ms * 1000000ULL;
+    return dev->vt.WaitSemaphores(dev->device, &wi, timeout_ns) == VK_SUCCESS;
+}
+
 void vk_mlfi_init(DeviceData *dev) {
     memset(&dev->mlfi, 0, sizeof(dev->mlfi));
+    pthread_mutex_init(&dev->mlfi.submit_lock, NULL);
     pthread_mutex_init(&dev->mlfi.lock, NULL);
     dev->mlfi.lock_init = true;
     dev->mlfi.cmd_pool_qf = UINT32_MAX;
@@ -308,40 +412,17 @@ void vk_mlfi_destroy(DeviceData *dev) {
     if (!st->lock_init) {
         return;
     }
+    pthread_mutex_lock(&st->submit_lock);
     pthread_mutex_lock(&st->lock);
     for (uint32_t s = 0; s < FSR4_ANE_MLFI_STAGE_COUNT; ++s) {
         mlfi_unload_slot_locked(dev, &st->stages[s]);
     }
-    if (st->tl_gpu_to_ane != VK_NULL_HANDLE && dev->vt.DestroySemaphore)
-        dev->vt.DestroySemaphore(dev->device, st->tl_gpu_to_ane, NULL);
-    if (st->tl_ane_to_gpu != VK_NULL_HANDLE && dev->vt.DestroySemaphore)
-        dev->vt.DestroySemaphore(dev->device, st->tl_ane_to_gpu, NULL);
-    if (st->tl_slot_done != VK_NULL_HANDLE && dev->vt.DestroySemaphore)
-        dev->vt.DestroySemaphore(dev->device, st->tl_slot_done, NULL);
-    for (uint32_t f = 0; f < MLFI_FRAME_SLOTS; ++f) {
-        if (st->frame_slots[f].recycle_fence != VK_NULL_HANDLE && dev->vt.DestroyFence)
-            dev->vt.DestroyFence(dev->device, st->frame_slots[f].recycle_fence, NULL);
-    }
-    if (st->cmd_pool != VK_NULL_HANDLE && dev->vt.DestroyCommandPool)
-        dev->vt.DestroyCommandPool(dev->device, st->cmd_pool, NULL);
-    if (st->pipe_stageB_pack != VK_NULL_HANDLE && dev->vt.DestroyPipeline)
-        dev->vt.DestroyPipeline(dev->device, st->pipe_stageB_pack, NULL);
-    if (st->pl_stageB_pack != VK_NULL_HANDLE && dev->vt.DestroyPipelineLayout)
-        dev->vt.DestroyPipelineLayout(dev->device, st->pl_stageB_pack, NULL);
-    if (st->pipe_stageB_unpack != VK_NULL_HANDLE && dev->vt.DestroyPipeline)
-        dev->vt.DestroyPipeline(dev->device, st->pipe_stageB_unpack, NULL);
-    if (st->pl_stageB_unpack != VK_NULL_HANDLE && dev->vt.DestroyPipelineLayout)
-        dev->vt.DestroyPipelineLayout(dev->device, st->pl_stageB_unpack, NULL);
-    if (st->pipe_tiled16 != VK_NULL_HANDLE && dev->vt.DestroyPipeline)
-        dev->vt.DestroyPipeline(dev->device, st->pipe_tiled16, NULL);
-    if (st->pl_tiled16 != VK_NULL_HANDLE && dev->vt.DestroyPipelineLayout)
-        dev->vt.DestroyPipelineLayout(dev->device, st->pl_tiled16, NULL);
-    if (st->desc_pool != VK_NULL_HANDLE && dev->vt.DestroyDescriptorPool)
-        dev->vt.DestroyDescriptorPool(dev->device, st->desc_pool, NULL);
-    if (st->dsl_ssbo2 != VK_NULL_HANDLE && dev->vt.DestroyDescriptorSetLayout)
-        dev->vt.DestroyDescriptorSetLayout(dev->device, st->dsl_ssbo2, NULL);
+    mlfi_destroy_cmd_pool_locked(dev);
+    mlfi_destroy_pipelines_locked(dev);
     pthread_mutex_unlock(&st->lock);
+    pthread_mutex_unlock(&st->submit_lock);
     pthread_mutex_destroy(&st->lock);
+    pthread_mutex_destroy(&st->submit_lock);
     memset(st, 0, sizeof(*st));
 }
 
@@ -350,10 +431,17 @@ static bool mlfi_ensure_pipelines_locked(DeviceData *dev) {
     if (st->pipelines_ready) {
         return true;
     }
-    if (!dev->vt.CreateDescriptorSetLayout || !dev->vt.CreateDescriptorPool ||
-        !dev->vt.AllocateDescriptorSets || !dev->vt.CreatePipelineLayout ||
-        !dev->vt.CreateShaderModule || !dev->vt.CreateComputePipelines ||
-        !dev->vt.CreateSemaphore || !dev->vt.CreateFence) {
+    if (!dev->opaque_timeline_supported ||
+        !dev->vt.CreateDescriptorSetLayout || !dev->vt.CreateDescriptorPool ||
+        !dev->vt.AllocateDescriptorSets || !dev->vt.UpdateDescriptorSets ||
+        !dev->vt.CreatePipelineLayout || !dev->vt.CreateShaderModule ||
+        !dev->vt.CreateComputePipelines || !dev->vt.CreateSemaphore ||
+        !dev->vt.GetSemaphoreFdKHR || !dev->vt.WaitSemaphores ||
+        !dev->vt.CreateCommandPool || !dev->vt.AllocateCommandBuffers ||
+        !dev->vt.ResetCommandBuffer || !dev->vt.BeginCommandBuffer ||
+        !dev->vt.EndCommandBuffer || !dev->vt.CmdBindPipeline ||
+        !dev->vt.CmdBindDescriptorSets || !dev->vt.CmdPushConstants ||
+        !dev->vt.CmdDispatch || !dev->vt.CmdPipelineBarrier) {
         return false;
     }
 
@@ -371,7 +459,7 @@ static bool mlfi_ensure_pipelines_locked(DeviceData *dev) {
     dslci.bindingCount = 2U;
     dslci.pBindings = b;
     if (dev->vt.CreateDescriptorSetLayout(dev->device, &dslci, NULL, &st->dsl_ssbo2) != VK_SUCCESS) {
-        return false;
+        goto fail;
     }
 
     if (!mlfi_create_pipe(dev, st->dsl_ssbo2, mlfi_stageB_pack_spv_words, mlfi_stageB_pack_spv_size,
@@ -381,7 +469,7 @@ static bool mlfi_ensure_pipelines_locked(DeviceData *dev) {
         !mlfi_create_pipe(dev, st->dsl_ssbo2, mlfi_tiled16_copy_spv_words, mlfi_tiled16_copy_spv_size,
                           (uint32_t)sizeof(MlfiTiled16PC), &st->pl_tiled16, &st->pipe_tiled16)) {
         layer_log_err("MLFI: failed to create pack/unpack compute pipelines");
-        return false;
+        goto fail;
     }
 
     uint32_t total_sets = MLFI_FRAME_SLOTS * MLFI_MAX_SPLITS * 2U;
@@ -397,7 +485,7 @@ static bool mlfi_ensure_pipelines_locked(DeviceData *dev) {
     dpci.poolSizeCount = 1U;
     dpci.pPoolSizes = &ps;
     if (dev->vt.CreateDescriptorPool(dev->device, &dpci, NULL, &st->desc_pool) != VK_SUCCESS) {
-        return false;
+        goto fail;
     }
 
     VkDescriptorSetLayout layouts[MLFI_MAX_SPLITS * 2U];
@@ -412,48 +500,72 @@ static bool mlfi_ensure_pipelines_locked(DeviceData *dev) {
         dsai.descriptorSetCount = MLFI_MAX_SPLITS * 2U;
         dsai.pSetLayouts = layouts;
         if (dev->vt.AllocateDescriptorSets(dev->device, &dsai, sets) != VK_SUCCESS) {
-            return false;
+            goto fail;
         }
         for (uint32_t k = 0; k < MLFI_MAX_SPLITS; ++k) {
             st->frame_slots[f].ds_pack[k] = sets[k * 2U + 0U];
             st->frame_slots[f].ds_unpack[k] = sets[k * 2U + 1U];
         }
-        VkFenceCreateInfo fci;
-        memset(&fci, 0, sizeof(fci));
-        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        if (dev->vt.CreateFence(dev->device, &fci, NULL, &st->frame_slots[f].recycle_fence) != VK_SUCCESS) {
-            return false;
-        }
     }
 
-    if (dev->opaque_timeline_supported && dev->vt.GetSemaphoreFdKHR) {
-        if (mlfi_create_timeline_sem(dev, true, &st->tl_gpu_to_ane) &&
-            mlfi_create_timeline_sem(dev, true, &st->tl_ane_to_gpu) &&
-            mlfi_create_timeline_sem(dev, false, &st->tl_slot_done)) {
-            st->use_timeline = true;
-        }
+    if (!mlfi_create_timeline_sem(dev, true, &st->tl_gpu_to_ane) ||
+        !mlfi_create_timeline_sem(dev, true, &st->tl_ane_to_gpu) ||
+        !mlfi_create_timeline_sem(dev, false, &st->tl_slot_done)) {
+        layer_log_err("MLFI: failed to create timeline semaphores");
+        goto fail;
     }
 
+    st->use_timeline = true;
     st->pipelines_ready = true;
     return true;
+
+fail:
+    mlfi_destroy_pipelines_locked(dev);
+    return false;
 }
 
-static bool mlfi_ensure_cmd_pool_locked(DeviceData *dev, uint32_t qf) {
+/* Caller holds st->submit_lock and does NOT hold st->lock. */
+static bool mlfi_ensure_cmd_pool_submit_locked(DeviceData *dev, uint32_t qf) {
     VkMlfiState *st = &dev->mlfi;
+
+    pthread_mutex_lock(&st->lock);
     if (st->cmd_pool != VK_NULL_HANDLE && st->cmd_pool_qf == qf) {
+        pthread_mutex_unlock(&st->lock);
         return true;
     }
     if (st->cmd_pool != VK_NULL_HANDLE) {
-        if (dev->vt.DeviceWaitIdle) dev->vt.DeviceWaitIdle(dev->device);
-        dev->vt.DestroyCommandPool(dev->device, st->cmd_pool, NULL);
-        st->cmd_pool = VK_NULL_HANDLE;
+        uint64_t max_done_pt = 0ULL;
+        for (uint32_t f = 0; f < MLFI_FRAME_SLOTS; ++f) {
+            if (st->frame_slots[f].slot_done_point > max_done_pt) {
+                max_done_pt = st->frame_slots[f].slot_done_point;
+            }
+        }
+        VkSemaphore tl_done = st->tl_slot_done;
+        pthread_mutex_unlock(&st->lock);
+
+        if (!mlfi_wait_timelines_unlocked(dev, tl_done, max_done_pt, VK_NULL_HANDLE, 0ULL)) {
+            layer_log_err("MLFI: timed out draining command pool on queue family switch; quarantining");
+            atomic_store_explicit(&st->quarantined, true, memory_order_release);
+            return false;
+        }
+
+        pthread_mutex_lock(&st->lock);
+        for (uint32_t f = 0; f < MLFI_FRAME_SLOTS; ++f) {
+            if (st->frame_slots[f].slot_done_point <= max_done_pt) {
+                st->frame_slots[f].slot_done_point = 0ULL;
+            }
+        }
+        mlfi_destroy_cmd_pool_locked(dev);
     }
+
     VkCommandPoolCreateInfo cpci;
     memset(&cpci, 0, sizeof(cpci));
     cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     cpci.queueFamilyIndex = qf;
     if (dev->vt.CreateCommandPool(dev->device, &cpci, NULL, &st->cmd_pool) != VK_SUCCESS) {
+        st->cmd_pool = VK_NULL_HANDLE;
+        pthread_mutex_unlock(&st->lock);
         return false;
     }
     for (uint32_t f = 0; f < MLFI_FRAME_SLOTS; ++f) {
@@ -465,6 +577,8 @@ static bool mlfi_ensure_cmd_pool_locked(DeviceData *dev, uint32_t qf) {
         cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cbai.commandBufferCount = MLFI_MAX_SPLITS * 2U;
         if (dev->vt.AllocateCommandBuffers(dev->device, &cbai, cmds) != VK_SUCCESS) {
+            mlfi_destroy_cmd_pool_locked(dev);
+            pthread_mutex_unlock(&st->lock);
             return false;
         }
         for (uint32_t k = 0; k < MLFI_MAX_SPLITS; ++k) {
@@ -473,6 +587,7 @@ static bool mlfi_ensure_cmd_pool_locked(DeviceData *dev, uint32_t qf) {
         }
     }
     st->cmd_pool_qf = qf;
+    pthread_mutex_unlock(&st->lock);
     return true;
 }
 
@@ -542,7 +657,8 @@ bool vk_mlfi_prepare_stage(
     if (!dev || !hdr || !geom || !dev->interop_ready || !dev->ane_device_present) {
         return false;
     }
-    if (atomic_load_explicit(&dev->mlfi.quarantined, memory_order_acquire)) {
+    VkMlfiState *st = &dev->mlfi;
+    if (!st->lock_init || atomic_load_explicit(&st->quarantined, memory_order_acquire)) {
         return false;
     }
     uint32_t s = hdr->mode;
@@ -550,7 +666,7 @@ bool vk_mlfi_prepare_stage(
         return false;
     }
 
-    VkMlfiState *st = &dev->mlfi;
+    /* Fast path: check resident stage under st->lock without taking submit_lock */
     pthread_mutex_lock(&st->lock);
     if (!mlfi_ensure_pipelines_locked(dev)) {
         pthread_mutex_unlock(&st->lock);
@@ -564,16 +680,69 @@ bool vk_mlfi_prepare_stage(
         pthread_mutex_unlock(&st->lock);
         return true;
     }
+    pthread_mutex_unlock(&st->lock);
 
     char hwx_path[512];
     if (!mlfi_resolve_hwx_path(dev, s, geom, hwx_path, sizeof(hwx_path))) {
         layer_log_warn("MLFI: missing cached HWX '%s'; passthrough", hwx_path);
-        pthread_mutex_unlock(&st->lock);
         return false;
     }
 
+    /* Slow path (initial load or geometry change): serialize with submit_lock -> lock */
+    pthread_mutex_lock(&st->submit_lock);
+    if (atomic_load_explicit(&st->quarantined, memory_order_acquire)) {
+        pthread_mutex_unlock(&st->submit_lock);
+        return false;
+    }
+
+    pthread_mutex_lock(&st->lock);
+    if (!mlfi_ensure_pipelines_locked(dev)) {
+        pthread_mutex_unlock(&st->lock);
+        pthread_mutex_unlock(&st->submit_lock);
+        return false;
+    }
+
+    ps = &st->stages[s];
+    if (ps->loaded &&
+        ps->ane_w == geom->grid_w && ps->ane_h == geom->grid_h &&
+        ps->in_c == geom->ane_in_channels && ps->out_c == geom->ane_out_channels) {
+        pthread_mutex_unlock(&st->lock);
+        pthread_mutex_unlock(&st->submit_lock);
+        return true;
+    }
+
     if (ps->loaded) {
-        if (dev->vt.DeviceWaitIdle) dev->vt.DeviceWaitIdle(dev->device);
+        /* Drain in-flight MLFI GPU/ANE work OUTSIDE st->lock before unloading DMA-BUFs */
+        uint64_t max_done_pt = 0ULL;
+        uint64_t max_ane_pt = 0ULL;
+        for (uint32_t f = 0; f < MLFI_FRAME_SLOTS; ++f) {
+            if (st->frame_slots[f].slot_done_point > max_done_pt) {
+                max_done_pt = st->frame_slots[f].slot_done_point;
+            }
+        }
+        for (uint32_t b = 0; b < MLFI_MAX_BANKS; ++b) {
+            if (ps->banks[b].last_ane_point > max_ane_pt) {
+                max_ane_pt = ps->banks[b].last_ane_point;
+            }
+        }
+        VkSemaphore tl_done = st->tl_slot_done;
+        VkSemaphore tl_a2g = st->tl_ane_to_gpu;
+        pthread_mutex_unlock(&st->lock);
+
+        if (!mlfi_wait_timelines_unlocked(dev, tl_done, max_done_pt, tl_a2g, max_ane_pt)) {
+            layer_log_err("MLFI: timed out draining stage %s for reload; quarantining",
+                          mlfi_stage_name(s));
+            atomic_store_explicit(&st->quarantined, true, memory_order_release);
+            pthread_mutex_unlock(&st->submit_lock);
+            return false;
+        }
+
+        pthread_mutex_lock(&st->lock);
+        for (uint32_t f = 0; f < MLFI_FRAME_SLOTS; ++f) {
+            if (st->frame_slots[f].slot_done_point <= max_done_pt) {
+                st->frame_slots[f].slot_done_point = 0ULL;
+            }
+        }
         mlfi_unload_slot_locked(dev, ps);
     }
 
@@ -601,14 +770,15 @@ bool vk_mlfi_prepare_stage(
     if (rc != 0) {
         layer_log_err("MLFI: failed to load '%s' (rc=%d)", hwx_path, rc);
         pthread_mutex_unlock(&st->lock);
+        pthread_mutex_unlock(&st->submit_lock);
         return false;
     }
 
     ps->bank_count = (ps->prog.bank_count > MLFI_MAX_BANKS) ? MLFI_MAX_BANKS : ps->prog.bank_count;
     if (ps->bank_count == 0U) ps->bank_count = 1U;
 
-    bool ok = true;
-    for (uint32_t b = 0; b < ps->bank_count; ++b) {
+    bool ok = (ps->prog.in_surface_index >= 0 && ps->prog.out_surface_index >= 0);
+    for (uint32_t b = 0; ok && b < ps->bank_count; ++b) {
         int in_fd = ane_h16_export_dmabuf_bank(&ps->prog, b, (uint32_t)ps->prog.in_surface_index, true);
         int out_fd = ane_h16_export_dmabuf_bank(&ps->prog, b, (uint32_t)ps->prog.out_surface_index, false);
         if (in_fd < 0 || out_fd < 0) {
@@ -618,14 +788,28 @@ bool vk_mlfi_prepare_stage(
             break;
         }
         VkMlfiBank *bk = &ps->banks[b];
-        if (!mlfi_import_dmabuf(dev, in_fd, ps->prog.in_surface_size, &bk->in_buf, &bk->in_mem, &bk->in_size) ||
-            !mlfi_import_dmabuf(dev, out_fd, ps->prog.out_surface_size, &bk->out_buf, &bk->out_mem, &bk->out_size)) {
+        bool in_ok = mlfi_import_dmabuf(
+            dev, in_fd, ps->prog.in_surface_size, &bk->in_buf, &bk->in_mem, &bk->in_size);
+        if (!in_ok) {
+            close(out_fd);
+            ok = false;
+            break;
+        }
+        bool out_ok = mlfi_import_dmabuf(
+            dev, out_fd, ps->prog.out_surface_size, &bk->out_buf, &bk->out_mem, &bk->out_size);
+        if (!out_ok) {
+            if (bk->in_buf != VK_NULL_HANDLE && dev->vt.DestroyBuffer)
+                dev->vt.DestroyBuffer(dev->device, bk->in_buf, NULL);
+            if (bk->in_mem != VK_NULL_HANDLE && dev->vt.FreeMemory)
+                dev->vt.FreeMemory(dev->device, bk->in_mem, NULL);
+            memset(bk, 0, sizeof(*bk));
             ok = false;
             break;
         }
         bk->valid = true;
         bk->in_foreign = false;
         bk->last_ane_point = 0ULL;
+        bk->last_done_point = 0ULL;
     }
 
     if (ok && st->use_timeline) {
@@ -639,6 +823,7 @@ bool vk_mlfi_prepare_stage(
         ps->loaded = true; /* allow cleanup */
         mlfi_unload_slot_locked(dev, ps);
         pthread_mutex_unlock(&st->lock);
+        pthread_mutex_unlock(&st->submit_lock);
         return false;
     }
 
@@ -651,6 +836,7 @@ bool vk_mlfi_prepare_stage(
     layer_log_info("MLFI: loaded stage=%s %ux%u c=%u->%u banks=%u (%s)",
                    mlfi_stage_name(s), ps->ane_w, ps->ane_h, ps->in_c, ps->out_c, ps->bank_count, hwx_path);
     pthread_mutex_unlock(&st->lock);
+    pthread_mutex_unlock(&st->submit_lock);
     return true;
 }
 
@@ -716,12 +902,20 @@ static void mlfi_resolve_ane_strides(const VkMlfiProgramSlot *ps, const Fsr4AneG
                                      uint32_t *out_in_row_u32, uint32_t *out_in_plane_u32,
                                      uint32_t *out_out_row_u32, uint32_t *out_out_plane_u32)
 {
-    const AneHwxSurfaceLayout *li = &ps->prog.surfaces[ps->prog.in_surface_index].layout;
-    const AneHwxSurfaceLayout *lo = &ps->prog.surfaces[ps->prog.out_surface_index].layout;
-    uint64_t in_r = (li->valid && li->row_stride_bytes) ? li->row_stride_bytes : geom->row_stride_bytes;
-    uint64_t in_p = (li->valid && li->plane_stride_bytes) ? li->plane_stride_bytes : geom->plane_stride_bytes;
-    uint64_t out_r = (lo->valid && lo->row_stride_bytes) ? lo->row_stride_bytes : geom->row_stride_bytes;
-    uint64_t out_p = (lo->valid && lo->plane_stride_bytes) ? lo->plane_stride_bytes : geom->plane_stride_bytes;
+    int in_idx = ps->prog.in_surface_index;
+    int out_idx = ps->prog.out_surface_index;
+    uint32_t sc = ps->prog.surface_count;
+    if (sc > DRM_ANE_H16_SURFACES) {
+        sc = DRM_ANE_H16_SURFACES;
+    }
+    const AneHwxSurfaceLayout *li =
+        (in_idx >= 0 && (uint32_t)in_idx < sc) ? &ps->prog.surfaces[in_idx].layout : NULL;
+    const AneHwxSurfaceLayout *lo =
+        (out_idx >= 0 && (uint32_t)out_idx < sc) ? &ps->prog.surfaces[out_idx].layout : NULL;
+    uint64_t in_r = (li && li->valid && li->row_stride_bytes) ? li->row_stride_bytes : geom->row_stride_bytes;
+    uint64_t in_p = (li && li->valid && li->plane_stride_bytes) ? li->plane_stride_bytes : geom->plane_stride_bytes;
+    uint64_t out_r = (lo && lo->valid && lo->row_stride_bytes) ? lo->row_stride_bytes : geom->row_stride_bytes;
+    uint64_t out_p = (lo && lo->valid && lo->plane_stride_bytes) ? lo->plane_stride_bytes : geom->plane_stride_bytes;
     *out_in_row_u32 = (uint32_t)(in_r / 4ULL);
     *out_in_plane_u32 = (uint32_t)(in_p / 4ULL);
     *out_out_row_u32 = (uint32_t)(out_r / 4ULL);
@@ -732,8 +926,9 @@ static bool mlfi_record_pack_unpack_pair(
     DeviceData *dev,
     uint32_t qf,
     const MlfiCmdSplit *sp,
-    VkMlfiProgramSlot *ps,
-    VkMlfiBank *bk,
+    const VkMlfiProgramSlot *ps,
+    const VkMlfiBank *bk,
+    bool acquire_in_foreign,
     VkDescriptorSet ds_pack,
     VkDescriptorSet ds_unpack,
     VkCommandBuffer cmd_pack,
@@ -758,7 +953,7 @@ static bool mlfi_record_pack_unpack_pair(
         return false;
     }
     mlfi_emit_mem_barrier(dev, cmd_pack, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-    if (bk->in_foreign) {
+    if (acquire_in_foreign) {
         mlfi_emit_foreign_barrier(dev, cmd_pack, bk->in_buf, bk->in_size,
                                   VK_QUEUE_FAMILY_FOREIGN_EXT, qf, 0U, VK_ACCESS_SHADER_WRITE_BIT);
     }
@@ -779,7 +974,7 @@ static bool mlfi_record_pack_unpack_pair(
                                       st->pl_stageB_pack, 0U, 1U, &ds_pack, 0U, NULL);
         dev->vt.CmdPushConstants(cmd_pack, st->pl_stageB_pack, VK_SHADER_STAGE_COMPUTE_BIT,
                                  0U, (uint32_t)sizeof(pc), &pc);
-        uint32_t gx = ((pc.ane_w / 2U) + 15U) / 16U;
+        uint32_t gx = (((pc.ane_w + 1U) / 2U) + 15U) / 16U;
         uint32_t gy = (pc.ane_h + 7U) / 8U;
         dev->vt.CmdDispatch(cmd_pack, gx, gy, 1U);
     } else {
@@ -799,14 +994,13 @@ static bool mlfi_record_pack_unpack_pair(
                                       st->pl_tiled16, 0U, 1U, &ds_pack, 0U, NULL);
         dev->vt.CmdPushConstants(cmd_pack, st->pl_tiled16, VK_SHADER_STAGE_COMPUTE_BIT,
                                  0U, (uint32_t)sizeof(pc), &pc);
-        uint32_t gx = ((pc.w / 2U) + 7U) / 8U;
+        uint32_t gx = (((pc.w + 1U) / 2U) + 7U) / 8U;
         uint32_t gy = (pc.h + 7U) / 8U;
         dev->vt.CmdDispatch(cmd_pack, gx, gy, pc.c_tiles);
     }
 
     mlfi_emit_foreign_barrier(dev, cmd_pack, bk->in_buf, bk->in_size,
                               qf, VK_QUEUE_FAMILY_FOREIGN_EXT, VK_ACCESS_SHADER_WRITE_BIT, 0U);
-    bk->in_foreign = true;
     if (dev->vt.EndCommandBuffer(cmd_pack) != VK_SUCCESS) {
         return false;
     }
@@ -830,9 +1024,9 @@ static bool mlfi_record_pack_unpack_pair(
         pc.ane_row_stride_u32 = out_row_u32;
         pc.ane_plane_stride_u32 = out_plane_u32;
         uint32_t max_cols = pc.scratch_row_stride_u32 / 3U; /* 962 for mlfi_4k */
-        uint32_t want_cols = pc.ane_w + 34U;
+        uint32_t want_cols = pc.active_w + 34U;
         pc.clear_bx_end = (want_cols < max_cols) ? want_cols : max_cols;
-        pc.clear_by_end = pc.ane_h + 2U;
+        pc.clear_by_end = pc.active_h + 2U;
 
         dev->vt.CmdBindPipeline(cmd_unpack, VK_PIPELINE_BIND_POINT_COMPUTE, st->pipe_stageB_unpack);
         dev->vt.CmdBindDescriptorSets(cmd_unpack, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -890,33 +1084,337 @@ static bool mlfi_record_pack_unpack_pair(
     return dev->vt.EndCommandBuffer(cmd_unpack) == VK_SUCCESS;
 }
 
-static bool mlfi_wait_frame_slot(DeviceData *dev, VkMlfiFrameSlot *fs) {
-    VkMlfiState *st = &dev->mlfi;
-    if (st->use_timeline && st->tl_slot_done != VK_NULL_HANDLE && fs->slot_done_point > 0ULL &&
-        dev->vt.WaitSemaphores) {
-        VkSemaphoreWaitInfo wi;
-        memset(&wi, 0, sizeof(wi));
-        wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-        wi.semaphoreCount = 1U;
-        wi.pSemaphores = &st->tl_slot_done;
-        wi.pValues = &fs->slot_done_point;
-        uint64_t timeout_ns = (uint64_t)dev->timeout_ms * 1000000ULL;
-        if (dev->vt.WaitSemaphores(dev->device, &wi, timeout_ns) != VK_SUCCESS) {
-            return false;
-        }
-        fs->slot_done_point = 0ULL;
-    } else if (fs->recycle_fence_pending && dev->vt.WaitForFences && dev->vt.ResetFences) {
-        uint64_t timeout_ns = (uint64_t)dev->timeout_ms * 1000000ULL;
-        if (dev->vt.WaitForFences(dev->device, 1U, &fs->recycle_fence, VK_TRUE, timeout_ns) != VK_SUCCESS) {
-            return false;
-        }
-        dev->vt.ResetFences(dev->device, 1U, &fs->recycle_fence);
-        fs->recycle_fence_pending = false;
-    }
-    return true;
+static bool mlfi_cb_has_active_post(const TrackedCommandBuffer *cb) {
+    return cb && cb->reset.split_active && cb->reset.split_post_has_cmds &&
+           cb->split_cmd_post != VK_NULL_HANDLE;
 }
 
-/* Shared submit implementation via QueueSubmit2 (used for both QueueSubmit & QueueSubmit2!) */
+static const void *mlfi_chain_pnext_with_timeline(
+    const void *orig_pnext,
+    const VkTimelineSemaphoreSubmitInfo *orig_tl,
+    VkTimelineSemaphoreSubmitInfo *our_tl)
+{
+    our_tl->sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    our_tl->pNext = orig_tl ? orig_tl->pNext : orig_pnext;
+    return our_tl;
+}
+
+/*
+ * Pre-Step-0 fallback: replace cb->cmd at mlfi_cb_idx with
+ * [cb->cmd, cb->mlfi_seg_cmds[0..n-1]] (and splice split_cmd_post on any other
+ * split cmdbuf in the batch), preserving pre_cbs, post_cbs, pNext, flags,
+ * wait/signal semaphores, timeline values, deviceMasks, and caller_fence.
+ */
+static VkResult mlfi_submit_fallback_all_segments(
+    DeviceData *dev,
+    VkQueue queue,
+    const VkSubmitInfo *si1,
+    const VkSubmitInfo2 *si2,
+    uint32_t mlfi_cb_idx,
+    const TrackedCommandBuffer *cb,
+    VkFence caller_fence)
+{
+    uint32_t n = (cb && cb->reset.mlfi_split_count <= MLFI_MAX_SPLITS)
+                     ? cb->reset.mlfi_split_count
+                     : 0U;
+    uint32_t seg_cnt = 0U;
+    for (uint32_t k = 0; k < n; ++k) {
+        if (cb->mlfi_seg_cmds[k] != VK_NULL_HANDLE) {
+            seg_cnt++;
+        }
+    }
+
+    if (si2) {
+        uint32_t extra = 0U;
+        for (uint32_t i = 0; i < si2->commandBufferInfoCount; ++i) {
+            if (i == mlfi_cb_idx) {
+                extra += seg_cnt;
+            } else if (mlfi_cb_has_active_post(
+                           layer_find_cmd_buf(si2->pCommandBufferInfos[i].commandBuffer))) {
+                extra++;
+            }
+        }
+        if (extra == 0U) {
+            return dev->vt.QueueSubmit2(queue, 1U, si2, caller_fence);
+        }
+
+        uint32_t total = si2->commandBufferInfoCount + extra;
+        VkCommandBufferSubmitInfo stack_cbis[64];
+        VkCommandBufferSubmitInfo *cbis =
+            (total <= 64U) ? stack_cbis
+                           : (VkCommandBufferSubmitInfo *)malloc(
+                                 (size_t)total * sizeof(VkCommandBufferSubmitInfo));
+        if (!cbis) {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        uint32_t w = 0U;
+        for (uint32_t i = 0; i < si2->commandBufferInfoCount; ++i) {
+            cbis[w++] = si2->pCommandBufferInfos[i];
+            if (i == mlfi_cb_idx) {
+                for (uint32_t k = 0; k < n; ++k) {
+                    if (cb->mlfi_seg_cmds[k] != VK_NULL_HANDLE) {
+                        memset(&cbis[w], 0, sizeof(cbis[w]));
+                        cbis[w].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+                        cbis[w].commandBuffer = cb->mlfi_seg_cmds[k];
+                        cbis[w].deviceMask = si2->pCommandBufferInfos[i].deviceMask;
+                        w++;
+                    }
+                }
+            } else {
+                TrackedCommandBuffer *ocb =
+                    layer_find_cmd_buf(si2->pCommandBufferInfos[i].commandBuffer);
+                if (mlfi_cb_has_active_post(ocb)) {
+                    memset(&cbis[w], 0, sizeof(cbis[w]));
+                    cbis[w].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+                    cbis[w].commandBuffer = ocb->split_cmd_post;
+                    cbis[w].deviceMask = si2->pCommandBufferInfos[i].deviceMask;
+                    w++;
+                }
+            }
+        }
+        VkSubmitInfo2 mod = *si2;
+        mod.commandBufferInfoCount = w;
+        mod.pCommandBufferInfos = cbis;
+        VkResult res = dev->vt.QueueSubmit2(queue, 1U, &mod, caller_fence);
+        if (cbis != stack_cbis) {
+            free(cbis);
+        }
+        return res;
+    }
+
+    uint32_t extra = 0U;
+    for (uint32_t i = 0; i < si1->commandBufferCount; ++i) {
+        if (i == mlfi_cb_idx) {
+            extra += seg_cnt;
+        } else if (mlfi_cb_has_active_post(layer_find_cmd_buf(si1->pCommandBuffers[i]))) {
+            extra++;
+        }
+    }
+    if (extra == 0U) {
+        return dev->vt.QueueSubmit(queue, 1U, si1, caller_fence);
+    }
+
+    uint32_t total = si1->commandBufferCount + extra;
+    VkCommandBuffer stack_cbs[64];
+    VkCommandBuffer *cbs =
+        (total <= 64U) ? stack_cbs
+                       : (VkCommandBuffer *)malloc((size_t)total * sizeof(VkCommandBuffer));
+    if (!cbs) {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    uint32_t w = 0U;
+    for (uint32_t i = 0; i < si1->commandBufferCount; ++i) {
+        cbs[w++] = si1->pCommandBuffers[i];
+        if (i == mlfi_cb_idx) {
+            for (uint32_t k = 0; k < n; ++k) {
+                if (cb->mlfi_seg_cmds[k] != VK_NULL_HANDLE) {
+                    cbs[w++] = cb->mlfi_seg_cmds[k];
+                }
+            }
+        } else {
+            TrackedCommandBuffer *ocb = layer_find_cmd_buf(si1->pCommandBuffers[i]);
+            if (mlfi_cb_has_active_post(ocb)) {
+                cbs[w++] = ocb->split_cmd_post;
+            }
+        }
+    }
+    VkSubmitInfo mod = *si1;
+    mod.commandBufferCount = w;
+    mod.pCommandBuffers = cbs;
+    VkResult res = dev->vt.QueueSubmit(queue, 1U, &mod, caller_fence);
+    if (cbs != stack_cbs) {
+        free(cbs);
+    }
+    return res;
+}
+
+/*
+ * Post-Step-0 recovery submit (consistent with vk_sentinel_submit.c s_err):
+ * After Step 0 has consumed the caller's wait semaphores, wait on (wait_sem, wait_val)
+ * to order after already-submitted GPU/ANE work, execute remaining cb->mlfi_seg_cmds[start_seg..n-1]
+ * plus caller post_cbs, and signal caller signalSemaphores + (tl_done, done_pt) + caller_fence.
+ */
+static VkResult mlfi_submit_recovery(
+    DeviceData *dev,
+    VkQueue queue,
+    const VkSubmitInfo *si1,
+    const VkSubmitInfo2 *si2,
+    const VkTimelineSemaphoreSubmitInfo *tsi1,
+    uint32_t mlfi_cb_idx,
+    const TrackedCommandBuffer *cb,
+    uint32_t start_seg,
+    VkSemaphore wait_sem,
+    uint64_t wait_val,
+    VkSemaphore tl_done,
+    uint64_t done_pt,
+    VkFence caller_fence)
+{
+    uint32_t n = cb->reset.mlfi_split_count;
+    uint32_t total_cbs = si2 ? si2->commandBufferInfoCount : si1->commandBufferCount;
+    uint32_t seg_cnt = 0U;
+    for (uint32_t k = start_seg; k < n; ++k) {
+        if (cb->mlfi_seg_cmds[k] != VK_NULL_HANDLE) {
+            seg_cnt++;
+        }
+    }
+    uint32_t post_cnt = 0U;
+    for (uint32_t i = mlfi_cb_idx + 1U; i < total_cbs; ++i) {
+        post_cnt++;
+        VkCommandBuffer pc = si2 ? si2->pCommandBufferInfos[i].commandBuffer : si1->pCommandBuffers[i];
+        if (mlfi_cb_has_active_post(layer_find_cmd_buf(pc))) {
+            post_cnt++;
+        }
+    }
+    uint32_t c_cnt = seg_cnt + post_cnt;
+    bool has_wait = (wait_sem != VK_NULL_HANDLE && wait_val > 0ULL);
+
+    if (si2) {
+        VkCommandBufferSubmitInfo cbis_stack[64];
+        VkCommandBufferSubmitInfo *cbis =
+            (c_cnt <= 64U) ? cbis_stack
+                           : (VkCommandBufferSubmitInfo *)malloc(
+                                 (size_t)c_cnt * sizeof(VkCommandBufferSubmitInfo));
+        uint32_t sig_cnt = si2->signalSemaphoreInfoCount + 1U;
+        VkSemaphoreSubmitInfo sigs_stack[64];
+        VkSemaphoreSubmitInfo *sigs =
+            (sig_cnt <= 64U) ? sigs_stack
+                             : (VkSemaphoreSubmitInfo *)malloc(
+                                   (size_t)sig_cnt * sizeof(VkSemaphoreSubmitInfo));
+        if (!cbis || !sigs) {
+            if (cbis && cbis != cbis_stack) free(cbis);
+            if (sigs && sigs != sigs_stack) free(sigs);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        uint32_t dev_mask = si2->pCommandBufferInfos[mlfi_cb_idx].deviceMask;
+        uint32_t w = 0U;
+        for (uint32_t k = start_seg; k < n; ++k) {
+            if (cb->mlfi_seg_cmds[k] != VK_NULL_HANDLE) {
+                memset(&cbis[w], 0, sizeof(cbis[w]));
+                cbis[w].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+                cbis[w].commandBuffer = cb->mlfi_seg_cmds[k];
+                cbis[w].deviceMask = dev_mask;
+                w++;
+            }
+        }
+        for (uint32_t i = mlfi_cb_idx + 1U; i < total_cbs; ++i) {
+            cbis[w++] = si2->pCommandBufferInfos[i];
+            TrackedCommandBuffer *ocb =
+                layer_find_cmd_buf(si2->pCommandBufferInfos[i].commandBuffer);
+            if (mlfi_cb_has_active_post(ocb)) {
+                memset(&cbis[w], 0, sizeof(cbis[w]));
+                cbis[w].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+                cbis[w].commandBuffer = ocb->split_cmd_post;
+                cbis[w].deviceMask = si2->pCommandBufferInfos[i].deviceMask;
+                w++;
+            }
+        }
+
+        for (uint32_t i = 0; i < si2->signalSemaphoreInfoCount; ++i) {
+            sigs[i] = si2->pSignalSemaphoreInfos[i];
+        }
+        memset(&sigs[si2->signalSemaphoreInfoCount], 0, sizeof(VkSemaphoreSubmitInfo));
+        sigs[si2->signalSemaphoreInfoCount].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        sigs[si2->signalSemaphoreInfoCount].semaphore = tl_done;
+        sigs[si2->signalSemaphoreInfoCount].value = done_pt;
+        sigs[si2->signalSemaphoreInfoCount].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+        VkSemaphoreSubmitInfo w_sem;
+        memset(&w_sem, 0, sizeof(w_sem));
+        w_sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        w_sem.semaphore = wait_sem;
+        w_sem.value = wait_val;
+        w_sem.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+        VkSubmitInfo2 s_err;
+        memset(&s_err, 0, sizeof(s_err));
+        s_err.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+        s_err.pNext = si2->pNext;
+        s_err.flags = si2->flags;
+        s_err.waitSemaphoreInfoCount = has_wait ? 1U : 0U;
+        s_err.pWaitSemaphoreInfos = has_wait ? &w_sem : NULL;
+        s_err.commandBufferInfoCount = w;
+        s_err.pCommandBufferInfos = w ? cbis : NULL;
+        s_err.signalSemaphoreInfoCount = sig_cnt;
+        s_err.pSignalSemaphoreInfos = sigs;
+
+        VkResult res = dev->vt.QueueSubmit2(queue, 1U, &s_err, caller_fence);
+        if (cbis != cbis_stack) free(cbis);
+        if (sigs != sigs_stack) free(sigs);
+        return res;
+    }
+
+    VkCommandBuffer cbs_stack[64];
+    VkCommandBuffer *cbs =
+        (c_cnt <= 64U) ? cbs_stack
+                       : (VkCommandBuffer *)malloc((size_t)c_cnt * sizeof(VkCommandBuffer));
+    uint32_t sig_cnt = si1->signalSemaphoreCount + 1U;
+    VkSemaphore sigs_stack[64];
+    uint64_t vals_stack[64];
+    VkSemaphore *sigs =
+        (sig_cnt <= 64U) ? sigs_stack
+                         : (VkSemaphore *)malloc((size_t)sig_cnt * sizeof(VkSemaphore));
+    uint64_t *sig_vals =
+        (sig_cnt <= 64U) ? vals_stack
+                         : (uint64_t *)malloc((size_t)sig_cnt * sizeof(uint64_t));
+    if (!cbs || !sigs || !sig_vals) {
+        if (cbs && cbs != cbs_stack) free(cbs);
+        if (sigs && sigs != sigs_stack) free(sigs);
+        if (sig_vals && sig_vals != vals_stack) free(sig_vals);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+
+    uint32_t w = 0U;
+    for (uint32_t k = start_seg; k < n; ++k) {
+        if (cb->mlfi_seg_cmds[k] != VK_NULL_HANDLE) {
+            cbs[w++] = cb->mlfi_seg_cmds[k];
+        }
+    }
+    for (uint32_t i = mlfi_cb_idx + 1U; i < total_cbs; ++i) {
+        VkCommandBuffer pc = si1->pCommandBuffers[i];
+        cbs[w++] = pc;
+        TrackedCommandBuffer *ocb = layer_find_cmd_buf(pc);
+        if (mlfi_cb_has_active_post(ocb)) {
+            cbs[w++] = ocb->split_cmd_post;
+        }
+    }
+
+    for (uint32_t i = 0; i < si1->signalSemaphoreCount; ++i) {
+        sigs[i] = si1->pSignalSemaphores[i];
+        sig_vals[i] = (tsi1 && i < tsi1->signalSemaphoreValueCount && tsi1->pSignalSemaphoreValues)
+                          ? tsi1->pSignalSemaphoreValues[i]
+                          : 0ULL;
+    }
+    sigs[si1->signalSemaphoreCount] = tl_done;
+    sig_vals[si1->signalSemaphoreCount] = done_pt;
+
+    VkPipelineStageFlags w_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkTimelineSemaphoreSubmitInfo ts;
+    memset(&ts, 0, sizeof(ts));
+    ts.waitSemaphoreValueCount = has_wait ? 1U : 0U;
+    ts.pWaitSemaphoreValues = has_wait ? &wait_val : NULL;
+    ts.signalSemaphoreValueCount = sig_cnt;
+    ts.pSignalSemaphoreValues = sig_vals;
+
+    VkSubmitInfo s_err;
+    memset(&s_err, 0, sizeof(s_err));
+    s_err.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    s_err.pNext = mlfi_chain_pnext_with_timeline(si1->pNext, tsi1, &ts);
+    s_err.waitSemaphoreCount = has_wait ? 1U : 0U;
+    s_err.pWaitSemaphores = has_wait ? &wait_sem : NULL;
+    s_err.pWaitDstStageMask = has_wait ? &w_stage : NULL;
+    s_err.commandBufferCount = w;
+    s_err.pCommandBuffers = w ? cbs : NULL;
+    s_err.signalSemaphoreCount = sig_cnt;
+    s_err.pSignalSemaphores = sigs;
+
+    VkResult res = dev->vt.QueueSubmit(queue, 1U, &s_err, caller_fence);
+    if (cbs != cbs_stack) free(cbs);
+    if (sigs != sigs_stack) free(sigs);
+    if (sig_vals != vals_stack) free(sig_vals);
+    return res;
+}
+
+/* Shared submit implementation (used for both QueueSubmit & QueueSubmit2) */
 static VkResult mlfi_submit_chain_common(
     DeviceData *dev,
     VkQueue queue,
@@ -929,79 +1427,135 @@ static VkResult mlfi_submit_chain_common(
 {
     VkMlfiState *st = &dev->mlfi;
     uint32_t n = cb->reset.mlfi_split_count;
-    if (n == 0U || n > MLFI_MAX_SPLITS ||
+    uint32_t total_cbs = si2 ? si2->commandBufferInfoCount : si1->commandBufferCount;
+    if (!st->lock_init || n == 0U || n > MLFI_MAX_SPLITS || mlfi_cb_idx >= total_cbs ||
         atomic_load_explicit(&st->quarantined, memory_order_acquire)) {
-        if (si2) return dev->vt.QueueSubmit2(queue, 1U, si2, caller_fence);
-        return dev->vt.QueueSubmit(queue, 1U, si1, caller_fence);
+        return mlfi_submit_fallback_all_segments(dev, queue, si1, si2, mlfi_cb_idx, cb, caller_fence);
+    }
+
+    /*
+     * Serialize timeline reservation + Step 0..n-1 GPU/ANE submits across all queues
+     * under st->submit_lock so device-wide timeline points on tl_gpu_to_ane and
+     * tl_ane_to_gpu are strictly monotonically submitted without interleaving.
+     * Lock order is always submit_lock -> st->lock; timeline waits run outside st->lock.
+     */
+    pthread_mutex_lock(&st->submit_lock);
+    if (atomic_load_explicit(&st->quarantined, memory_order_acquire)) {
+        pthread_mutex_unlock(&st->submit_lock);
+        return mlfi_submit_fallback_all_segments(dev, queue, si1, si2, mlfi_cb_idx, cb, caller_fence);
     }
 
     pthread_mutex_lock(&st->lock);
-    if (!st->use_timeline || !mlfi_ensure_pipelines_locked(dev) || !mlfi_ensure_cmd_pool_locked(dev, qf)) {
+    if (!mlfi_ensure_pipelines_locked(dev) || !st->use_timeline) {
         pthread_mutex_unlock(&st->lock);
-        if (si2) return dev->vt.QueueSubmit2(queue, 1U, si2, caller_fence);
-        return dev->vt.QueueSubmit(queue, 1U, si1, caller_fence);
+        pthread_mutex_unlock(&st->submit_lock);
+        return mlfi_submit_fallback_all_segments(dev, queue, si1, si2, mlfi_cb_idx, cb, caller_fence);
+    }
+    pthread_mutex_unlock(&st->lock);
+
+    if (!mlfi_ensure_cmd_pool_submit_locked(dev, qf)) {
+        pthread_mutex_unlock(&st->submit_lock);
+        return mlfi_submit_fallback_all_segments(dev, queue, si1, si2, mlfi_cb_idx, cb, caller_fence);
     }
 
+    pthread_mutex_lock(&st->lock);
     VkMlfiProgramSlot *slots_used[MLFI_MAX_SPLITS];
     uint32_t banks_used[MLFI_MAX_SPLITS];
     for (uint32_t k = 0; k < n; ++k) {
         uint32_t sidx = cb->mlfi_splits[k].stage_idx;
         if (sidx >= FSR4_ANE_MLFI_STAGE_COUNT || !st->stages[sidx].loaded ||
-            st->stages[sidx].wait_syncobj == 0U || st->stages[sidx].signal_syncobj == 0U) {
+            st->stages[sidx].wait_syncobj == 0U || st->stages[sidx].signal_syncobj == 0U ||
+            st->stages[sidx].bank_count == 0U || st->stages[sidx].bank_count > MLFI_MAX_BANKS) {
             pthread_mutex_unlock(&st->lock);
-            if (si2) return dev->vt.QueueSubmit2(queue, 1U, si2, caller_fence);
-            return dev->vt.QueueSubmit(queue, 1U, si1, caller_fence);
+            pthread_mutex_unlock(&st->submit_lock);
+            return mlfi_submit_fallback_all_segments(dev, queue, si1, si2, mlfi_cb_idx, cb, caller_fence);
         }
         slots_used[k] = &st->stages[sidx];
-        banks_used[k] = slots_used[k]->next_bank % slots_used[k]->bank_count;
-        slots_used[k]->next_bank = (banks_used[k] + 1U) % slots_used[k]->bank_count;
+    }
+
+    for (uint32_t k = 0; k < n; ++k) {
+        uint32_t b = slots_used[k]->next_bank % slots_used[k]->bank_count;
+        if (!slots_used[k]->banks[b].valid) {
+            pthread_mutex_unlock(&st->lock);
+            pthread_mutex_unlock(&st->submit_lock);
+            return mlfi_submit_fallback_all_segments(dev, queue, si1, si2, mlfi_cb_idx, cb, caller_fence);
+        }
+        banks_used[k] = b;
+        slots_used[k]->next_bank = (b + 1U) % slots_used[k]->bank_count;
     }
 
     uint32_t fidx = st->next_frame_slot % MLFI_FRAME_SLOTS;
     st->next_frame_slot = (fidx + 1U) % MLFI_FRAME_SLOTS;
     VkMlfiFrameSlot *fs = &st->frame_slots[fidx];
 
-    /* Wait for frame slot outside lock if pending */
-    pthread_mutex_unlock(&st->lock);
-    if (!mlfi_wait_frame_slot(dev, fs)) {
-        layer_log_err("MLFI: frame slot wait timeout; quarantining MLFI");
-        atomic_store_explicit(&st->quarantined, true, memory_order_release);
-        if (si2) return dev->vt.QueueSubmit2(queue, 1U, si2, caller_fence);
-        return dev->vt.QueueSubmit(queue, 1U, si1, caller_fence);
-    }
-    pthread_mutex_lock(&st->lock);
-
-    /* Record all pack/unpack command buffers for the chain */
+    /* Collect pending frame-slot and bank completion points before releasing st->lock */
+    uint64_t done_wait_pt = fs->slot_done_point;
+    uint64_t bank_ane_wait_pt = 0ULL;
     for (uint32_t k = 0; k < n; ++k) {
-        VkMlfiBank *bk = &slots_used[k]->banks[banks_used[k]];
-        bool is_last = (k + 1U == n);
-        if (!mlfi_record_pack_unpack_pair(
-                dev, qf, &cb->mlfi_splits[k], slots_used[k], bk,
-                fs->ds_pack[k], fs->ds_unpack[k],
-                fs->cmd_pack[k], fs->cmd_unpack[k],
-                is_last)) {
-            pthread_mutex_unlock(&st->lock);
-            if (si2) return dev->vt.QueueSubmit2(queue, 1U, si2, caller_fence);
-            return dev->vt.QueueSubmit(queue, 1U, si1, caller_fence);
+        const VkMlfiBank *bk = &slots_used[k]->banks[banks_used[k]];
+        if (bk->last_ane_point > bank_ane_wait_pt) {
+            bank_ane_wait_pt = bk->last_ane_point;
+        }
+        if (bk->last_done_point > done_wait_pt) {
+            done_wait_pt = bk->last_done_point;
         }
     }
-
-    /* Reserve timeline points [pt_base .. pt_base + n - 1] */
-    uint64_t pt_base = st->tl_seq + 1ULL;
-    st->tl_seq += (uint64_t)n;
-    uint64_t done_pt = ++st->tl_slot_seq;
-    fs->slot_done_point = done_pt;
     VkSemaphore tl_g2a = st->tl_gpu_to_ane;
     VkSemaphore tl_a2g = st->tl_ane_to_gpu;
     VkSemaphore tl_done = st->tl_slot_done;
     pthread_mutex_unlock(&st->lock);
 
-    /* Extract caller prefix/suffix command buffers & wait/signal semaphores */
-    uint32_t total_cbs = si2 ? si2->commandBufferInfoCount : si1->commandBufferCount;
-    uint32_t n_pre = mlfi_cb_idx;
-    uint32_t n_post = (total_cbs > mlfi_cb_idx + 1U) ? (total_cbs - mlfi_cb_idx - 1U) : 0U;
+    /* Wait for frame slot and selected ANE banks OUTSIDE st->lock (still under submit_lock) */
+    if (!mlfi_wait_timelines_unlocked(dev, tl_done, done_wait_pt, tl_a2g, bank_ane_wait_pt)) {
+        layer_log_err("MLFI: slot/bank timeline wait timeout (done_pt=%llu ane_pt=%llu); quarantining",
+                      (unsigned long long)done_wait_pt, (unsigned long long)bank_ane_wait_pt);
+        atomic_store_explicit(&st->quarantined, true, memory_order_release);
+        pthread_mutex_unlock(&st->submit_lock);
+        return mlfi_submit_fallback_all_segments(dev, queue, si1, si2, mlfi_cb_idx, cb, caller_fence);
+    }
 
-    /* Helper to extract wait/signal timeline values from si1 pNext */
+    pthread_mutex_lock(&st->lock);
+    if (fs->slot_done_point <= done_wait_pt) {
+        fs->slot_done_point = 0ULL;
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        VkMlfiBank *bk = &slots_used[k]->banks[banks_used[k]];
+        if (bk->last_ane_point <= bank_ane_wait_pt) {
+            bk->last_ane_point = 0ULL;
+        }
+        if (bk->last_done_point <= done_wait_pt) {
+            bk->last_done_point = 0ULL;
+        }
+    }
+
+    /* Record all pack/unpack command buffers without mutating bk->in_foreign before submit */
+    for (uint32_t k = 0; k < n; ++k) {
+        const VkMlfiBank *bk = &slots_used[k]->banks[banks_used[k]];
+        bool acquire_in_foreign = bk->in_foreign;
+        for (uint32_t j = 0; j < k; ++j) {
+            if (slots_used[j] == slots_used[k] && banks_used[j] == banks_used[k]) {
+                acquire_in_foreign = true;
+                break;
+            }
+        }
+        bool is_last = (k + 1U == n);
+        if (!mlfi_record_pack_unpack_pair(
+                dev, qf, &cb->mlfi_splits[k], slots_used[k], bk, acquire_in_foreign,
+                fs->ds_pack[k], fs->ds_unpack[k],
+                fs->cmd_pack[k], fs->cmd_unpack[k],
+                is_last)) {
+            pthread_mutex_unlock(&st->lock);
+            pthread_mutex_unlock(&st->submit_lock);
+            return mlfi_submit_fallback_all_segments(dev, queue, si1, si2, mlfi_cb_idx, cb, caller_fence);
+        }
+    }
+
+    /* Compute next timeline points; commit st->tl_seq after Step 0 and slot_done_point after final submit */
+    uint64_t pt_base = st->tl_seq + 1ULL;
+    uint64_t done_pt = st->tl_slot_seq + 1ULL;
+    pthread_mutex_unlock(&st->lock);
+
+    /* Extract wait/signal timeline values from si1 pNext */
     const VkTimelineSemaphoreSubmitInfo *tsi1 = NULL;
     if (si1) {
         const VkBaseInStructure *p = (const VkBaseInStructure *)si1->pNext;
@@ -1014,30 +1568,56 @@ static VkResult mlfi_submit_chain_common(
         }
     }
 
+    uint32_t pre_extra = 0U;
+    for (uint32_t i = 0; i < mlfi_cb_idx; ++i) {
+        VkCommandBuffer pc = si2 ? si2->pCommandBufferInfos[i].commandBuffer : si1->pCommandBuffers[i];
+        if (mlfi_cb_has_active_post(layer_find_cmd_buf(pc))) {
+            pre_extra++;
+        }
+    }
+    uint32_t post_cnt = 0U;
+    for (uint32_t i = mlfi_cb_idx + 1U; i < total_cbs; ++i) {
+        post_cnt++;
+        VkCommandBuffer pc = si2 ? si2->pCommandBufferInfos[i].commandBuffer : si1->pCommandBuffers[i];
+        if (mlfi_cb_has_active_post(layer_find_cmd_buf(pc))) {
+            post_cnt++;
+        }
+    }
+
     /* --- Step 0: [caller pre_cbs..., cb->cmd, cmd_pack[0]] -> signal(tl_g2a, pt_base) --- */
     {
-        uint32_t c_cnt = n_pre + 2U;
-        VkCommandBuffer cbs_stack[64];
-        VkCommandBuffer *cbs = (c_cnt <= 64U) ? cbs_stack
-                                              : (VkCommandBuffer *)malloc((size_t)c_cnt * sizeof(VkCommandBuffer));
-        if (!cbs) return VK_ERROR_OUT_OF_HOST_MEMORY;
-        for (uint32_t i = 0; i < n_pre; ++i) {
-            cbs[i] = si2 ? si2->pCommandBufferInfos[i].commandBuffer : si1->pCommandBuffers[i];
-        }
-        cbs[n_pre + 0U] = cb->cmd;
-        cbs[n_pre + 1U] = fs->cmd_pack[0];
-
+        uint32_t c_cnt = mlfi_cb_idx + pre_extra + 2U;
         VkResult res;
         if (si2) {
             VkCommandBufferSubmitInfo cbis_stack[64];
-            VkCommandBufferSubmitInfo *cbis = (c_cnt <= 64U) ? cbis_stack
-                : (VkCommandBufferSubmitInfo *)malloc((size_t)c_cnt * sizeof(VkCommandBufferSubmitInfo));
-            if (!cbis) { if (cbs != cbs_stack) free(cbs); return VK_ERROR_OUT_OF_HOST_MEMORY; }
-            for (uint32_t i = 0; i < c_cnt; ++i) {
-                memset(&cbis[i], 0, sizeof(cbis[i]));
-                cbis[i].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-                cbis[i].commandBuffer = cbs[i];
+            VkCommandBufferSubmitInfo *cbis =
+                (c_cnt <= 64U) ? cbis_stack
+                               : (VkCommandBufferSubmitInfo *)malloc(
+                                     (size_t)c_cnt * sizeof(VkCommandBufferSubmitInfo));
+            if (!cbis) {
+                pthread_mutex_unlock(&st->submit_lock);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
+            uint32_t w = 0U;
+            for (uint32_t i = 0; i < mlfi_cb_idx; ++i) {
+                cbis[w++] = si2->pCommandBufferInfos[i];
+                TrackedCommandBuffer *ocb =
+                    layer_find_cmd_buf(si2->pCommandBufferInfos[i].commandBuffer);
+                if (mlfi_cb_has_active_post(ocb)) {
+                    memset(&cbis[w], 0, sizeof(cbis[w]));
+                    cbis[w].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+                    cbis[w].commandBuffer = ocb->split_cmd_post;
+                    cbis[w].deviceMask = si2->pCommandBufferInfos[i].deviceMask;
+                    w++;
+                }
+            }
+            cbis[w++] = si2->pCommandBufferInfos[mlfi_cb_idx];
+            memset(&cbis[w], 0, sizeof(cbis[w]));
+            cbis[w].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+            cbis[w].commandBuffer = fs->cmd_pack[0];
+            cbis[w].deviceMask = si2->pCommandBufferInfos[mlfi_cb_idx].deviceMask;
+            w++;
+
             VkSemaphoreSubmitInfo sig;
             memset(&sig, 0, sizeof(sig));
             sig.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
@@ -1048,18 +1628,39 @@ static VkResult mlfi_submit_chain_common(
             VkSubmitInfo2 s0;
             memset(&s0, 0, sizeof(s0));
             s0.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+            s0.pNext = si2->pNext;
+            s0.flags = si2->flags;
             s0.waitSemaphoreInfoCount = si2->waitSemaphoreInfoCount;
             s0.pWaitSemaphoreInfos = si2->pWaitSemaphoreInfos;
-            s0.commandBufferInfoCount = c_cnt;
+            s0.commandBufferInfoCount = w;
             s0.pCommandBufferInfos = cbis;
             s0.signalSemaphoreInfoCount = 1U;
             s0.pSignalSemaphoreInfos = &sig;
             res = dev->vt.QueueSubmit2(queue, 1U, &s0, VK_NULL_HANDLE);
             if (cbis != cbis_stack) free(cbis);
         } else {
+            VkCommandBuffer cbs_stack[64];
+            VkCommandBuffer *cbs =
+                (c_cnt <= 64U) ? cbs_stack
+                               : (VkCommandBuffer *)malloc((size_t)c_cnt * sizeof(VkCommandBuffer));
+            if (!cbs) {
+                pthread_mutex_unlock(&st->submit_lock);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            uint32_t w = 0U;
+            for (uint32_t i = 0; i < mlfi_cb_idx; ++i) {
+                VkCommandBuffer pc = si1->pCommandBuffers[i];
+                cbs[w++] = pc;
+                TrackedCommandBuffer *ocb = layer_find_cmd_buf(pc);
+                if (mlfi_cb_has_active_post(ocb)) {
+                    cbs[w++] = ocb->split_cmd_post;
+                }
+            }
+            cbs[w++] = cb->cmd;
+            cbs[w++] = fs->cmd_pack[0];
+
             VkTimelineSemaphoreSubmitInfo ts;
             memset(&ts, 0, sizeof(ts));
-            ts.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
             ts.waitSemaphoreValueCount = tsi1 ? tsi1->waitSemaphoreValueCount : 0U;
             ts.pWaitSemaphoreValues = tsi1 ? tsi1->pWaitSemaphoreValues : NULL;
             ts.signalSemaphoreValueCount = 1U;
@@ -1068,21 +1669,29 @@ static VkResult mlfi_submit_chain_common(
             VkSubmitInfo s0;
             memset(&s0, 0, sizeof(s0));
             s0.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-            s0.pNext = &ts;
+            s0.pNext = mlfi_chain_pnext_with_timeline(si1->pNext, tsi1, &ts);
             s0.waitSemaphoreCount = si1->waitSemaphoreCount;
             s0.pWaitSemaphores = si1->pWaitSemaphores;
             s0.pWaitDstStageMask = si1->pWaitDstStageMask;
-            s0.commandBufferCount = c_cnt;
+            s0.commandBufferCount = w;
             s0.pCommandBuffers = cbs;
             s0.signalSemaphoreCount = 1U;
             s0.pSignalSemaphores = &tl_g2a;
             res = dev->vt.QueueSubmit(queue, 1U, &s0, VK_NULL_HANDLE);
+            if (cbs != cbs_stack) free(cbs);
         }
-        if (cbs != cbs_stack) free(cbs);
         if (res != VK_SUCCESS) {
+            /* Step 0 failed before consuming caller waits; slot_done_point remains 0 */
+            pthread_mutex_unlock(&st->submit_lock);
             return res;
         }
     }
+
+    /* Step 0 succeeded: commit reserved timeline range and bank 0 foreign ownership */
+    pthread_mutex_lock(&st->lock);
+    st->tl_seq = pt_base + (uint64_t)n - 1ULL;
+    slots_used[0]->banks[banks_used[0]].in_foreign = true;
+    pthread_mutex_unlock(&st->lock);
 
     /* --- Pipeline stages k = 0 .. n-1: ANE[k] -> GPU(unpack[k], seg[k], [pack[k+1]]) --- */
     for (uint32_t k = 0; k < n; ++k) {
@@ -1094,166 +1703,278 @@ static VkResult mlfi_submit_chain_common(
             layer_log_err("MLFI: H16_EXEC_TIMELINE failed stage=%s bank=%u err=%d; quarantining",
                           mlfi_stage_name(cb->mlfi_splits[k].stage_idx), banks_used[k], ane_err);
             atomic_store_explicit(&st->quarantined, true, memory_order_release);
-            return VK_ERROR_DEVICE_LOST;
+            VkResult rec_res = mlfi_submit_recovery(
+                dev, queue, si1, si2, tsi1, mlfi_cb_idx, cb, k,
+                tl_g2a, pt, tl_done, done_pt, caller_fence);
+            if (rec_res == VK_SUCCESS) {
+                pthread_mutex_lock(&st->lock);
+                st->tl_slot_seq = done_pt;
+                fs->slot_done_point = done_pt;
+                pthread_mutex_unlock(&st->lock);
+            }
+            pthread_mutex_unlock(&st->submit_lock);
+            return rec_res;
         }
+
+        /* Record bank completion point on tl_ane_to_gpu immediately after ANE accepts work */
+        pthread_mutex_lock(&st->lock);
+        ps->banks[banks_used[k]].last_ane_point = pt;
+        pthread_mutex_unlock(&st->lock);
 
         bool is_last = (k + 1U == n);
-        uint32_t c_cnt = is_last ? (2U + n_post) : 3U;
-        VkCommandBuffer cbs_stack[64];
-        VkCommandBuffer *cbs = (c_cnt <= 64U) ? cbs_stack
-                                              : (VkCommandBuffer *)malloc((size_t)c_cnt * sizeof(VkCommandBuffer));
-        if (!cbs) return VK_ERROR_OUT_OF_HOST_MEMORY;
-        cbs[0] = fs->cmd_unpack[k];
-        cbs[1] = cb->mlfi_seg_cmds[k];
-        if (!is_last) {
-            cbs[2] = fs->cmd_pack[k + 1U];
-        } else {
-            for (uint32_t i = 0; i < n_post; ++i) {
-                cbs[2U + i] = si2 ? si2->pCommandBufferInfos[mlfi_cb_idx + 1U + i].commandBuffer
-                                  : si1->pCommandBuffers[mlfi_cb_idx + 1U + i];
-            }
-        }
+        bool has_seg = (cb->mlfi_seg_cmds[k] != VK_NULL_HANDLE);
+        uint32_t c_cnt = is_last ? (1U + (has_seg ? 1U : 0U) + post_cnt)
+                                 : (2U + (has_seg ? 1U : 0U));
 
         VkResult res;
+        bool alloc_failed = false;
         if (si2) {
             VkCommandBufferSubmitInfo cbis_stack[64];
-            VkCommandBufferSubmitInfo *cbis = (c_cnt <= 64U) ? cbis_stack
-                : (VkCommandBufferSubmitInfo *)malloc((size_t)c_cnt * sizeof(VkCommandBufferSubmitInfo));
-            if (!cbis) { if (cbs != cbs_stack) free(cbs); return VK_ERROR_OUT_OF_HOST_MEMORY; }
-            for (uint32_t i = 0; i < c_cnt; ++i) {
-                memset(&cbis[i], 0, sizeof(cbis[i]));
-                cbis[i].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-                cbis[i].commandBuffer = cbs[i];
-            }
-            VkSemaphoreSubmitInfo w_sem;
-            memset(&w_sem, 0, sizeof(w_sem));
-            w_sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-            w_sem.semaphore = tl_a2g;
-            w_sem.value = pt;
-            w_sem.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-
-            if (!is_last) {
-                VkSemaphoreSubmitInfo s_sem;
-                memset(&s_sem, 0, sizeof(s_sem));
-                s_sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-                s_sem.semaphore = tl_g2a;
-                s_sem.value = pt + 1ULL;
-                s_sem.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-
-                VkSubmitInfo2 sk;
-                memset(&sk, 0, sizeof(sk));
-                sk.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-                sk.waitSemaphoreInfoCount = 1U;
-                sk.pWaitSemaphoreInfos = &w_sem;
-                sk.commandBufferInfoCount = c_cnt;
-                sk.pCommandBufferInfos = cbis;
-                sk.signalSemaphoreInfoCount = 1U;
-                sk.pSignalSemaphoreInfos = &s_sem;
-                res = dev->vt.QueueSubmit2(queue, 1U, &sk, VK_NULL_HANDLE);
+            VkCommandBufferSubmitInfo *cbis =
+                (c_cnt <= 64U) ? cbis_stack
+                               : (VkCommandBufferSubmitInfo *)malloc(
+                                     (size_t)c_cnt * sizeof(VkCommandBufferSubmitInfo));
+            if (!cbis) {
+                alloc_failed = true;
+                res = VK_ERROR_OUT_OF_HOST_MEMORY;
             } else {
-                uint32_t sig_cnt = si2->signalSemaphoreInfoCount + 1U;
-                VkSemaphoreSubmitInfo sigs_stack[64];
-                VkSemaphoreSubmitInfo *sigs = (sig_cnt <= 64U) ? sigs_stack
-                    : (VkSemaphoreSubmitInfo *)malloc((size_t)sig_cnt * sizeof(VkSemaphoreSubmitInfo));
-                if (!sigs) {
-                    if (cbis != cbis_stack) free(cbis);
-                    if (cbs != cbs_stack) free(cbs);
-                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                uint32_t dev_mask = si2->pCommandBufferInfos[mlfi_cb_idx].deviceMask;
+                uint32_t w = 0U;
+                memset(&cbis[w], 0, sizeof(cbis[w]));
+                cbis[w].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+                cbis[w].commandBuffer = fs->cmd_unpack[k];
+                cbis[w].deviceMask = dev_mask;
+                w++;
+                if (has_seg) {
+                    memset(&cbis[w], 0, sizeof(cbis[w]));
+                    cbis[w].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+                    cbis[w].commandBuffer = cb->mlfi_seg_cmds[k];
+                    cbis[w].deviceMask = dev_mask;
+                    w++;
                 }
-                for (uint32_t i = 0; i < si2->signalSemaphoreInfoCount; ++i) sigs[i] = si2->pSignalSemaphoreInfos[i];
-                memset(&sigs[si2->signalSemaphoreInfoCount], 0, sizeof(VkSemaphoreSubmitInfo));
-                sigs[si2->signalSemaphoreInfoCount].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-                sigs[si2->signalSemaphoreInfoCount].semaphore = tl_done;
-                sigs[si2->signalSemaphoreInfoCount].value = done_pt;
-                sigs[si2->signalSemaphoreInfoCount].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                if (!is_last) {
+                    memset(&cbis[w], 0, sizeof(cbis[w]));
+                    cbis[w].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+                    cbis[w].commandBuffer = fs->cmd_pack[k + 1U];
+                    cbis[w].deviceMask = dev_mask;
+                    w++;
+                } else {
+                    for (uint32_t i = mlfi_cb_idx + 1U; i < total_cbs; ++i) {
+                        cbis[w++] = si2->pCommandBufferInfos[i];
+                        TrackedCommandBuffer *ocb =
+                            layer_find_cmd_buf(si2->pCommandBufferInfos[i].commandBuffer);
+                        if (mlfi_cb_has_active_post(ocb)) {
+                            memset(&cbis[w], 0, sizeof(cbis[w]));
+                            cbis[w].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+                            cbis[w].commandBuffer = ocb->split_cmd_post;
+                            cbis[w].deviceMask = si2->pCommandBufferInfos[i].deviceMask;
+                            w++;
+                        }
+                    }
+                }
 
-                VkSubmitInfo2 sk;
-                memset(&sk, 0, sizeof(sk));
-                sk.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-                sk.waitSemaphoreInfoCount = 1U;
-                sk.pWaitSemaphoreInfos = &w_sem;
-                sk.commandBufferInfoCount = c_cnt;
-                sk.pCommandBufferInfos = cbis;
-                sk.signalSemaphoreInfoCount = sig_cnt;
-                sk.pSignalSemaphoreInfos = sigs;
-                res = dev->vt.QueueSubmit2(queue, 1U, &sk, caller_fence);
-                if (sigs != sigs_stack) free(sigs);
+                VkSemaphoreSubmitInfo w_sem;
+                memset(&w_sem, 0, sizeof(w_sem));
+                w_sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+                w_sem.semaphore = tl_a2g;
+                w_sem.value = pt;
+                w_sem.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+                if (!is_last) {
+                    VkSemaphoreSubmitInfo s_sem;
+                    memset(&s_sem, 0, sizeof(s_sem));
+                    s_sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+                    s_sem.semaphore = tl_g2a;
+                    s_sem.value = pt + 1ULL;
+                    s_sem.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+                    VkSubmitInfo2 sk;
+                    memset(&sk, 0, sizeof(sk));
+                    sk.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+                    sk.waitSemaphoreInfoCount = 1U;
+                    sk.pWaitSemaphoreInfos = &w_sem;
+                    sk.commandBufferInfoCount = w;
+                    sk.pCommandBufferInfos = cbis;
+                    sk.signalSemaphoreInfoCount = 1U;
+                    sk.pSignalSemaphoreInfos = &s_sem;
+                    res = dev->vt.QueueSubmit2(queue, 1U, &sk, VK_NULL_HANDLE);
+                } else {
+                    uint32_t sig_cnt = si2->signalSemaphoreInfoCount + 1U;
+                    VkSemaphoreSubmitInfo sigs_stack[64];
+                    VkSemaphoreSubmitInfo *sigs =
+                        (sig_cnt <= 64U) ? sigs_stack
+                                         : (VkSemaphoreSubmitInfo *)malloc(
+                                               (size_t)sig_cnt * sizeof(VkSemaphoreSubmitInfo));
+                    if (!sigs) {
+                        alloc_failed = true;
+                        res = VK_ERROR_OUT_OF_HOST_MEMORY;
+                    } else {
+                        for (uint32_t i = 0; i < si2->signalSemaphoreInfoCount; ++i) {
+                            sigs[i] = si2->pSignalSemaphoreInfos[i];
+                        }
+                        memset(&sigs[si2->signalSemaphoreInfoCount], 0, sizeof(VkSemaphoreSubmitInfo));
+                        sigs[si2->signalSemaphoreInfoCount].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+                        sigs[si2->signalSemaphoreInfoCount].semaphore = tl_done;
+                        sigs[si2->signalSemaphoreInfoCount].value = done_pt;
+                        sigs[si2->signalSemaphoreInfoCount].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+                        VkSubmitInfo2 sk;
+                        memset(&sk, 0, sizeof(sk));
+                        sk.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+                        sk.pNext = si2->pNext;
+                        sk.flags = si2->flags;
+                        sk.waitSemaphoreInfoCount = 1U;
+                        sk.pWaitSemaphoreInfos = &w_sem;
+                        sk.commandBufferInfoCount = w;
+                        sk.pCommandBufferInfos = cbis;
+                        sk.signalSemaphoreInfoCount = sig_cnt;
+                        sk.pSignalSemaphoreInfos = sigs;
+                        res = dev->vt.QueueSubmit2(queue, 1U, &sk, caller_fence);
+                        if (sigs != sigs_stack) free(sigs);
+                    }
+                }
+                if (cbis != cbis_stack) free(cbis);
             }
-            if (cbis != cbis_stack) free(cbis);
         } else {
-            VkPipelineStageFlags w_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-            if (!is_last) {
-                uint64_t next_pt = pt + 1ULL;
-                VkTimelineSemaphoreSubmitInfo ts;
-                memset(&ts, 0, sizeof(ts));
-                ts.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-                ts.waitSemaphoreValueCount = 1U;
-                ts.pWaitSemaphoreValues = &pt;
-                ts.signalSemaphoreValueCount = 1U;
-                ts.pSignalSemaphoreValues = &next_pt;
-
-                VkSubmitInfo sk;
-                memset(&sk, 0, sizeof(sk));
-                sk.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                sk.pNext = &ts;
-                sk.waitSemaphoreCount = 1U;
-                sk.pWaitSemaphores = &tl_a2g;
-                sk.pWaitDstStageMask = &w_stage;
-                sk.commandBufferCount = c_cnt;
-                sk.pCommandBuffers = cbs;
-                sk.signalSemaphoreCount = 1U;
-                sk.pSignalSemaphores = &tl_g2a;
-                res = dev->vt.QueueSubmit(queue, 1U, &sk, VK_NULL_HANDLE);
+            VkCommandBuffer cbs_stack[64];
+            VkCommandBuffer *cbs =
+                (c_cnt <= 64U) ? cbs_stack
+                               : (VkCommandBuffer *)malloc((size_t)c_cnt * sizeof(VkCommandBuffer));
+            if (!cbs) {
+                alloc_failed = true;
+                res = VK_ERROR_OUT_OF_HOST_MEMORY;
             } else {
-                uint32_t sig_cnt = si1->signalSemaphoreCount + 1U;
-                VkSemaphore sigs_stack[64];
-                uint64_t vals_stack[64];
-                VkSemaphore *sigs = (sig_cnt <= 64U) ? sigs_stack
-                    : (VkSemaphore *)malloc((size_t)sig_cnt * sizeof(VkSemaphore));
-                uint64_t *sig_vals = (sig_cnt <= 64U) ? vals_stack
-                    : (uint64_t *)malloc((size_t)sig_cnt * sizeof(uint64_t));
-                if (!sigs || !sig_vals) {
-                    if (sigs && sigs != sigs_stack) free(sigs);
-                    if (sig_vals && sig_vals != vals_stack) free(sig_vals);
-                    if (cbs != cbs_stack) free(cbs);
-                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                uint32_t w = 0U;
+                cbs[w++] = fs->cmd_unpack[k];
+                if (has_seg) {
+                    cbs[w++] = cb->mlfi_seg_cmds[k];
                 }
-                for (uint32_t i = 0; i < si1->signalSemaphoreCount; ++i) {
-                    sigs[i] = si1->pSignalSemaphores[i];
-                    sig_vals[i] = (tsi1 && i < tsi1->signalSemaphoreValueCount) ? tsi1->pSignalSemaphoreValues[i] : 0ULL;
+                if (!is_last) {
+                    cbs[w++] = fs->cmd_pack[k + 1U];
+                } else {
+                    for (uint32_t i = mlfi_cb_idx + 1U; i < total_cbs; ++i) {
+                        VkCommandBuffer pc = si1->pCommandBuffers[i];
+                        cbs[w++] = pc;
+                        TrackedCommandBuffer *ocb = layer_find_cmd_buf(pc);
+                        if (mlfi_cb_has_active_post(ocb)) {
+                            cbs[w++] = ocb->split_cmd_post;
+                        }
+                    }
                 }
-                sigs[si1->signalSemaphoreCount] = tl_done;
-                sig_vals[si1->signalSemaphoreCount] = done_pt;
 
-                VkTimelineSemaphoreSubmitInfo ts;
-                memset(&ts, 0, sizeof(ts));
-                ts.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-                ts.waitSemaphoreValueCount = 1U;
-                ts.pWaitSemaphoreValues = &pt;
-                ts.signalSemaphoreValueCount = sig_cnt;
-                ts.pSignalSemaphoreValues = sig_vals;
+                VkPipelineStageFlags w_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                if (!is_last) {
+                    uint64_t next_pt = pt + 1ULL;
+                    VkTimelineSemaphoreSubmitInfo ts;
+                    memset(&ts, 0, sizeof(ts));
+                    ts.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+                    ts.waitSemaphoreValueCount = 1U;
+                    ts.pWaitSemaphoreValues = &pt;
+                    ts.signalSemaphoreValueCount = 1U;
+                    ts.pSignalSemaphoreValues = &next_pt;
 
-                VkSubmitInfo sk;
-                memset(&sk, 0, sizeof(sk));
-                sk.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                sk.pNext = &ts;
-                sk.waitSemaphoreCount = 1U;
-                sk.pWaitSemaphores = &tl_a2g;
-                sk.pWaitDstStageMask = &w_stage;
-                sk.commandBufferCount = c_cnt;
-                sk.pCommandBuffers = cbs;
-                sk.signalSemaphoreCount = sig_cnt;
-                sk.pSignalSemaphores = sigs;
-                res = dev->vt.QueueSubmit(queue, 1U, &sk, caller_fence);
-                if (sigs != sigs_stack) free(sigs);
-                if (sig_vals != vals_stack) free(sig_vals);
+                    VkSubmitInfo sk;
+                    memset(&sk, 0, sizeof(sk));
+                    sk.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                    sk.pNext = &ts;
+                    sk.waitSemaphoreCount = 1U;
+                    sk.pWaitSemaphores = &tl_a2g;
+                    sk.pWaitDstStageMask = &w_stage;
+                    sk.commandBufferCount = w;
+                    sk.pCommandBuffers = cbs;
+                    sk.signalSemaphoreCount = 1U;
+                    sk.pSignalSemaphores = &tl_g2a;
+                    res = dev->vt.QueueSubmit(queue, 1U, &sk, VK_NULL_HANDLE);
+                } else {
+                    uint32_t sig_cnt = si1->signalSemaphoreCount + 1U;
+                    VkSemaphore sigs_stack[64];
+                    uint64_t vals_stack[64];
+                    VkSemaphore *sigs =
+                        (sig_cnt <= 64U) ? sigs_stack
+                                         : (VkSemaphore *)malloc((size_t)sig_cnt * sizeof(VkSemaphore));
+                    uint64_t *sig_vals =
+                        (sig_cnt <= 64U) ? vals_stack
+                                         : (uint64_t *)malloc((size_t)sig_cnt * sizeof(uint64_t));
+                    if (!sigs || !sig_vals) {
+                        if (sigs && sigs != sigs_stack) free(sigs);
+                        if (sig_vals && sig_vals != vals_stack) free(sig_vals);
+                        alloc_failed = true;
+                        res = VK_ERROR_OUT_OF_HOST_MEMORY;
+                    } else {
+                        for (uint32_t i = 0; i < si1->signalSemaphoreCount; ++i) {
+                            sigs[i] = si1->pSignalSemaphores[i];
+                            sig_vals[i] =
+                                (tsi1 && i < tsi1->signalSemaphoreValueCount && tsi1->pSignalSemaphoreValues)
+                                    ? tsi1->pSignalSemaphoreValues[i]
+                                    : 0ULL;
+                        }
+                        sigs[si1->signalSemaphoreCount] = tl_done;
+                        sig_vals[si1->signalSemaphoreCount] = done_pt;
+
+                        VkTimelineSemaphoreSubmitInfo ts;
+                        memset(&ts, 0, sizeof(ts));
+                        ts.waitSemaphoreValueCount = 1U;
+                        ts.pWaitSemaphoreValues = &pt;
+                        ts.signalSemaphoreValueCount = sig_cnt;
+                        ts.pSignalSemaphoreValues = sig_vals;
+
+                        VkSubmitInfo sk;
+                        memset(&sk, 0, sizeof(sk));
+                        sk.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                        sk.pNext = mlfi_chain_pnext_with_timeline(si1->pNext, tsi1, &ts);
+                        sk.waitSemaphoreCount = 1U;
+                        sk.pWaitSemaphores = &tl_a2g;
+                        sk.pWaitDstStageMask = &w_stage;
+                        sk.commandBufferCount = w;
+                        sk.pCommandBuffers = cbs;
+                        sk.signalSemaphoreCount = sig_cnt;
+                        sk.pSignalSemaphores = sigs;
+                        res = dev->vt.QueueSubmit(queue, 1U, &sk, caller_fence);
+                        if (sigs != sigs_stack) free(sigs);
+                        if (sig_vals != vals_stack) free(sig_vals);
+                    }
+                }
+                if (cbs != cbs_stack) free(cbs);
             }
         }
-        if (cbs != cbs_stack) free(cbs);
+
         if (res != VK_SUCCESS) {
+            layer_log_err("MLFI: GPU submit failed stage=%s (res=%d); quarantining",
+                          mlfi_stage_name(cb->mlfi_splits[k].stage_idx), (int)res);
+            atomic_store_explicit(&st->quarantined, true, memory_order_release);
+            if (!is_last || alloc_failed) {
+                VkResult rec_res = mlfi_submit_recovery(
+                    dev, queue, si1, si2, tsi1, mlfi_cb_idx, cb, k,
+                    tl_a2g, pt, tl_done, done_pt, caller_fence);
+                if (rec_res == VK_SUCCESS) {
+                    pthread_mutex_lock(&st->lock);
+                    st->tl_slot_seq = done_pt;
+                    fs->slot_done_point = done_pt;
+                    pthread_mutex_unlock(&st->lock);
+                }
+                pthread_mutex_unlock(&st->submit_lock);
+                return rec_res;
+            }
+            pthread_mutex_unlock(&st->submit_lock);
             return res;
         }
+
+        if (!is_last) {
+            pthread_mutex_lock(&st->lock);
+            slots_used[k + 1U]->banks[banks_used[k + 1U]].in_foreign = true;
+            pthread_mutex_unlock(&st->lock);
+        } else {
+            pthread_mutex_lock(&st->lock);
+            st->tl_slot_seq = done_pt;
+            fs->slot_done_point = done_pt;
+            for (uint32_t j = 0; j < n; ++j) {
+                slots_used[j]->banks[banks_used[j]].last_done_point = done_pt;
+            }
+            pthread_mutex_unlock(&st->lock);
+        }
     }
+
+    pthread_mutex_unlock(&st->submit_lock);
     return VK_SUCCESS;
 }
 

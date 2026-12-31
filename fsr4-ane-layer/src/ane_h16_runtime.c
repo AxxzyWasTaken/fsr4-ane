@@ -1520,7 +1520,7 @@ int ane_h16_exec_sync_bank(
     /* Avoid per-frame sysfs open/read/close on the hot path; check via mock hook or every 128 frames */
     bool should_check_wedge =
         (prog->hooks && prog->hooks->check_wedged) ||
-        (((++prog->exec_count) & 127ULL) == 0ULL);
+        ((__atomic_add_fetch(&prog->exec_count, 1ULL, __ATOMIC_RELAXED) & 127ULL) == 0ULL);
     if (should_check_wedge && prog_check_wedged(prog)) {
         ane_tracker_force_quarantine(&prog->tracker);
         return -EIO;
@@ -1671,7 +1671,7 @@ int ane_h16_exec_timeline(
     /* Avoid per-frame sysfs open/read/close on the hot path; check via mock hook or every 128 frames */
     bool should_check_wedge =
         (prog->hooks && prog->hooks->check_wedged) ||
-        (((++prog->exec_count) & 127ULL) == 0ULL);
+        ((__atomic_add_fetch(&prog->exec_count, 1ULL, __ATOMIC_RELAXED) & 127ULL) == 0ULL);
     if (should_check_wedge && prog_check_wedged(prog)) {
         ane_tracker_force_quarantine(&prog->tracker);
         return -EIO;
@@ -1682,6 +1682,8 @@ int ane_h16_exec_timeline(
         return -EINVAL;
     }
 
+    int avail_timeout_ms = (prog->tracker.timeout_ms > 0) ? prog->tracker.timeout_ms : 1000;
+
     if (prog->hooks && prog->hooks->exec_timeline) {
         int herr = prog->hooks->exec_timeline(
             prog->hooks->user, bank_idx,
@@ -1690,7 +1692,7 @@ int ane_h16_exec_timeline(
              attempt < 2U && herr == -EAGAIN && wait_syncobj != 0U &&
              prog->hooks->timeline_wait_available != NULL;
              ++attempt) {
-            int werr = ane_h16_wait_syncobj_available(prog, wait_syncobj, wait_point, 1000);
+            int werr = ane_h16_wait_syncobj_available(prog, wait_syncobj, wait_point, avail_timeout_ms);
             if (werr != 0) {
                 herr = werr;
                 break;
@@ -1700,7 +1702,10 @@ int ane_h16_exec_timeline(
                 wait_syncobj, wait_point, signal_syncobj, signal_point);
         }
         if (herr != 0) {
-            ane_tracker_force_quarantine(&prog->tracker);
+            if (herr == -EIO || herr == -ENODEV || herr == -ECANCELED ||
+                herr == -ETIMEDOUT || prog_check_wedged(prog)) {
+                ane_tracker_force_quarantine(&prog->tracker);
+            }
         }
         return herr;
     }
@@ -1729,7 +1734,7 @@ int ane_h16_exec_timeline(
      * then retry submission to the ANE.
      */
     for (unsigned attempt = 0U; attempt < 2U && err == -EAGAIN && wait_syncobj != 0U; ++attempt) {
-        int werr = ane_h16_wait_syncobj_available(prog, wait_syncobj, wait_point, 1000);
+        int werr = ane_h16_wait_syncobj_available(prog, wait_syncobj, wait_point, avail_timeout_ms);
         if (werr != 0) {
             err = werr;
             break;
@@ -1737,7 +1742,8 @@ int ane_h16_exec_timeline(
         err = ioctl_retry(prog->fd, DRM_IOCTL_ANE_H16_EXEC_TIMELINE, &exec);
     }
     if (err != 0) {
-        if (err == -EIO || err == -ENODEV || err == -ECANCELED || prog_check_wedged(prog)) {
+        if (err == -EIO || err == -ENODEV || err == -ECANCELED ||
+            err == -ETIMEDOUT || prog_check_wedged(prog)) {
             ane_tracker_force_quarantine(&prog->tracker);
         }
     }

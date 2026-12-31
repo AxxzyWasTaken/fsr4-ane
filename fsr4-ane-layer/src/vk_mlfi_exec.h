@@ -47,6 +47,7 @@ typedef struct VkMlfiBank {
     bool           valid;
     bool           in_foreign;
     uint64_t       last_ane_point;
+    uint64_t       last_done_point;
 } VkMlfiBank;
 
 typedef struct VkMlfiProgramSlot {
@@ -69,11 +70,11 @@ typedef struct VkMlfiFrameSlot {
     VkCommandBuffer cmd_pack[MLFI_MAX_SPLITS];
     VkCommandBuffer cmd_unpack[MLFI_MAX_SPLITS];
     uint64_t        slot_done_point;
-    VkFence         recycle_fence;
-    bool            recycle_fence_pending;
 } VkMlfiFrameSlot;
 
 typedef struct VkMlfiState {
+    /* Strict lock order: submit_lock -> lock */
+    pthread_mutex_t   submit_lock;
     pthread_mutex_t   lock;
     bool              lock_init;
     bool              pipelines_ready;

@@ -321,7 +321,8 @@ static void test_hwx_section_builder(void) {
 static void touch_file(const char *path) {
     int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
     if (fd >= 0) {
-        (void)write(fd, "hwx", 3);
+        ssize_t nw = write(fd, "hwx", 3);
+        (void)nw;
         close(fd);
     }
 }

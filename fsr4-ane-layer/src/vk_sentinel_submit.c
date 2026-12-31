@@ -1813,6 +1813,8 @@ typedef struct PreparedSubmitCtx {
     uint32_t          bank_idx;
     uint32_t          bank_right_idx;
     bool              is_wsplit;
+    bool              postpass_bda;
+    bool              uses_hybrid_slot;
     uint32_t          hybrid_slot_idx;
     VkAneFrameSlot   *slot;
     VkAneBankState    bank_copy;
@@ -1865,6 +1867,8 @@ static bool prepare_gpu_fp16_submit(
     }
 
     out_ctx->route = VK_HYBRID_ROUTE_GPU_FP16;
+    out_ctx->postpass_bda = sentinel_cb->reset.postpass_intercepted;
+    out_ctx->uses_hybrid_slot = true;
     out_ctx->hybrid_slot_idx = hslot;
     out_ctx->cmd_stage1 = cmd_gpu;
     return true;
@@ -2027,11 +2031,12 @@ static bool prepare_sentinel_submit(
             &sentinel_cb->sentinel_res, &cmd_s1);
         if (rec_ok) {
             /* Always emit pre-compute barrier on Stage 2b (skip_pre_barrier=false):
-             * Stage 2b is submitted separately from Stage 1 with 0 wait semaphores;
-             * without an explicit initial COMPUTE->COMPUTE barrier, drivers with
-             * sibling compute queues (Borealis G17P) may dispatch Stage 2b concurrently
-             * with Stage 1 (pass0_post) or Frame N-1 Stage 3 (postpass), racing on
-             * scratch and single-buffered b_postpass_head. */
+             * Stage 2b is batched right behind Stage 1 in the same QueueSubmit call
+             * (s1_batch[1]) with 0 wait semaphores; without an explicit initial
+             * COMPUTE->COMPUTE barrier, drivers with sibling compute queues
+             * (Borealis G17P) may dispatch Stage 2b concurrently with Stage 1
+             * (pass0_post) or Frame N-1 Stage 3 (postpass), racing on scratch and
+             * single-buffered b_postpass_head. */
             rec_ok = vk_hybrid_record_gpu_unet_cmd(
                 dev, slot_idx, qf, tp->gpu.in_y, tp->gpu.padded_h, tp->split_y, false,
                 false, prepass_bda, postpass_bda,
@@ -2051,11 +2056,12 @@ static bool prepare_sentinel_submit(
             tp, &sentinel_cb->sentinel_res, &cmd_s1);
         if (rec_ok) {
             /* Always emit pre-compute barrier on Stage 2b (skip_pre_barrier=false):
-             * Stage 2b is submitted separately from Stage 1 with 0 wait semaphores;
-             * without an explicit initial COMPUTE->COMPUTE barrier, drivers with
-             * sibling compute queues (Borealis G17P) may dispatch Stage 2b concurrently
-             * with Stage 1 (pass0_post) or Frame N-1 Stage 3 (postpass), racing on
-             * scratch and single-buffered b_postpass_head. */
+             * Stage 2b is batched right behind Stage 1 in the same QueueSubmit call
+             * (s1_batch[1]) with 0 wait semaphores; without an explicit initial
+             * COMPUTE->COMPUTE barrier, drivers with sibling compute queues
+             * (Borealis G17P) may dispatch Stage 2b concurrently with Stage 1
+             * (pass0_post) or Frame N-1 Stage 3 (postpass), racing on scratch and
+             * single-buffered b_postpass_head. */
             rec_ok = vk_hybrid_record_gpu_unet_cmd(
                 dev, slot_idx, qf, tp->gpu.in_y, tp->gpu.padded_h, tp->split_y, false,
                 false, prepass_bda, postpass_bda,
@@ -2105,6 +2111,8 @@ static bool prepare_sentinel_submit(
     out_ctx->bank_idx = bank_idx;
     out_ctx->bank_right_idx = bank_right_idx;
     out_ctx->is_wsplit = is_wsplit;
+    out_ctx->postpass_bda = postpass_bda;
+    out_ctx->uses_hybrid_slot = (route != VK_HYBRID_ROUTE_PURE_ANE) || is_scratch_post_stem;
     out_ctx->slot = slot;
     out_ctx->bank_copy = bank_copy;
     out_ctx->bank_right_copy = bank_right_copy;
@@ -2360,7 +2368,7 @@ static VkResult submit_passthrough_spliced_v1(
     return res;
 }
 
-static VkResult submit_one_with_sentinel_v1(
+static VkResult submit_one_with_sentinel_v1_impl(
     DeviceData *dev,
     VkQueue queue,
     uint32_t qf,
@@ -2411,6 +2419,9 @@ static VkResult submit_one_with_sentinel_v1(
             dev, queue, &mod, si->pNext, orig_tl_gpu, NULL, caller_fence,
             hsl->recycle_fence, dev->hybrid.tl_slot_done, &dev->hybrid.tl_slot_seq,
             &dev->hybrid.lock, &hsl->recycle_fence_pending, &hsl->slot_done_point);
+        if (res == VK_SUCCESS && ctx.postpass_bda) {
+            vk_hybrid_commit_head_meta_cache(dev, ctx.hybrid_slot_idx);
+        }
         if (cmds != stack_cmds) {
             free(cmds);
         }
@@ -2552,6 +2563,9 @@ static VkResult submit_one_with_sentinel_v1(
         }
     }
     pthread_mutex_unlock(&dev->ane_lock);
+    if (ctx.uses_hybrid_slot) {
+        vk_hybrid_mark_slot_ane_pending(dev, ctx.slot_idx);
+    }
 
     /* Stage 2: ANE bridge (timeline on v3.3, SYNC_FD on v3.2), OUTSIDE locks */
     bool gpu_sem_consumed = false;
@@ -2623,6 +2637,9 @@ static VkResult submit_one_with_sentinel_v1(
             free(post_cmds);
         }
 
+        if (r2 != VK_SUCCESS && dev->vt.QueueWaitIdle) {
+            (void)dev->vt.QueueWaitIdle(queue);
+        }
         if (r2 == VK_SUCCESS && include_foreign_acquire) {
             pthread_mutex_lock(&dev->ane_lock);
             if (ctx.bank_idx < ANE_MAX_BANKS) {
@@ -2670,18 +2687,41 @@ static VkResult submit_one_with_sentinel_v1(
         ctx.slot->recycle_fence, dev->ane.tl_slot_done, &dev->ane.tl_slot_seq,
         &dev->ane_lock, &ctx.slot->recycle_fence_pending, &ctx.slot->slot_done_point);
     uint64_t t_s3_1 = dev->prof_enabled ? prof_now_ns() : 0ULL;
-    if (dev->prof_enabled && res == VK_SUCCESS) {
-        if (ctx.route == VK_HYBRID_ROUTE_HYBRID_TILE && !ctx.is_wsplit &&
-            ctx.slot_idx < ANE_FRAME_SLOTS && dev->prof_qp != VK_NULL_HANDLE) {
-            dev->prof_slot_has_ts[ctx.slot_idx] = true;
+    if (res == VK_SUCCESS) {
+        if (ctx.postpass_bda) {
+            vk_hybrid_commit_head_meta_cache(dev, ctx.slot_idx);
         }
-        prof_record_frame(dev, ctx.route, sentinel_cb->sentinel_hdr.width, sentinel_cb->sentinel_hdr.height,
-                          ctx.prof_wait_ns, ctx.prof_rec_ns,
-                          t_s1_1 - t_s1_0, t_ane_1 - t_ane_0, t_sgpu_1 - t_sgpu_0, t_s3_1 - t_s3_0);
+        if (dev->prof_enabled) {
+            if (ctx.route == VK_HYBRID_ROUTE_HYBRID_TILE && !ctx.is_wsplit &&
+                ctx.slot_idx < ANE_FRAME_SLOTS && dev->prof_qp != VK_NULL_HANDLE) {
+                dev->prof_slot_has_ts[ctx.slot_idx] = true;
+            }
+            prof_record_frame(dev, ctx.route, sentinel_cb->sentinel_hdr.width, sentinel_cb->sentinel_hdr.height,
+                              ctx.prof_wait_ns, ctx.prof_rec_ns,
+                              t_s1_1 - t_s1_0, t_ane_1 - t_ane_0, t_sgpu_1 - t_sgpu_0, t_s3_1 - t_s3_0);
+        }
+    } else if (dev->vt.QueueWaitIdle) {
+        (void)dev->vt.QueueWaitIdle(queue);
     }
     if (post_cmds != stack_post) {
         free(post_cmds);
     }
+    return res;
+}
+
+static VkResult submit_one_with_sentinel_v1(
+    DeviceData *dev,
+    VkQueue queue,
+    uint32_t qf,
+    const VkSubmitInfo *si,
+    uint32_t sentinel_idx,
+    TrackedCommandBuffer *sentinel_cb,
+    VkFence caller_fence)
+{
+    vk_hybrid_submit_begin(dev);
+    VkResult res = submit_one_with_sentinel_v1_impl(
+        dev, queue, qf, si, sentinel_idx, sentinel_cb, caller_fence);
+    vk_hybrid_submit_end(dev);
     return res;
 }
 
@@ -2823,7 +2863,7 @@ static VkResult submit_passthrough_spliced_v2(
     return res;
 }
 
-static VkResult submit_one_with_sentinel_v2(
+static VkResult submit_one_with_sentinel_v2_impl(
     DeviceData *dev,
     VkQueue queue,
     uint32_t qf,
@@ -2881,6 +2921,9 @@ static VkResult submit_one_with_sentinel_v2(
             dev, queue, &mod, caller_fence,
             hsl->recycle_fence, dev->hybrid.tl_slot_done, &dev->hybrid.tl_slot_seq,
             &dev->hybrid.lock, &hsl->recycle_fence_pending, &hsl->slot_done_point);
+        if (res == VK_SUCCESS && ctx.postpass_bda) {
+            vk_hybrid_commit_head_meta_cache(dev, ctx.hybrid_slot_idx);
+        }
         if (cmds != stack_cmds) {
             free(cmds);
         }
@@ -3033,6 +3076,9 @@ static VkResult submit_one_with_sentinel_v2(
         }
     }
     pthread_mutex_unlock(&dev->ane_lock);
+    if (ctx.uses_hybrid_slot) {
+        vk_hybrid_mark_slot_ane_pending(dev, ctx.slot_idx);
+    }
 
     bool gpu_sem_consumed = false;
     uint64_t t_ane_0 = dev->prof_enabled ? prof_now_ns() : 0ULL;
@@ -3091,6 +3137,9 @@ static VkResult submit_one_with_sentinel_v2(
             free(post_cmds);
         }
 
+        if (r2 != VK_SUCCESS && dev->vt.QueueWaitIdle) {
+            (void)dev->vt.QueueWaitIdle(queue);
+        }
         if (r2 == VK_SUCCESS && include_foreign_acquire) {
             pthread_mutex_lock(&dev->ane_lock);
             if (ctx.bank_idx < ANE_MAX_BANKS) {
@@ -3133,18 +3182,41 @@ static VkResult submit_one_with_sentinel_v2(
         ctx.slot->recycle_fence, dev->ane.tl_slot_done, &dev->ane.tl_slot_seq,
         &dev->ane_lock, &ctx.slot->recycle_fence_pending, &ctx.slot->slot_done_point);
     uint64_t t_s3_1 = dev->prof_enabled ? prof_now_ns() : 0ULL;
-    if (dev->prof_enabled && res == VK_SUCCESS) {
-        if (ctx.route == VK_HYBRID_ROUTE_HYBRID_TILE && !ctx.is_wsplit &&
-            ctx.slot_idx < ANE_FRAME_SLOTS && dev->prof_qp != VK_NULL_HANDLE) {
-            dev->prof_slot_has_ts[ctx.slot_idx] = true;
+    if (res == VK_SUCCESS) {
+        if (ctx.postpass_bda) {
+            vk_hybrid_commit_head_meta_cache(dev, ctx.slot_idx);
         }
-        prof_record_frame(dev, ctx.route, sentinel_cb->sentinel_hdr.width, sentinel_cb->sentinel_hdr.height,
-                          ctx.prof_wait_ns, ctx.prof_rec_ns,
-                          t_s1_1 - t_s1_0, t_ane_1 - t_ane_0, t_sgpu_1 - t_sgpu_0, t_s3_1 - t_s3_0);
+        if (dev->prof_enabled) {
+            if (ctx.route == VK_HYBRID_ROUTE_HYBRID_TILE && !ctx.is_wsplit &&
+                ctx.slot_idx < ANE_FRAME_SLOTS && dev->prof_qp != VK_NULL_HANDLE) {
+                dev->prof_slot_has_ts[ctx.slot_idx] = true;
+            }
+            prof_record_frame(dev, ctx.route, sentinel_cb->sentinel_hdr.width, sentinel_cb->sentinel_hdr.height,
+                              ctx.prof_wait_ns, ctx.prof_rec_ns,
+                              t_s1_1 - t_s1_0, t_ane_1 - t_ane_0, t_sgpu_1 - t_sgpu_0, t_s3_1 - t_s3_0);
+        }
+    } else if (dev->vt.QueueWaitIdle) {
+        (void)dev->vt.QueueWaitIdle(queue);
     }
     if (post_cmds != stack_post) {
         free(post_cmds);
     }
+    return res;
+}
+
+static VkResult submit_one_with_sentinel_v2(
+    DeviceData *dev,
+    VkQueue queue,
+    uint32_t qf,
+    const VkSubmitInfo2 *si,
+    uint32_t sentinel_idx,
+    TrackedCommandBuffer *sentinel_cb,
+    VkFence caller_fence)
+{
+    vk_hybrid_submit_begin(dev);
+    VkResult res = submit_one_with_sentinel_v2_impl(
+        dev, queue, qf, si, sentinel_idx, sentinel_cb, caller_fence);
+    vk_hybrid_submit_end(dev);
     return res;
 }
 

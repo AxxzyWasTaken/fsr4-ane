@@ -43,7 +43,7 @@ void main() {
     }
 
     uint dst = pc.scratch_base_u32 + by * pc.scratch_row_stride_u32 + bx * 3u;
-    if (bx == 0u || bx > pc.ane_w || by == 0u || by > pc.ane_h) {
+    if (bx == 0u || bx > pc.active_w || by == 0u || by > pc.active_h) {
         scratch_out.data[dst + 0u] = 0u;
         scratch_out.data[dst + 1u] = 0u;
         scratch_out.data[dst + 2u] = 0u;
