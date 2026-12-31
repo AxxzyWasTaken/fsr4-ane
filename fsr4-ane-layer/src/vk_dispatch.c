@@ -15,10 +15,9 @@ static PhysicalDeviceMapEntry *g_phys_devs = NULL;
 static DeviceData *g_devices = NULL;
 static TrackedQueue *g_queues = NULL;
 
-/* Lock-free hot-path caches (updated under g_layer_lock; invalidated on destroy) */
-static _Atomic uintptr_t g_fast_dev = 0U;
-#define FAST_QUEUE_SLOTS 8U
-static _Atomic uintptr_t g_fast_queues[FAST_QUEUE_SLOTS];
+/* Command-buffer TLS cache invalidation on free. Device and queue list
+ * traversal stays under g_layer_lock: unrelated devices can be destroyed
+ * concurrently, so a cached raw global pointer cannot be dereferenced safely. */
 static _Atomic uint64_t  g_cmd_buf_free_gen = 1ULL;
 
 #define CMD_TLS_SLOTS 64U
@@ -132,10 +131,6 @@ InstanceData *layer_find_instance_by_phys_dev(VkPhysicalDevice phys_dev) {
 }
 
 DeviceData *layer_find_device(void *dispatch_key) {
-    DeviceData *fast = (DeviceData *)atomic_load_explicit(&g_fast_dev, memory_order_acquire);
-    if (__builtin_expect(fast != NULL && fast->dispatch_key == dispatch_key, 1)) {
-        return fast;
-    }
     pthread_mutex_lock(&g_layer_lock);
     DeviceData *it = g_devices;
     while (it && it->dispatch_key != dispatch_key) {
@@ -146,15 +141,6 @@ DeviceData *layer_find_device(void *dispatch_key) {
 }
 
 TrackedQueue *layer_find_queue(VkQueue queue) {
-    for (uint32_t i = 0; i < FAST_QUEUE_SLOTS; ++i) {
-        TrackedQueue *q = (TrackedQueue *)atomic_load_explicit(&g_fast_queues[i], memory_order_acquire);
-        if (!q) {
-            continue;
-        }
-        if (q->queue == queue) {
-            return q;
-        }
-    }
     pthread_mutex_lock(&g_layer_lock);
     TrackedQueue *it = g_queues;
     while (it && it->queue != queue) {
@@ -2148,7 +2134,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateDevice(
     pthread_mutex_lock(&g_layer_lock);
     dev->next = g_devices;
     g_devices = dev;
-    atomic_store_explicit(&g_fast_dev, (uintptr_t)dev, memory_order_release);
     pthread_mutex_unlock(&g_layer_lock);
 
     layer_log_info("Device %p created (gpu=%s cores=%u fp16=%d cmat8x8=%d cmat_postpass=%d interop_ready=%d opaque_timeline=%d)",
@@ -2194,13 +2179,6 @@ static VKAPI_ATTR void VKAPI_CALL layer_vkDestroyDevice(
                 dead_queues = rm;
             } else {
                 qp = &(*qp)->next;
-            }
-        }
-        atomic_store_explicit(&g_fast_dev, (uintptr_t)g_devices, memory_order_release);
-        for (uint32_t fi = 0U; fi < FAST_QUEUE_SLOTS; ++fi) {
-            TrackedQueue *fq = (TrackedQueue *)atomic_load_explicit(&g_fast_queues[fi], memory_order_relaxed);
-            if (fq && fq->dev == dev) {
-                atomic_store_explicit(&g_fast_queues[fi], 0U, memory_order_release);
             }
         }
         atomic_fetch_add_explicit(&g_cmd_buf_free_gen, 1ULL, memory_order_acq_rel);
@@ -2391,12 +2369,6 @@ static void track_queue(DeviceData *dev, VkQueue queue, uint32_t queue_family_in
         q->queue_family_index = queue_family_index;
         q->next = g_queues;
         g_queues = q;
-        for (uint32_t fi = 0U; fi < FAST_QUEUE_SLOTS; ++fi) {
-            if (atomic_load_explicit(&g_fast_queues[fi], memory_order_relaxed) == 0U) {
-                atomic_store_explicit(&g_fast_queues[fi], (uintptr_t)q, memory_order_release);
-                break;
-            }
-        }
     }
     pthread_mutex_unlock(&g_layer_lock);
 }
